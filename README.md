@@ -6,6 +6,22 @@ Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouT
 
 ---
 
+## İndir (GitHub Releases)
+
+En güncel hazır derlemeleri **[GitHub Releases](https://github.com/CagatayKoroglu/Amoled-Player-yt-dlp/releases/latest)** sayfasından indirebilirsiniz:
+
+- **Android:**
+  - `app-arm64-v8a-release.apk` — modern telefonlar *(önerilen)*
+  - `app-armeabi-v7a-release.apk` — eski 32-bit cihazlar
+  - `app-x86_64-release.apk` — emülatörler
+- **Windows:**
+  - `YTM_Terminal.exe` — taşınabilir tek dosya *(ses çıkışı için `ffplay.exe` aynı klasörde veya `PATH` içinde olmalıdır)*
+- **Doğrulama:** `SHA256SUMS.txt` (tüm dosyalar), `SHA256SUMS-android.txt`, `SHA256SUMS-windows.txt` ve tekil `.sha256` dosyaları.
+
+> **İmzalama Notu:** GitHub depo ayarlarında `ANDROID_KEYSTORE_*` gizli anahtarları tanımlanana kadar CI üzerinden üretilen APK'lar debug anahtarıyla imzalanır. İleride özel anahtarla imzalanmış bir sürüme geçilirse, yeni sürümü kurmadan önce eski APK'yı bir kez kaldırın.
+
+---
+
 ## Ekran Görüntüleri
 
 | Keşfet (`v1.3.1`) | Sanatçı Profili & Engelleme | Arama & Aktif Oynatma | Şimdi Çalıyor |

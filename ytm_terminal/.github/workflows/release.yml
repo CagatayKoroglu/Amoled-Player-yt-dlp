@@ -180,16 +180,21 @@ jobs:
           $ErrorActionPreference = 'Stop'
           python build_portable.py
 
-      - name: Generate Windows SHA256SUMS.txt
+      - name: Generate Windows SHA-256 checksums
         shell: pwsh
         working-directory: windows_tui/dist_portable
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not (Test-Path 'YTM_Terminal.exe')) {
+          if (-not (Test-Path -LiteralPath 'YTM_Terminal.exe')) {
             throw 'Missing expected artifact: YTM_Terminal.exe'
           }
-          python -c "import hashlib, pathlib; files = [p for p in (pathlib.Path('YTM_Terminal.exe'), pathlib.Path('ffplay.exe')) if p.is_file()]; lines = [f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}' for p in files]; pathlib.Path('SHA256SUMS.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')"
-          Get-Content 'SHA256SUMS.txt'
+          $hash = (Get-FileHash -LiteralPath 'YTM_Terminal.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$hash  YTM_Terminal.exe`n"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'YTM_Terminal.exe.sha256'), $line, $utf8NoBom)
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS-windows.txt'), $line, $utf8NoBom)
+          Get-Content 'YTM_Terminal.exe.sha256'
+          Get-Content 'SHA256SUMS-windows.txt'
 
       - name: Upload Windows portable build artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -198,7 +203,8 @@ jobs:
           if-no-files-found: error
           path: |
             windows_tui/dist_portable/YTM_Terminal.exe
-            windows_tui/dist_portable/SHA256SUMS.txt
+            windows_tui/dist_portable/YTM_Terminal.exe.sha256
+            windows_tui/dist_portable/SHA256SUMS-windows.txt
 
   publish-release:
     name: Publish GitHub Release
@@ -228,13 +234,48 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ytm-terminal-android-apks
-          path: release-assets
+          path: release-assets-android
 
       - name: Download Windows artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ytm-terminal-windows-portable
-          path: release-assets
+          path: release-assets-windows
+
+      - name: Stage release assets and combine SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          for src in release-assets-android/* release-assets-windows/*; do
+            [ -f "$src" ] || continue
+            base="$(basename "$src")"
+            if [ -e "release-assets/$base" ]; then
+              echo "Filename collision detected for release asset: $base" >&2
+              exit 1
+            fi
+            cp -p "$src" "release-assets/$base"
+          done
+
+          for manifest in release-assets/SHA256SUMS-android.txt release-assets/SHA256SUMS-windows.txt; do
+            if [ ! -f "$manifest" ]; then
+              echo "Missing expected manifest: $manifest" >&2
+              exit 1
+            fi
+          done
+
+          awk '{ sub(/\r$/, ""); if (length($0) > 0) print }' \
+            release-assets/SHA256SUMS-android.txt \
+            release-assets/SHA256SUMS-windows.txt \
+            > release-assets/SHA256SUMS.txt
+
+          (
+            cd release-assets
+            sha256sum -c SHA256SUMS.txt
+            ls -lh
+          )
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
