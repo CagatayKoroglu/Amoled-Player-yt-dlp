@@ -1,0 +1,5589 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../models/track.dart';
+import '../services/google_sync_service.dart';
+import '../services/local_store.dart';
+import '../services/player_controller.dart';
+import '../services/update_service.dart';
+import '../services/ytm_client.dart';
+import '../theme/terminal_theme.dart';
+
+class TerminalPlayerScreen extends StatefulWidget {
+  final PlayerController controller;
+
+  const TerminalPlayerScreen({super.key, required this.controller});
+
+  @override
+  State<TerminalPlayerScreen> createState() => _TerminalPlayerScreenState();
+}
+
+class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
+  final TextEditingController _searchController = TextEditingController();
+  final TextEditingController _artistSearchController = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
+
+  int _tabIndex = 0; // 0: Keşfet, 1: Sanatçılar, 2: Listeler, 3: Sıra
+  int _discoverFilter = 0; // 0: Keşfet, 1: Önerilenler, 2: Son Dinlenenler, 3: Favoriler
+  bool _showingSearch = false;
+
+  // Artists tab & profile state
+  int _artistsSubTab = 0; // 0: Son Çıkanlar, 1: Takip, 2: Engelli
+  FollowedArtist? _selectedArtist;
+  ArtistProfile? _selectedArtistProfile;
+  int _artistProfileTab = 0; // 0: Son Şarkılar, 1: Popüler, 2: Tüm Şarkılar
+  bool _loadingArtistDetail = false;
+
+  // Playlist detail state inside Tab 2
+  UserPlaylist? _selectedPlaylist;
+  bool _showingFavorites = false;
+  List<Track> _playlistTracks = [];
+  String _lastSyncAddress = '';
+
+  PlayerController get _c => widget.controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _c.addListener(_onUpdate);
+    _searchFocusNode.addListener(_onUpdate);
+  }
+
+  void _onUpdate() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _c.removeListener(_onUpdate);
+    _searchFocusNode.removeListener(_onUpdate);
+    _searchFocusNode.dispose();
+    _searchController.dispose();
+    _artistSearchController.dispose();
+    super.dispose();
+  }
+
+  void _runSearch() {
+    final q = _searchController.text.trim();
+    if (q.isEmpty) {
+      setState(() => _showingSearch = false);
+      return;
+    }
+    HapticFeedback.selectionClick();
+    setState(() {
+      _showingSearch = true;
+      _tabIndex = 0;
+    });
+    _c.search(q);
+    FocusScope.of(context).unfocus();
+  }
+
+  void _clearSearch() {
+    _searchController.clear();
+    setState(() => _showingSearch = false);
+  }
+
+  Future<void> _openPlaylist(UserPlaylist playlist) async {
+    final tracks = await _c.getPlaylistTracks(playlist.id);
+    if (!mounted) return;
+    setState(() {
+      _selectedPlaylist = playlist;
+      _showingFavorites = false;
+      _playlistTracks = tracks;
+    });
+  }
+
+  void _openFavorites() {
+    setState(() {
+      _selectedPlaylist = null;
+      _showingFavorites = true;
+      _playlistTracks = _c.favorites;
+    });
+  }
+
+  void _closePlaylistDetail() {
+    setState(() {
+      _selectedPlaylist = null;
+      _showingFavorites = false;
+      _playlistTracks = [];
+    });
+  }
+
+  Future<void> _showCreatePlaylistDialog({Track? addTrackAfter}) async {
+    final createdName = await showDialog<String>(
+      context: context,
+      builder: (_) => const _CreatePlaylistDialog(),
+    );
+
+    if (createdName != null && createdName.isNotEmpty) {
+      final id = await _c.createPlaylist(createdName);
+      if (addTrackAfter != null) {
+        await _c.addTrackToPlaylist(id, addTrackAfter);
+        _showSnack('"$createdName" listesine eklendi');
+      } else {
+        _showSnack('"$createdName" listesi oluşturuldu');
+      }
+    }
+  }
+
+  Future<void> _showSettingsSheet() async {
+    HapticFeedback.selectionClick();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: TerminalTheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        side: BorderSide(color: TerminalTheme.border),
+      ),
+      builder: (ctx) => AnimatedBuilder(
+        animation: _c,
+        builder: (ctx, _) {
+          final hasUpdate = _c.availableUpdate?.hasUpdate == true;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const _SheetHandle(),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'Ses ve Uygulama Ayarları',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: TerminalTheme.textPrimary,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: TerminalTheme.surfaceMuted,
+                          borderRadius: BorderRadius.circular(
+                            TerminalTheme.radiusPill,
+                          ),
+                          border: Border.all(color: TerminalTheme.border),
+                        ),
+                        child: const Text(
+                          'v${UpdateService.appVersion}',
+                          style: TextStyle(
+                            fontFamily: TerminalTheme.monoFont,
+                            color: TerminalTheme.textSecondary,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  _SettingsToggleTile(
+                    icon: _c.lowDataMode
+                        ? Icons.data_saver_on_rounded
+                        : Icons.high_quality_rounded,
+                    title: 'Ses Kalitesi',
+                    subtitle: _c.lowDataMode
+                        ? 'Pil & Veri Tasarrufu (düşük bit hızı)'
+                        : 'Yüksek Kalite Ses',
+                    value: !_c.lowDataMode,
+                    activeLabel: _c.lowDataMode ? 'TASARRUF' : 'YÜKSEK',
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      _c.toggleLowDataMode();
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  _SettingsToggleTile(
+                    icon: Icons.radio_rounded,
+                    title: 'Otomatik Radyo',
+                    subtitle: 'Sıra biterken benzer şarkıları otomatik ekle',
+                    value: _c.autoRadio,
+                    activeLabel: _c.autoRadio ? 'AÇIK' : 'KAPALI',
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      _c.toggleAutoRadio();
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  const Divider(height: 1, color: TerminalTheme.border),
+                  const SizedBox(height: 8),
+                  ListTile(
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                    leading: Icon(
+                      Icons.verified_user_outlined,
+                      color: _c.isGoogleSyncConnected
+                          ? TerminalTheme.accent
+                          : TerminalTheme.textSecondary,
+                    ),
+                    title: const Text(
+                      'Google Hesabı Güvenli Eşitleme',
+                      style: TextStyle(
+                        color: TerminalTheme.textPrimary,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
+                      ),
+                    ),
+                    subtitle: Text(
+                      _c.isGoogleSyncConnected
+                          ? (_c.googleSyncStatus?.accountEmail ?? 'Bağlı')
+                          : 'Favori, liste ve sanatçıları güvenle eşitle',
+                      style: const TextStyle(
+                        color: TerminalTheme.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
+                    trailing: const Icon(
+                      Icons.chevron_right_rounded,
+                      color: TerminalTheme.textMuted,
+                    ),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _showSyncSheet();
+                    },
+                  ),
+                  ListTile(
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                    leading: Icon(
+                      Icons.system_update_alt_rounded,
+                      color: hasUpdate
+                          ? TerminalTheme.accent
+                          : TerminalTheme.textSecondary,
+                    ),
+                    title: Text(
+                      hasUpdate
+                          ? 'Yeni Güncelleme Hazır (v${_c.availableUpdate!.latestVersion})'
+                          : 'Güncellemeleri Kontrol Et',
+                      style: TextStyle(
+                        color: hasUpdate
+                            ? TerminalTheme.accent
+                            : TerminalTheme.textPrimary,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
+                      ),
+                    ),
+                    subtitle: const Text(
+                      'GitHub Releases veya doğrudan APK ile tek dokunuş',
+                      style: TextStyle(
+                        color: TerminalTheme.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
+                    trailing: const Icon(
+                      Icons.chevron_right_rounded,
+                      color: TerminalTheme.textMuted,
+                    ),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _showUpdateDialog();
+                    },
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _showSyncSheet() async {
+    HapticFeedback.selectionClick();
+    final savedToken = await _c.getSavedPref('github_token') ?? '';
+    final savedAddr =
+        await _c.getSavedPref('lan_sync_addr') ?? _lastSyncAddress;
+    if (!mounted) return;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: TerminalTheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        side: BorderSide(color: TerminalTheme.border),
+      ),
+      builder: (_) => _SyncSheet(
+        controller: _c,
+        initialGithubToken: savedToken,
+        initialLanAddr: savedAddr,
+        onLanAddrSaved: (addr) {
+          _lastSyncAddress = addr;
+          _c.savePref('lan_sync_addr', addr);
+        },
+        onMessage: _showSnack,
+      ),
+    );
+  }
+
+  Future<void> _showUpdateDialog() async {
+    HapticFeedback.selectionClick();
+    final savedRepo = await _c.getSavedPref('github_update_repo') ?? '';
+    final savedDirectUrl = await _c.getSavedPref('direct_apk_url') ?? '';
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (_) => _UpdateDialog(
+        updateService: _c.updateService,
+        initialRepo: savedRepo,
+        initialDirectUrl: savedDirectUrl,
+        initialUpdate: _c.availableUpdate,
+        onSaveRepo: (repo) => _c.savePref('github_update_repo', repo),
+        onSaveDirectUrl: (url) => _c.savePref('direct_apk_url', url),
+      ),
+    );
+  }
+
+  Future<void> _openNowPlayingSheet() async {
+    if (_c.currentTrack == null) return;
+    HapticFeedback.selectionClick();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: TerminalTheme.bg,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        side: BorderSide(color: TerminalTheme.border),
+      ),
+      builder: (ctx) => _NowPlayingSheet(
+        controller: _c,
+        onOpenArtist: (track) {
+          Navigator.pop(ctx);
+          if (track.artistId != null && track.artistId!.isNotEmpty) {
+            _openArtistDetail(
+              FollowedArtist(artistId: track.artistId!, name: track.artist),
+            );
+          } else {
+            _searchController.text = track.artist;
+            _runSearch();
+          }
+        },
+        onOpenTrackActions: (track) {
+          Navigator.pop(ctx);
+          _showTrackActions(track);
+        },
+        onOpenQueue: () {
+          Navigator.pop(ctx);
+          setState(() {
+            _tabIndex = 3;
+            _selectedArtist = null;
+          });
+        },
+        onMessage: _showSnack,
+      ),
+    );
+  }
+
+  Future<void> _confirmDeletePlaylist(UserPlaylist pl) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: TerminalTheme.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusLg),
+          side: const BorderSide(color: TerminalTheme.border),
+        ),
+        title: const Text(
+          'Listeyi Sil',
+          style: TextStyle(
+            color: TerminalTheme.textPrimary,
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        content: Text(
+          '"${pl.name}" listesini silmek istediğinize emin misiniz?',
+          style: const TextStyle(
+            color: TerminalTheme.textSecondary,
+            fontSize: 13.5,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text(
+              'İptal',
+              style: TextStyle(color: TerminalTheme.textSecondary),
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text(
+              'Sil',
+              style: TextStyle(
+                color: TerminalTheme.danger,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await _c.deletePlaylist(pl.id);
+      _showSnack('"${pl.name}" silindi');
+    }
+  }
+
+  void _showTrackActions(Track track) {
+    HapticFeedback.selectionClick();
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: TerminalTheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        side: BorderSide(color: TerminalTheme.border),
+      ),
+      builder: (ctx) {
+        final playlists = _c.playlists;
+        final maxHeight = MediaQuery.of(ctx).size.height * 0.75;
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 18),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const _SheetHandle(),
+                  const SizedBox(height: 12),
+                  Text(
+                    track.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: TerminalTheme.textPrimary,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 15.5,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '${track.artist}  •  ${track.formattedDuration}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: TerminalTheme.textSecondary,
+                      fontSize: 12.5,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  const Divider(height: 1, color: TerminalTheme.border),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(
+                      Icons.playlist_play_rounded,
+                      color: TerminalTheme.accent,
+                    ),
+                    title: const Text(
+                      'Sıraya Ekle',
+                      style: TextStyle(color: TerminalTheme.textPrimary),
+                    ),
+                    onTap: () {
+                      _c.addToQueue(track);
+                      Navigator.pop(ctx);
+                      _showSnack('Sıraya eklendi');
+                    },
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(
+                      _c.isFavorite(track.videoId)
+                          ? Icons.star_rounded
+                          : Icons.star_outline_rounded,
+                      color: TerminalTheme.accent,
+                    ),
+                    title: Text(
+                      _c.isFavorite(track.videoId)
+                          ? 'Favorilerden Çıkar'
+                          : 'Favorilere Ekle',
+                      style: const TextStyle(color: TerminalTheme.textPrimary),
+                    ),
+                    onTap: () async {
+                      Navigator.pop(ctx);
+                      await _c.toggleFavorite(track);
+                    },
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(
+                      _c.isFollowingArtist(track.artistId, track.artist)
+                          ? Icons.person_remove_rounded
+                          : Icons.person_add_alt_1_rounded,
+                      color: TerminalTheme.accent,
+                    ),
+                    title: Text(
+                      _c.isFollowingArtist(track.artistId, track.artist)
+                          ? 'Takibi Bırak (${track.artist})'
+                          : 'Sanatçıyı Takip Et (${track.artist})',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: TerminalTheme.textPrimary),
+                    ),
+                    onTap: () async {
+                      Navigator.pop(ctx);
+                      try {
+                        final followed = await _c.toggleFollowArtist(
+                          artistId: track.artistId,
+                          artistName: track.artist,
+                        );
+                        _showSnack(
+                          followed
+                              ? '${track.artist} takip ediliyor'
+                              : '${track.artist} takipten çıkarıldı',
+                        );
+                      } catch (e) {
+                        _showSnack('İşlem başarısız: $e');
+                      }
+                    },
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(
+                      Icons.block_rounded,
+                      color: TerminalTheme.danger,
+                    ),
+                    title: Text(
+                      'Sanatçıyı Engelle (${track.artist})',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: TerminalTheme.danger),
+                    ),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _confirmAndBlockArtist(
+                        artistId: track.artistId,
+                        artistName: track.artist,
+                      );
+                    },
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(
+                      Icons.add_circle_outline_rounded,
+                      color: TerminalTheme.accent,
+                    ),
+                    title: const Text(
+                      'Yeni Liste Oluştur ve Ekle',
+                      style: TextStyle(
+                        color: TerminalTheme.accent,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _showCreatePlaylistDialog(addTrackAfter: track);
+                    },
+                  ),
+                  if (playlists.isNotEmpty) ...[
+                    const Padding(
+                      padding: EdgeInsets.only(top: 6, bottom: 4),
+                      child: Text(
+                        'LİSTELERİME EKLE',
+                        style: TextStyle(
+                          fontFamily: TerminalTheme.monoFont,
+                          color: TerminalTheme.textMuted,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    ...playlists.map(
+                      (pl) => ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(
+                          Icons.queue_music_rounded,
+                          color: TerminalTheme.textSecondary,
+                        ),
+                        title: Text(
+                          pl.name,
+                          style: const TextStyle(
+                            color: TerminalTheme.textPrimary,
+                          ),
+                        ),
+                        trailing: Text(
+                          '${pl.trackCount}',
+                          style: const TextStyle(
+                            fontFamily: TerminalTheme.monoFont,
+                            color: TerminalTheme.textMuted,
+                          ),
+                        ),
+                        onTap: () async {
+                          await _c.addTrackToPlaylist(pl.id, track);
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          _showSnack('"${pl.name}" listesine eklendi');
+                        },
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _showArtistActions(FollowedArtist artist) async {
+    HapticFeedback.mediumImpact();
+    final followed = _c.isFollowingArtist(artist.artistId, artist.name);
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: TerminalTheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        side: BorderSide(color: TerminalTheme.border),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 14),
+                  decoration: BoxDecoration(
+                    color: TerminalTheme.border,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              Text(
+                artist.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: TerminalTheme.textPrimary,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 16,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                followed ? 'Takip ediliyor' : 'Sanatçı işlemleri',
+                style: const TextStyle(
+                  color: TerminalTheme.textMuted,
+                  fontSize: 12,
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Divider(height: 1, color: TerminalTheme.border),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(
+                  Icons.person_rounded,
+                  color: TerminalTheme.accent,
+                ),
+                title: const Text(
+                  'Profili Aç',
+                  style: TextStyle(color: TerminalTheme.textPrimary),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _openArtistDetail(artist);
+                },
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(
+                  followed
+                      ? Icons.person_remove_rounded
+                      : Icons.person_add_alt_1_rounded,
+                  color: TerminalTheme.accent,
+                ),
+                title: Text(
+                  followed ? 'Takibi Bırak' : 'Takip Et',
+                  style: const TextStyle(color: TerminalTheme.textPrimary),
+                ),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  if (followed) {
+                    await _c.unfollowArtist(artist.artistId);
+                    _showSnack('${artist.name} takipten çıkarıldı');
+                  } else {
+                    await _c.followArtist(artist);
+                    _showSnack('${artist.name} takip ediliyor');
+                  }
+                },
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(
+                  Icons.block_rounded,
+                  color: TerminalTheme.danger,
+                ),
+                title: const Text(
+                  'Sanatçıyı Engelle',
+                  style: TextStyle(color: TerminalTheme.danger),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _confirmAndBlockArtist(
+                    artistId: artist.artistId,
+                    artistName: artist.name,
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmAndBlockArtist({
+    String? artistId,
+    required String artistName,
+    bool closeProfileOnBlock = false,
+  }) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: TerminalTheme.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusLg),
+          side: const BorderSide(color: TerminalTheme.border),
+        ),
+        title: const Text(
+          'Sanatçıyı Engelle',
+          style: TextStyle(
+            color: TerminalTheme.textPrimary,
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        content: Text(
+          '"$artistName" engellensin mi?\n\nŞarkıları Keşfet, Öneriler, Arama, Radyo ve Sıra listelerinden gizlenecek.',
+          style: const TextStyle(
+            color: TerminalTheme.textSecondary,
+            fontSize: 13.5,
+            height: 1.4,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text(
+              'Vazgeç',
+              style: TextStyle(color: TerminalTheme.textMuted),
+            ),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: TerminalTheme.danger,
+              foregroundColor: TerminalTheme.textPrimary,
+              elevation: 0,
+              shape: const StadiumBorder(),
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text(
+              'Engelle',
+              style: TextStyle(fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    HapticFeedback.selectionClick();
+    final blocked = await _c.blockArtist(
+      artistId: artistId,
+      artistName: artistName,
+    );
+    if (!mounted) return;
+    if (closeProfileOnBlock) {
+      setState(() => _selectedArtist = null);
+    }
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '${blocked.name} engellendi',
+          style: const TextStyle(color: TerminalTheme.textPrimary),
+        ),
+        action: SnackBarAction(
+          label: 'Geri Al',
+          textColor: TerminalTheme.accent,
+          onPressed: () => _c.unblockArtist(blocked),
+        ),
+        duration: const Duration(seconds: 4),
+      ),
+    );
+  }
+
+  void _showSnack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Row(
+          children: [
+            Container(
+              width: 6,
+              height: 6,
+              decoration: const BoxDecoration(
+                color: TerminalTheme.accent,
+                shape: BoxShape.circle,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                msg,
+                style: const TextStyle(
+                  color: TerminalTheme.textPrimary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ],
+        ),
+        backgroundColor: TerminalTheme.surfaceElevated,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+          side: const BorderSide(color: TerminalTheme.border),
+        ),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: TerminalTheme.bg,
+      body: SafeArea(
+        child: Column(
+          children: [
+            _buildTopBar(),
+            Expanded(child: _buildBody()),
+            _buildMiniPlayer(),
+            _buildBottomNav(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTopBar() {
+    final hasUpdate = _c.availableUpdate?.hasUpdate == true;
+    final syncConnected = _c.isGoogleSyncConnected;
+    final hasError = !_c.isBuffering &&
+        _c.statusMessage != null &&
+        _c.statusMessage!.startsWith('playback error:');
+
+    final statusColor = hasError
+        ? TerminalTheme.danger
+        : _c.isBuffering
+            ? TerminalTheme.info
+            : TerminalTheme.accent;
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
+      decoration: const BoxDecoration(
+        color: TerminalTheme.bg,
+        border: Border(
+          bottom: BorderSide(color: TerminalTheme.border, width: 0.75),
+        ),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: statusColor,
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(
+                        color: statusColor.withValues(alpha: 0.55),
+                        blurRadius: 6,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 9),
+                const Text(
+                  'YTM',
+                  style: TextStyle(
+                    color: TerminalTheme.textPrimary,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 18,
+                    letterSpacing: -0.4,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: TerminalTheme.surface,
+                      borderRadius: BorderRadius.circular(
+                        TerminalTheme.radiusPill,
+                      ),
+                      border: Border.all(color: TerminalTheme.border),
+                    ),
+                    child: const Text(
+                      'v${UpdateService.appVersion}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: TerminalTheme.monoFont,
+                        color: TerminalTheme.textMuted,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          _HeaderIconPill(
+            key: const Key('header_sync_btn'),
+            icon: syncConnected
+                ? Icons.cloud_done_rounded
+                : Icons.cloud_sync_rounded,
+            tooltip: 'Güvenli Eşitleme',
+            showBadgeDot: syncConnected,
+            active: syncConnected,
+            onTap: _showSyncSheet,
+          ),
+          const SizedBox(width: 8),
+          _HeaderIconPill(
+            key: const Key('header_update_btn'),
+            icon: Icons.system_update_alt_rounded,
+            tooltip: 'Güncelleme',
+            showBadgeDot: hasUpdate,
+            active: hasUpdate,
+            onTap: _showUpdateDialog,
+          ),
+          const SizedBox(width: 8),
+          _HeaderIconPill(
+            key: const Key('header_settings_btn'),
+            icon: Icons.tune_rounded,
+            tooltip: 'Ses ve Radyo Ayarları',
+            active: _c.lowDataMode || !_c.autoRadio,
+            onTap: _showSettingsSheet,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBody() {
+    if (_selectedArtist != null) return _buildArtistProfileView();
+    if (_tabIndex == 0) return _buildDiscoverTab();
+    if (_tabIndex == 1) return _buildArtistsTab();
+    if (_tabIndex == 2) return _buildPlaylistsTab();
+    return _buildQueueTab();
+  }
+
+  Future<void> _openArtistDetail(FollowedArtist artist) async {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _selectedArtist = artist;
+      _selectedArtistProfile = null;
+      _artistProfileTab = 0;
+      _loadingArtistDetail = true;
+    });
+    try {
+      final profile = await _c.getArtistProfile(artist);
+      if (!mounted) return;
+      setState(() {
+        _selectedArtistProfile = profile;
+      });
+    } catch (e) {
+      _showSnack('Sanatçı profili yüklenemedi: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _loadingArtistDetail = false;
+        });
+      }
+    }
+  }
+
+  List<Track> _activeProfileTracks() {
+    final p = _selectedArtistProfile;
+    if (p == null) return const [];
+    if (_artistProfileTab == 0) {
+      return p.latestTracks.isNotEmpty ? p.latestTracks : p.popularTracks;
+    }
+    if (_artistProfileTab == 1) return p.popularTracks;
+    return p.allTracks;
+  }
+
+  Widget _buildArtistProfileView() {
+    final artist = _selectedArtist!;
+    final followed = _c.isFollowingArtist(artist.artistId, artist.name);
+    final tracks = _activeProfileTracks();
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(8, 8, 12, 8),
+          child: Row(
+            children: [
+              IconButton(
+                onPressed: () => setState(() => _selectedArtist = null),
+                icon: const Icon(
+                  Icons.arrow_back_rounded,
+                  color: TerminalTheme.textPrimary,
+                ),
+              ),
+              Expanded(
+                child: Text(
+                  artist.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: TerminalTheme.textPrimary,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 17,
+                  ),
+                ),
+              ),
+              _PillChip(
+                label: followed ? 'Takipte' : '+ Takip Et',
+                active: !followed,
+                onTap: () async {
+                  HapticFeedback.selectionClick();
+                  if (followed) {
+                    await _c.unfollowArtist(artist.artistId);
+                  } else {
+                    await _c.followArtist(artist);
+                  }
+                },
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                tooltip: 'Sanatçıyı Engelle',
+                onPressed: () => _confirmAndBlockArtist(
+                  artistId: artist.artistId,
+                  artistName: artist.name,
+                  closeProfileOnBlock: true,
+                ),
+                icon: const Icon(
+                  Icons.block_rounded,
+                  size: 20,
+                  color: TerminalTheme.danger,
+                ),
+              ),
+              if (tracks.isNotEmpty) ...[
+                const SizedBox(width: 8),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: TerminalTheme.accent,
+                    foregroundColor: TerminalTheme.bg,
+                    elevation: 0,
+                    shape: const StadiumBorder(),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
+                    ),
+                  ),
+                  onPressed: () {
+                    HapticFeedback.selectionClick();
+                    _c.playTrack(tracks.first, fromList: tracks);
+                  },
+                  icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                  label: const Text(
+                    'Çal',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+          child: Row(
+            children: [
+              Expanded(
+                child: _SegmentButton(
+                  label: 'Son Şarkılar',
+                  active: _artistProfileTab == 0,
+                  onTap: () => setState(() => _artistProfileTab = 0),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _SegmentButton(
+                  label: 'Popüler',
+                  active: _artistProfileTab == 1,
+                  onTap: () => setState(() => _artistProfileTab = 1),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _SegmentButton(
+                  label: 'Tümü',
+                  active: _artistProfileTab == 2,
+                  onTap: () => setState(() => _artistProfileTab = 2),
+                ),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: _loadingArtistDetail
+              ? const _LoadingState(label: 'Sanatçı profili yükleniyor...')
+              : tracks.isEmpty
+                  ? const _EmptyState(
+                      icon: Icons.music_off_rounded,
+                      title: 'Şarkı bulunamadı',
+                      subtitle: 'Bu bölümde listelenecek şarkı yok.',
+                    )
+                  : _buildTrackListView(tracks),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildArtistsTab() {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 12, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: _SegmentButton(
+                  label: 'Son',
+                  active: _artistsSubTab == 0,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _artistsSubTab = 0);
+                    if (_c.followedLatestTracks.isEmpty &&
+                        _c.followedArtists.isNotEmpty) {
+                      _c.loadFollowedLatestTracks();
+                    }
+                  },
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _SegmentButton(
+                  label: 'Takip (${_c.followedArtists.length})',
+                  active: _artistsSubTab == 1,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _artistsSubTab = 1);
+                  },
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _SegmentButton(
+                  label: 'Engelli (${_c.blockedArtists.length})',
+                  active: _artistsSubTab == 2,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _artistsSubTab = 2);
+                  },
+                ),
+              ),
+              if (_artistsSubTab == 0) ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Yenile',
+                  onPressed: _c.loadFollowedLatestTracks,
+                  icon: const Icon(
+                    Icons.refresh_rounded,
+                    color: TerminalTheme.accent,
+                    size: 20,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        if (_artistsSubTab == 0)
+          Expanded(
+            child: _c.followedArtists.isEmpty
+                ? _EmptyState(
+                    icon: Icons.people_outline_rounded,
+                    title: 'Henüz takip ettiğiniz sanatçı yok',
+                    subtitle:
+                        'Takip ettiğiniz sanatçıların en son şarkıları burada listelenir.',
+                    actionLabel: 'Sanatçı Ara ve Takip Et',
+                    onAction: () => setState(() => _artistsSubTab = 1),
+                  )
+                : _c.isLoadingArtists && _c.followedLatestTracks.isEmpty
+                    ? const _LoadingState(label: 'Son şarkılar getiriliyor...')
+                    : RefreshIndicator(
+                        color: TerminalTheme.accent,
+                        backgroundColor: TerminalTheme.surfaceElevated,
+                        onRefresh: _c.loadFollowedLatestTracks,
+                        child: _c.followedLatestTracks.isEmpty
+                            ? ListView(
+                                physics: const AlwaysScrollableScrollPhysics(),
+                                children: const [
+                                  SizedBox(height: 80),
+                                  _EmptyState(
+                                    icon: Icons.refresh_rounded,
+                                    title: 'Henüz şarkı yüklenmedi',
+                                    subtitle:
+                                        'Aşağı çekin veya yenile butonuna dokunun.',
+                                  ),
+                                ],
+                              )
+                            : _buildTrackListView(_c.followedLatestTracks),
+                      ),
+          )
+        else if (_artistsSubTab == 2)
+          Expanded(
+            child: _c.blockedArtists.isEmpty
+                ? const _EmptyState(
+                    icon: Icons.block_rounded,
+                    title: 'Engellenen sanatçı yok',
+                    subtitle:
+                        'İstemediğiniz sanatçıları şarkı menüsünden (+) veya sanatçı profilinden engelleyebilirsiniz.',
+                  )
+                : ListView.separated(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 4,
+                    ),
+                    itemCount: _c.blockedArtists.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    itemBuilder: (ctx, idx) {
+                      final b = _c.blockedArtists[idx];
+                      return Container(
+                        padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+                        decoration: BoxDecoration(
+                          color: TerminalTheme.surface,
+                          borderRadius: BorderRadius.circular(
+                            TerminalTheme.radiusMd,
+                          ),
+                          border: Border.all(color: TerminalTheme.border),
+                        ),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 36,
+                              height: 36,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: TerminalTheme.danger.withValues(
+                                  alpha: 0.14,
+                                ),
+                                borderRadius: BorderRadius.circular(
+                                  TerminalTheme.radiusPill,
+                                ),
+                              ),
+                              child: const Icon(
+                                Icons.block_rounded,
+                                color: TerminalTheme.danger,
+                                size: 18,
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                b.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: TerminalTheme.textPrimary,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 14.5,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            OutlinedButton(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: TerminalTheme.accent,
+                                side: const BorderSide(
+                                  color: TerminalTheme.border,
+                                ),
+                                shape: const StadiumBorder(),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 6,
+                                ),
+                              ),
+                              onPressed: () {
+                                HapticFeedback.selectionClick();
+                                _c.unblockArtist(b);
+                                _showSnack('${b.name} engeli kaldırıldı');
+                              },
+                              child: const Text(
+                                'Engeli Kaldır',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+          )
+        else
+          Expanded(
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    decoration: BoxDecoration(
+                      color: TerminalTheme.surface,
+                      borderRadius: BorderRadius.circular(
+                        TerminalTheme.radiusPill,
+                      ),
+                      border: Border.all(color: TerminalTheme.border),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.person_search_rounded,
+                          size: 19,
+                          color: TerminalTheme.accent,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: TextField(
+                            controller: _artistSearchController,
+                            style: const TextStyle(
+                              color: TerminalTheme.textPrimary,
+                              fontSize: 14.5,
+                            ),
+                            cursorColor: TerminalTheme.accent,
+                            textInputAction: TextInputAction.search,
+                            onChanged: (_) => setState(() {}),
+                            onSubmitted: (q) => _c.searchArtists(q),
+                            decoration: const InputDecoration(
+                              isDense: true,
+                              border: InputBorder.none,
+                              hintText: 'Sanatçı ara ve takip et...',
+                              hintStyle: TextStyle(
+                                color: TerminalTheme.textMuted,
+                                fontSize: 14,
+                              ),
+                              contentPadding: EdgeInsets.symmetric(
+                                vertical: 12,
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (_artistSearchController.text.isNotEmpty)
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () {
+                              _artistSearchController.clear();
+                              _c.searchArtists('');
+                              setState(() {});
+                            },
+                            icon: const Icon(
+                              Icons.close_rounded,
+                              size: 18,
+                              color: TerminalTheme.textMuted,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: _artistSearchController.text.trim().isNotEmpty
+                      ? (_c.isLoadingArtists && _c.artistSearchResults.isEmpty
+                          ? const _LoadingState(label: 'Sanatçı aranıyor...')
+                          : ListView.separated(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 4,
+                              ),
+                              itemCount: _c.artistSearchResults.length,
+                              separatorBuilder: (_, __) =>
+                                  const SizedBox(height: 8),
+                              itemBuilder: (ctx, idx) {
+                                final a = _c.artistSearchResults[idx];
+                                final followed = _c.isFollowingArtist(
+                                  a.artistId,
+                                  a.name,
+                                );
+                                return _ArtistTile(
+                                  name: a.name,
+                                  followed: followed,
+                                  onTap: () => _openArtistDetail(a),
+                                  onLongPress: () => _showArtistActions(a),
+                                  onToggleFollow: () async {
+                                    HapticFeedback.selectionClick();
+                                    if (followed) {
+                                      await _c.unfollowArtist(a.artistId);
+                                    } else {
+                                      await _c.followArtist(a);
+                                    }
+                                  },
+                                  onBlock: () => _confirmAndBlockArtist(
+                                    artistId: a.artistId,
+                                    artistName: a.name,
+                                  ),
+                                );
+                              },
+                            ))
+                      : _c.followedArtists.isEmpty
+                          ? const _EmptyState(
+                              icon: Icons.person_search_rounded,
+                              title: 'Sanatçı keşfet',
+                              subtitle:
+                                  'Yukarıdan sanatçı arayıp tek dokunuşla takip edebilirsiniz.',
+                            )
+                          : ListView.separated(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 4,
+                              ),
+                              itemCount: _c.followedArtists.length,
+                              separatorBuilder: (_, __) =>
+                                  const SizedBox(height: 8),
+                              itemBuilder: (ctx, idx) {
+                                final a = _c.followedArtists[idx];
+                                return _ArtistTile(
+                                  name: a.name,
+                                  followed: true,
+                                  onTap: () => _openArtistDetail(a),
+                                  onLongPress: () => _showArtistActions(a),
+                                  onToggleFollow: () {
+                                    HapticFeedback.selectionClick();
+                                    _c.unfollowArtist(a.artistId);
+                                  },
+                                  onBlock: () => _confirmAndBlockArtist(
+                                    artistId: a.artistId,
+                                    artistName: a.name,
+                                  ),
+                                );
+                              },
+                            ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  List<Track> _currentDiscoverTracks() {
+    if (_showingSearch) return _c.searchResults;
+    if (_discoverFilter == 2 && _c.history.isNotEmpty) return _c.history;
+    if (_discoverFilter == 3) return _c.favorites;
+    if (_discoverFilter == 1) return _c.recommendations;
+    return _c.discoverTrending.isNotEmpty
+        ? _c.discoverTrending
+        : _c.recommendations;
+  }
+
+  Widget _buildDiscoverTab() {
+    final activeFilter =
+        (_discoverFilter == 2 && _c.history.isEmpty) ? 0 : _discoverFilter;
+    final searchFocused = _searchFocusNode.hasFocus;
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            decoration: BoxDecoration(
+              color: TerminalTheme.surface,
+              borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+              border: Border.all(
+                color: searchFocused
+                    ? TerminalTheme.accent
+                    : TerminalTheme.border,
+                width: searchFocused ? 1.2 : 1,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.search_rounded,
+                  size: 20,
+                  color: searchFocused
+                      ? TerminalTheme.accent
+                      : TerminalTheme.textMuted,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _searchController,
+                    focusNode: _searchFocusNode,
+                    style: const TextStyle(
+                      color: TerminalTheme.textPrimary,
+                      fontSize: 14.5,
+                    ),
+                    cursorColor: TerminalTheme.accent,
+                    textInputAction: TextInputAction.search,
+                    onChanged: (_) => setState(() {}),
+                    onSubmitted: (_) => _runSearch(),
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      border: InputBorder.none,
+                      hintText: 'Şarkı, sanatçı veya albüm ara...',
+                      hintStyle: TextStyle(
+                        color: TerminalTheme.textMuted,
+                        fontSize: 14,
+                      ),
+                      contentPadding: EdgeInsets.symmetric(vertical: 12),
+                    ),
+                  ),
+                ),
+                if (_searchController.text.isNotEmpty || _showingSearch)
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(
+                      Icons.close_rounded,
+                      size: 18,
+                      color: TerminalTheme.textSecondary,
+                    ),
+                    onPressed: _clearSearch,
+                  ),
+              ],
+            ),
+          ),
+        ),
+        if (!_showingSearch)
+          SizedBox(
+            height: 40,
+            child: ListView(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              scrollDirection: Axis.horizontal,
+              children: [
+                _PillChip(
+                  label: 'Keşfet',
+                  active: activeFilter == 0,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _discoverFilter = 0);
+                    if (_c.discoverTrending.isEmpty &&
+                        _c.discoverNewReleases.isEmpty) {
+                      _c.loadDiscoverFeed();
+                    }
+                  },
+                ),
+                const SizedBox(width: 8),
+                _PillChip(
+                  label: 'Önerilenler',
+                  active: activeFilter == 1,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _discoverFilter = 1);
+                  },
+                ),
+                if (_c.history.isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  _PillChip(
+                    label: 'Son Dinlenenler',
+                    active: activeFilter == 2,
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(() => _discoverFilter = 2);
+                    },
+                  ),
+                ],
+                const SizedBox(width: 8),
+                _PillChip(
+                  label: _c.favorites.isEmpty
+                      ? 'Favoriler'
+                      : 'Favoriler (${_c.favorites.length})',
+                  active: activeFilter == 3,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _discoverFilter = 3);
+                  },
+                ),
+              ],
+            ),
+          ),
+        if (!_showingSearch && activeFilter == 0)
+          Expanded(child: _buildDiscoverFeedView())
+        else ...[
+          if (_showingSearch && _c.searchArtistsResults.isNotEmpty) ...[
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 2, 16, 6),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'SANATÇILAR',
+                  style: TextStyle(
+                    fontFamily: TerminalTheme.monoFont,
+                    color: TerminalTheme.textMuted,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.5,
+                  ),
+                ),
+              ),
+            ),
+            SizedBox(
+              height: 54,
+              child: ListView.separated(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                scrollDirection: Axis.horizontal,
+                itemCount: _c.searchArtistsResults.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 8),
+                itemBuilder: (ctx, i) {
+                  final a = _c.searchArtistsResults[i];
+                  final initial = a.name.isNotEmpty
+                      ? a.name.characters.first.toUpperCase()
+                      : '?';
+                  return InkWell(
+                    borderRadius: BorderRadius.circular(TerminalTheme.radiusLg),
+                    onTap: () => _openArtistDetail(a),
+                    onLongPress: () => _showArtistActions(a),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: TerminalTheme.surface,
+                        borderRadius: BorderRadius.circular(
+                          TerminalTheme.radiusLg,
+                        ),
+                        border: Border.all(color: TerminalTheme.border),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          CircleAvatar(
+                            radius: 15,
+                            backgroundColor: TerminalTheme.accentDim,
+                            child: Text(
+                              initial,
+                              style: const TextStyle(
+                                color: TerminalTheme.accent,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            a.name,
+                            style: const TextStyle(
+                              color: TerminalTheme.textPrimary,
+                              fontWeight: FontWeight.w600,
+                              fontSize: 13.5,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          const Icon(
+                            Icons.chevron_right_rounded,
+                            size: 16,
+                            color: TerminalTheme.textMuted,
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 6),
+          ],
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _showingSearch
+                        ? 'ARAMA SONUÇLARI'
+                        : activeFilter == 2
+                            ? 'SON DİNLENENLER'
+                            : activeFilter == 3
+                                ? 'FAVORİLERİM'
+                                : 'ÖNERİLENLER',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontFamily: TerminalTheme.monoFont,
+                      color: TerminalTheme.textMuted,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.5,
+                    ),
+                  ),
+                ),
+                if (!_showingSearch && activeFilter == 1) ...[
+                  const SizedBox(width: 8),
+                  InkWell(
+                    borderRadius:
+                        BorderRadius.circular(TerminalTheme.radiusPill),
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      _c.loadRecommendations();
+                    },
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      child: Text(
+                        'Yenile',
+                        style: TextStyle(
+                          color: TerminalTheme.accent,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          Expanded(
+            child: _c.isLoadingList && _currentDiscoverTracks().isEmpty
+                ? const _LoadingState(label: 'Müzikler yükleniyor...')
+                : RefreshIndicator(
+                    color: TerminalTheme.accent,
+                    backgroundColor: TerminalTheme.surfaceElevated,
+                    onRefresh: () async {
+                      if (_showingSearch &&
+                          _searchController.text.trim().isNotEmpty) {
+                        await _c.search(_searchController.text.trim());
+                      } else if (activeFilter == 1) {
+                        await _c.loadRecommendations();
+                      } else {
+                        await _c.refreshLibrary();
+                      }
+                    },
+                    child: _currentDiscoverTracks().isEmpty
+                        ? ListView(
+                            physics: const AlwaysScrollableScrollPhysics(),
+                            children: [
+                              const SizedBox(height: 64),
+                              _EmptyState(
+                                icon: _showingSearch
+                                    ? Icons.search_off_rounded
+                                    : activeFilter == 3
+                                        ? Icons.star_outline_rounded
+                                        : Icons.explore_outlined,
+                                title: _showingSearch
+                                    ? 'Sonuç bulunamadı'
+                                    : activeFilter == 3
+                                        ? 'Henüz favori şarkınız yok'
+                                        : 'Henüz öneri yok',
+                                subtitle: _showingSearch
+                                    ? 'Farklı bir şarkı veya sanatçı adı deneyin.'
+                                    : activeFilter == 3
+                                        ? 'Beğendiğiniz şarkıları yıldız ikonuna basarak kaydedin.'
+                                        : 'Aşağı çekip yenileyin veya yukarıdan arama yapın.',
+                              ),
+                            ],
+                          )
+                        : _buildTrackListView(_currentDiscoverTracks()),
+                  ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildDiscoverFeedView() {
+    final activeGenre = _c.activeDiscoverGenre;
+    final artists = _c.discoverArtists;
+    final fresh = _c.discoverNewReleases;
+    final trending = _c.discoverTrending.isNotEmpty
+        ? _c.discoverTrending
+        : _c.recommendations;
+    final isLoading =
+        _c.isLoadingDiscover && artists.isEmpty && fresh.isEmpty && trending.isEmpty;
+
+    return RefreshIndicator(
+      color: TerminalTheme.accent,
+      backgroundColor: TerminalTheme.surfaceElevated,
+      onRefresh: () =>
+          _c.loadDiscoverFeed(genre: activeGenre, forceRefresh: true),
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(0, 8, 0, 16),
+        children: [
+          // Genre / mood selector strip
+          SizedBox(
+            height: 36,
+            child: ListView.separated(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              scrollDirection: Axis.horizontal,
+              itemCount: YtmClient.discoverGenres.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 6),
+              itemBuilder: (ctx, i) {
+                final g = YtmClient.discoverGenres[i];
+                final selected = g == activeGenre;
+                return InkWell(
+                  borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    _c.loadDiscoverFeed(genre: g, forceRefresh: true);
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 7,
+                    ),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? TerminalTheme.accentDim
+                          : TerminalTheme.surface,
+                      borderRadius: BorderRadius.circular(
+                        TerminalTheme.radiusPill,
+                      ),
+                      border: Border.all(
+                        color: selected
+                            ? TerminalTheme.accent.withValues(alpha: 0.7)
+                            : TerminalTheme.border,
+                      ),
+                    ),
+                    child: Text(
+                      g,
+                      style: TextStyle(
+                        color: selected
+                            ? TerminalTheme.accent
+                            : TerminalTheme.textSecondary,
+                        fontSize: 12,
+                        fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          const SizedBox(height: 12),
+
+          if (isLoading)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 48),
+              child: _LoadingState(
+                label: 'Yeni şarkılar ve sanatçılar keşfediliyor...',
+              ),
+            )
+          else if (_c.isLoadingDiscover)
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: LinearProgressIndicator(
+                minHeight: 2,
+                color: TerminalTheme.accent,
+                backgroundColor: TerminalTheme.surfaceMuted,
+              ),
+            ),
+
+          if (!isLoading && artists.isNotEmpty) ...[
+            _buildDiscoverSectionHeader(
+              title: activeGenre == 'Tümü'
+                  ? 'POPÜLER & YENİ SANATÇILAR'
+                  : '$activeGenre • SANATÇILAR',
+              actionLabel: 'Yenile',
+              onAction: () =>
+                  _c.loadDiscoverFeed(genre: activeGenre, forceRefresh: true),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              height: 112,
+              child: ListView.separated(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                scrollDirection: Axis.horizontal,
+                itemCount: artists.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 10),
+                itemBuilder: (ctx, i) {
+                  final artist = artists[i];
+                  final followed = _c.isFollowingArtist(
+                    artist.artistId,
+                    artist.name,
+                  );
+                  return _HoverArtistCard(
+                    artist: artist,
+                    followed: followed,
+                    onTap: () => _openArtistDetail(artist.toFollowedArtist()),
+                    onLongPress: () =>
+                        _showArtistActions(artist.toFollowedArtist()),
+                    onToggleFollow: () async {
+                      HapticFeedback.selectionClick();
+                      if (followed) {
+                        await _c.unfollowArtist(artist.artistId);
+                      } else {
+                        await _c.followArtist(artist.toFollowedArtist());
+                        _showSnack('${artist.name} takip edildi');
+                      }
+                    },
+                    onShowActions: () =>
+                        _showArtistActions(artist.toFollowedArtist()),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 16),
+          ],
+
+          if (!isLoading && fresh.isNotEmpty) ...[
+            _buildDiscoverSectionHeader(
+              title: 'YENİ ÇIKANLAR',
+              badge: 'YENİ',
+              actionLabel: 'Tümünü Çal',
+              onAction: () {
+                HapticFeedback.selectionClick();
+                _c.playTrack(fresh.first, fromList: fresh);
+              },
+            ),
+            const SizedBox(height: 8),
+            for (var i = 0; i < fresh.length; i++)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: _buildTrackCard(
+                  fresh[i],
+                  index: i,
+                  fromList: fresh,
+                  tagLabel: 'YENİ',
+                ),
+              ),
+            const SizedBox(height: 8),
+          ],
+
+          if (!isLoading && trending.isNotEmpty) ...[
+            _buildDiscoverSectionHeader(
+              title: activeGenre == 'Tümü'
+                  ? 'TRENDLER & HİT ŞARKILAR'
+                  : '${activeGenre.toUpperCase()} • ÖNE ÇIKANLAR',
+              actionLabel: 'Tümünü Çal',
+              onAction: () {
+                HapticFeedback.selectionClick();
+                _c.playTrack(trending.first, fromList: trending);
+              },
+            ),
+            const SizedBox(height: 8),
+            for (var i = 0; i < trending.length; i++)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: _buildTrackCard(
+                  trending[i],
+                  index: i,
+                  fromList: trending,
+                ),
+              ),
+          ],
+
+          if (!isLoading &&
+              artists.isEmpty &&
+              fresh.isEmpty &&
+              trending.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 48),
+              child: _EmptyState(
+                icon: Icons.explore_outlined,
+                title: 'Keşfet akışı yüklenemedi',
+                subtitle: 'Aşağı çekip yenileyin veya yukarıdan arama yapın.',
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDiscoverSectionHeader({
+    required String title,
+    String? badge,
+    String? actionLabel,
+    VoidCallback? onAction,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Row(
+        children: [
+          if (badge != null) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: TerminalTheme.accentDim,
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(
+                  color: TerminalTheme.accent.withValues(alpha: 0.45),
+                ),
+              ),
+              child: Text(
+                badge,
+                style: const TextStyle(
+                  fontFamily: TerminalTheme.monoFont,
+                  color: TerminalTheme.accent,
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
+          Expanded(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontFamily: TerminalTheme.monoFont,
+                color: TerminalTheme.textMuted,
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.5,
+              ),
+            ),
+          ),
+          if (actionLabel != null && onAction != null) ...[
+            const SizedBox(width: 8),
+            InkWell(
+              borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+              onTap: onAction,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                child: Text(
+                  actionLabel,
+                  style: const TextStyle(
+                    color: TerminalTheme.accent,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPlaylistsTab() {
+    if (_selectedPlaylist != null || _showingFavorites) {
+      final title =
+          _showingFavorites ? 'Favorilerim' : _selectedPlaylist!.name;
+      final listTracks = _showingFavorites ? _c.favorites : _playlistTracks;
+
+      return Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 8, 16, 8),
+            child: Row(
+              children: [
+                IconButton(
+                  onPressed: _closePlaylistDetail,
+                  icon: const Icon(
+                    Icons.arrow_back_rounded,
+                    color: TerminalTheme.textPrimary,
+                  ),
+                ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: TerminalTheme.textPrimary,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 17,
+                        ),
+                      ),
+                      Text(
+                        '${listTracks.length} şarkı',
+                        style: const TextStyle(
+                          fontFamily: TerminalTheme.monoFont,
+                          color: TerminalTheme.textMuted,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (listTracks.isNotEmpty)
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: TerminalTheme.accent,
+                      foregroundColor: TerminalTheme.bg,
+                      elevation: 0,
+                      shape: const StadiumBorder(),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 9,
+                      ),
+                    ),
+                    onPressed: () {
+                      HapticFeedback.selectionClick();
+                      _c.playTrack(listTracks.first, fromList: listTracks);
+                    },
+                    icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                    label: const Text(
+                      'Çal',
+                      style: TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: listTracks.isEmpty
+                ? const _EmptyState(
+                    icon: Icons.queue_music_rounded,
+                    title: 'Bu listede henüz şarkı yok',
+                    subtitle: 'Keşfet kısmından + butonuna basarak ekleyin.',
+                  )
+                : _buildTrackListView(
+                    listTracks,
+                    onRemoveFromPlaylist: _selectedPlaylist != null
+                        ? (t) async {
+                            await _c.removeTrackFromPlaylist(
+                              _selectedPlaylist!.id,
+                              t.videoId,
+                            );
+                            final refreshed = await _c.getPlaylistTracks(
+                              _selectedPlaylist!.id,
+                            );
+                            if (mounted) {
+                              setState(() => _playlistTracks = refreshed);
+                            }
+                          }
+                        : null,
+                  ),
+          ),
+        ],
+      );
+    }
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+      children: [
+        ElevatedButton.icon(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: TerminalTheme.accentDim,
+            foregroundColor: TerminalTheme.accent,
+            elevation: 0,
+            side: BorderSide(
+              color: TerminalTheme.accent.withValues(alpha: 0.45),
+            ),
+            padding: const EdgeInsets.symmetric(vertical: 14),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+            ),
+          ),
+          onPressed: () => _showCreatePlaylistDialog(),
+          icon: const Icon(Icons.add_rounded, size: 20),
+          label: const Text(
+            'Yeni Liste Oluştur',
+            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5),
+          ),
+        ),
+        const SizedBox(height: 14),
+        _PlaylistTile(
+          icon: Icons.star_rounded,
+          title: 'Favorilerim',
+          count: _c.favorites.length,
+          onTap: _openFavorites,
+        ),
+        const SizedBox(height: 8),
+        ..._c.playlists.map(
+          (pl) => Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: _PlaylistTile(
+              icon: Icons.queue_music_rounded,
+              title: pl.name,
+              count: pl.trackCount,
+              onTap: () => _openPlaylist(pl),
+              onDelete: () => _confirmDeletePlaylist(pl),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildQueueTab() {
+    final tracks = _c.queue;
+    if (tracks.isEmpty) {
+      return const _EmptyState(
+        icon: Icons.queue_music_rounded,
+        title: 'Çalma sırası boş',
+        subtitle: 'Keşfet sekmesinden bir şarkı seçerek hemen dinlemeye başlayın.',
+      );
+    }
+    return _buildTrackListView(tracks, isQueue: true);
+  }
+
+  Widget _buildTrackListView(
+    List<Track> tracks, {
+    bool isQueue = false,
+    Future<void> Function(Track)? onRemoveFromPlaylist,
+  }) {
+    return ListView.separated(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+      itemCount: tracks.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 8),
+      itemBuilder: (context, index) => _buildTrackCard(
+        tracks[index],
+        index: index,
+        fromList: tracks,
+        isQueue: isQueue,
+        onRemoveFromPlaylist: onRemoveFromPlaylist,
+      ),
+    );
+  }
+
+  Widget _buildTrackCard(
+    Track track, {
+    required int index,
+    required List<Track> fromList,
+    bool isQueue = false,
+    String? tagLabel,
+    Future<void> Function(Track)? onRemoveFromPlaylist,
+  }) {
+    final isCurrent = _c.currentTrack?.videoId == track.videoId;
+    final isFav = _c.isFavorite(track.videoId);
+
+    return _HoverTrackCard(
+      track: track,
+      index: index,
+      isCurrent: isCurrent,
+      isPlaying: _c.isPlaying,
+      isFav: isFav,
+      tagLabel: tagLabel,
+      onTap: () {
+        HapticFeedback.selectionClick();
+        if (isQueue) {
+          _c.playTrack(track);
+        } else {
+          _c.playTrack(track, fromList: fromList);
+        }
+      },
+      onLongPress: () {
+        HapticFeedback.mediumImpact();
+        _showTrackActions(track);
+      },
+      onToggleFav: () {
+        HapticFeedback.selectionClick();
+        _c.toggleFavorite(track);
+      },
+      onMore: () => _showTrackActions(track),
+      onRemove: onRemoveFromPlaylist != null
+          ? () => onRemoveFromPlaylist(track)
+          : null,
+    );
+  }
+
+  Widget _buildMiniPlayer() {
+    final track = _c.currentTrack;
+    if (track == null) return const SizedBox.shrink();
+
+    final totalMs = _c.duration.inMilliseconds;
+    final posMs = _c.position.inMilliseconds.clamp(0, totalMs > 0 ? totalMs : 1);
+    final progress = totalMs > 0 ? (posMs / totalMs).clamp(0.0, 1.0) : 0.0;
+    final hasPlaybackError = !_c.isBuffering &&
+        _c.statusMessage != null &&
+        _c.statusMessage!.startsWith('playback error:');
+
+    return Container(
+      key: const Key('mini_player_card'),
+      margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+      decoration: BoxDecoration(
+        color: TerminalTheme.surfaceElevated,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: hasPlaybackError
+              ? TerminalTheme.danger.withValues(alpha: 0.6)
+              : TerminalTheme.accent.withValues(alpha: 0.35),
+        ),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(13),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              height: 2.5,
+              child: LinearProgressIndicator(
+                value: _c.isBuffering ? null : progress,
+                backgroundColor: TerminalTheme.border,
+                color: hasPlaybackError
+                    ? TerminalTheme.danger
+                    : TerminalTheme.accent,
+              ),
+            ),
+            InkWell(
+              onTap: _openNowPlayingSheet,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 38,
+                      height: 38,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: hasPlaybackError
+                            ? TerminalTheme.danger.withValues(alpha: 0.14)
+                            : TerminalTheme.accentDim,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: _c.isBuffering
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: TerminalTheme.accent,
+                              ),
+                            )
+                          : Icon(
+                              hasPlaybackError
+                                  ? Icons.error_outline_rounded
+                                  : _c.isPlaying
+                                      ? Icons.graphic_eq_rounded
+                                      : Icons.music_note_rounded,
+                              color: hasPlaybackError
+                                  ? TerminalTheme.danger
+                                  : TerminalTheme.accent,
+                              size: 20,
+                            ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            track.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: TerminalTheme.textPrimary,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13.5,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _c.isBuffering
+                                ? 'Bağlanıyor...'
+                                : hasPlaybackError
+                                    ? _friendlyPlaybackError(_c.statusMessage!)
+                                    : '${track.artist}  •  ${_formatClock(_c.position.inSeconds)} / ${Track.formatDuration(_c.duration.inSeconds)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: hasPlaybackError
+                                  ? TerminalTheme.warning
+                                  : TerminalTheme.textSecondary,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    if (hasPlaybackError)
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          backgroundColor: TerminalTheme.accentDim,
+                          foregroundColor: TerminalTheme.accent,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          minimumSize: const Size(0, 36),
+                          shape: const StadiumBorder(),
+                        ),
+                        onPressed: () {
+                          HapticFeedback.selectionClick();
+                          _c.retryCurrentTrack();
+                        },
+                        child: const Text(
+                          'Tekrar Dene',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      )
+                    else ...[
+                      Material(
+                        color: TerminalTheme.accent,
+                        shape: const CircleBorder(),
+                        child: InkWell(
+                          customBorder: const CircleBorder(),
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            _c.togglePlayPause();
+                          },
+                          child: SizedBox(
+                            width: 40,
+                            height: 40,
+                            child: Icon(
+                              _c.isPlaying
+                                  ? Icons.pause_rounded
+                                  : Icons.play_arrow_rounded,
+                              color: TerminalTheme.bg,
+                              size: 24,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      IconButton(
+                        tooltip: 'Sonraki',
+                        onPressed: () {
+                          HapticFeedback.selectionClick();
+                          _c.next();
+                        },
+                        icon: const Icon(
+                          Icons.skip_next_rounded,
+                          color: TerminalTheme.textPrimary,
+                          size: 26,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBottomNav() {
+    return Container(
+      decoration: const BoxDecoration(
+        color: TerminalTheme.bg,
+        border: Border(
+          top: BorderSide(color: TerminalTheme.border, width: 0.75),
+        ),
+      ),
+      child: BottomNavigationBar(
+        currentIndex: _tabIndex,
+        onTap: (i) {
+          HapticFeedback.selectionClick();
+          setState(() {
+            _tabIndex = i;
+            _selectedArtist = null;
+            if (i != 2) _closePlaylistDetail();
+          });
+          if (i == 1 &&
+              _artistsSubTab == 0 &&
+              _c.followedArtists.isNotEmpty &&
+              _c.followedLatestTracks.isEmpty) {
+            _c.loadFollowedLatestTracks();
+          }
+        },
+        backgroundColor: TerminalTheme.bg,
+        selectedItemColor: TerminalTheme.accent,
+        unselectedItemColor: TerminalTheme.textMuted,
+        type: BottomNavigationBarType.fixed,
+        elevation: 0,
+        selectedFontSize: 11.5,
+        unselectedFontSize: 11,
+        items: [
+          const BottomNavigationBarItem(
+            icon: Icon(Icons.explore_outlined),
+            activeIcon: Icon(Icons.explore_rounded),
+            label: 'Keşfet',
+          ),
+          const BottomNavigationBarItem(
+            icon: Icon(Icons.person_outline_rounded),
+            activeIcon: Icon(Icons.person_rounded),
+            label: 'Sanatçılar',
+          ),
+          const BottomNavigationBarItem(
+            icon: Icon(Icons.library_music_outlined),
+            activeIcon: Icon(Icons.library_music_rounded),
+            label: 'Listeler',
+          ),
+          BottomNavigationBarItem(
+            icon: const Icon(Icons.queue_music_rounded),
+            label: _c.queue.isEmpty ? 'Sıra' : 'Sıra (${_c.queue.length})',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+String _formatClock(int seconds) {
+  if (seconds <= 0) return '00:00';
+  return Track.formatDuration(seconds);
+}
+
+String _friendlyPlaybackError(String raw) {
+  final cleaned = raw.replaceFirst('playback error:', '').trim();
+  if (cleaned.isEmpty ||
+      cleaned.contains('Source error') ||
+      cleaned.contains('403') ||
+      cleaned.contains('502')) {
+    return 'Ses akışı alınamadı — tekrar deneyin';
+  }
+  return cleaned;
+}
+
+class _SheetHandle extends StatelessWidget {
+  const _SheetHandle();
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Container(
+        width: 38,
+        height: 4,
+        decoration: BoxDecoration(
+          color: TerminalTheme.border,
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+        ),
+      ),
+    );
+  }
+}
+
+class _HeaderIconPill extends StatelessWidget {
+  final IconData icon;
+  final String tooltip;
+  final bool showBadgeDot;
+  final bool active;
+  final VoidCallback onTap;
+
+  const _HeaderIconPill({
+    super.key,
+    required this.icon,
+    required this.tooltip,
+    this.showBadgeDot = false,
+    this.active = false,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: active ? TerminalTheme.accentDim : TerminalTheme.surface,
+        borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+          onTap: onTap,
+          child: Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+              border: Border.all(
+                color: active
+                    ? TerminalTheme.accent.withValues(alpha: 0.5)
+                    : TerminalTheme.border,
+              ),
+            ),
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Icon(
+                  icon,
+                  size: 19,
+                  color: active
+                      ? TerminalTheme.accent
+                      : TerminalTheme.textPrimary,
+                ),
+                if (showBadgeDot)
+                  Positioned(
+                    top: 7,
+                    right: 7,
+                    child: Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        color: TerminalTheme.accent,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: TerminalTheme.bg,
+                          width: 1.5,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PillChip extends StatelessWidget {
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  const _PillChip({
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: active ? TerminalTheme.accentDim : TerminalTheme.surface,
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+          border: Border.all(
+            color: active
+                ? TerminalTheme.accent.withValues(alpha: 0.6)
+                : TerminalTheme.border,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: active ? TerminalTheme.accent : TerminalTheme.textSecondary,
+            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+            fontSize: 12.5,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SegmentButton extends StatelessWidget {
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  const _SegmentButton({
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(TerminalTheme.radiusSm),
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: active ? TerminalTheme.accentDim : TerminalTheme.surface,
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusSm),
+          border: Border.all(
+            color: active
+                ? TerminalTheme.accent.withValues(alpha: 0.55)
+                : TerminalTheme.border,
+          ),
+        ),
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: active ? TerminalTheme.accent : TerminalTheme.textSecondary,
+            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+            fontSize: 12.5,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SettingsToggleTile extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final bool value;
+  final String activeLabel;
+  final VoidCallback onTap;
+
+  const _SettingsToggleTile({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.value,
+    required this.activeLabel,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+        decoration: BoxDecoration(
+          color: TerminalTheme.surfaceElevated,
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+          border: Border.all(color: TerminalTheme.border),
+        ),
+        child: Row(
+          children: [
+            Icon(icon, color: TerminalTheme.accent, size: 22),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      color: TerminalTheme.textPrimary,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 14,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle,
+                    style: const TextStyle(
+                      color: TerminalTheme.textSecondary,
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                color: value
+                    ? TerminalTheme.accentDim
+                    : TerminalTheme.surfaceMuted,
+                borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+                border: Border.all(
+                  color: value
+                      ? TerminalTheme.accent.withValues(alpha: 0.5)
+                      : TerminalTheme.border,
+                ),
+              ),
+              child: Text(
+                activeLabel,
+                style: TextStyle(
+                  fontFamily: TerminalTheme.monoFont,
+                  color: value ? TerminalTheme.accent : TerminalTheme.textMuted,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _LoadingState extends StatelessWidget {
+  final String label;
+
+  const _LoadingState({required this.label});
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const SizedBox(
+            width: 24,
+            height: 24,
+            child: CircularProgressIndicator(
+              strokeWidth: 2.2,
+              color: TerminalTheme.accent,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            label,
+            style: const TextStyle(
+              fontFamily: TerminalTheme.monoFont,
+              color: TerminalTheme.textSecondary,
+              fontSize: 12.5,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _EmptyState extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+
+  const _EmptyState({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    this.actionLabel,
+    this.onAction,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 52,
+              height: 52,
+              decoration: BoxDecoration(
+                color: TerminalTheme.surfaceElevated,
+                shape: BoxShape.circle,
+                border: Border.all(color: TerminalTheme.border),
+              ),
+              child: Icon(icon, color: TerminalTheme.textMuted, size: 24),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: TerminalTheme.textPrimary,
+                fontWeight: FontWeight.w600,
+                fontSize: 15,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              subtitle,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: TerminalTheme.textSecondary,
+                fontSize: 13,
+                height: 1.4,
+              ),
+            ),
+            if (actionLabel != null && onAction != null) ...[
+              const SizedBox(height: 16),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: TerminalTheme.accentDim,
+                  foregroundColor: TerminalTheme.accent,
+                  elevation: 0,
+                  shape: const StadiumBorder(),
+                  side: BorderSide(
+                    color: TerminalTheme.accent.withValues(alpha: 0.5),
+                  ),
+                ),
+                onPressed: onAction,
+                child: Text(
+                  actionLabel!,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _NowPlayingSheet extends StatefulWidget {
+  final PlayerController controller;
+  final void Function(Track track) onOpenArtist;
+  final void Function(Track track) onOpenTrackActions;
+  final VoidCallback onOpenQueue;
+  final void Function(String msg) onMessage;
+
+  const _NowPlayingSheet({
+    required this.controller,
+    required this.onOpenArtist,
+    required this.onOpenTrackActions,
+    required this.onOpenQueue,
+    required this.onMessage,
+  });
+
+  @override
+  State<_NowPlayingSheet> createState() => _NowPlayingSheetState();
+}
+
+class _NowPlayingSheetState extends State<_NowPlayingSheet> {
+  double? _dragValue;
+
+  PlayerController get _c => widget.controller;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _c,
+      builder: (context, _) {
+        final track = _c.currentTrack;
+        if (track == null) {
+          return const SizedBox.shrink();
+        }
+
+        final totalMs = _c.duration.inMilliseconds;
+        final posMs =
+            _c.position.inMilliseconds.clamp(0, totalMs > 0 ? totalMs : 1);
+        final progress = totalMs > 0 ? posMs / totalMs : 0.0;
+        final sliderValue = (_dragValue ?? progress).clamp(0.0, 1.0);
+        final displaySeconds = _dragValue != null && totalMs > 0
+            ? ((totalMs * sliderValue) / 1000).round()
+            : _c.position.inSeconds;
+        final hasPlaybackError = !_c.isBuffering &&
+            _c.statusMessage != null &&
+            _c.statusMessage!.startsWith('playback error:');
+        final isFav = _c.isFavorite(track.videoId);
+        final isFollowing = _c.isFollowingArtist(track.artistId, track.artist);
+
+        return SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const _SheetHandle(),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: TerminalTheme.surface,
+                        borderRadius: BorderRadius.circular(
+                          TerminalTheme.radiusPill,
+                        ),
+                        border: Border.all(color: TerminalTheme.border),
+                      ),
+                      child: Text(
+                        _c.lowDataMode ? 'TASARRUF MODU' : 'YÜKSEK SES',
+                        style: const TextStyle(
+                          fontFamily: TerminalTheme.monoFont,
+                          color: TerminalTheme.textSecondary,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      tooltip: 'Kapat',
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        color: TerminalTheme.textSecondary,
+                        size: 28,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+                Center(
+                  child: Container(
+                    width: 112,
+                    height: 112,
+                    decoration: BoxDecoration(
+                      color: TerminalTheme.surface,
+                      borderRadius: BorderRadius.circular(24),
+                      border: Border.all(
+                        color: hasPlaybackError
+                            ? TerminalTheme.danger.withValues(alpha: 0.6)
+                            : TerminalTheme.accent.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Center(
+                      child: _c.isBuffering
+                          ? const SizedBox(
+                              width: 34,
+                              height: 34,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.5,
+                                color: TerminalTheme.accent,
+                              ),
+                            )
+                          : Icon(
+                              hasPlaybackError
+                                  ? Icons.error_outline_rounded
+                                  : _c.isPlaying
+                                      ? Icons.graphic_eq_rounded
+                                      : Icons.headphones_rounded,
+                              size: 46,
+                              color: hasPlaybackError
+                                  ? TerminalTheme.danger
+                                  : TerminalTheme.accent,
+                            ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 22),
+                Text(
+                  track.title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: TerminalTheme.textPrimary,
+                    fontSize: 21,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.3,
+                    height: 1.25,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Center(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(
+                      TerminalTheme.radiusPill,
+                    ),
+                    onTap: () => widget.onOpenArtist(track),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: TerminalTheme.surface,
+                        borderRadius: BorderRadius.circular(
+                          TerminalTheme.radiusPill,
+                        ),
+                        border: Border.all(color: TerminalTheme.border),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.person_rounded,
+                            size: 15,
+                            color: TerminalTheme.accent,
+                          ),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              track.artist,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: TerminalTheme.textSecondary,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          const Icon(
+                            Icons.chevron_right_rounded,
+                            size: 16,
+                            color: TerminalTheme.textMuted,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                if (hasPlaybackError) ...[
+                  const SizedBox(height: 14),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: TerminalTheme.danger.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(
+                        TerminalTheme.radiusMd,
+                      ),
+                      border: Border.all(
+                        color: TerminalTheme.danger.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.warning_amber_rounded,
+                          color: TerminalTheme.warning,
+                          size: 18,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _friendlyPlaybackError(_c.statusMessage!),
+                            style: const TextStyle(
+                              color: TerminalTheme.textPrimary,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: _c.retryCurrentTrack,
+                          child: const Text(
+                            'Tekrar Dene',
+                            style: TextStyle(
+                              color: TerminalTheme.accent,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 20),
+                SliderTheme(
+                  data: const SliderThemeData(
+                    trackHeight: 4,
+                    thumbShape: RoundSliderThumbShape(enabledThumbRadius: 7),
+                    overlayShape: RoundSliderOverlayShape(overlayRadius: 16),
+                    activeTrackColor: TerminalTheme.accent,
+                    inactiveTrackColor: TerminalTheme.border,
+                    thumbColor: TerminalTheme.accent,
+                  ),
+                  child: Slider(
+                    key: const Key('now_playing_slider'),
+                    value: sliderValue,
+                    onChangeStart: totalMs > 0
+                        ? (v) => setState(() => _dragValue = v)
+                        : null,
+                    onChanged: totalMs > 0
+                        ? (v) => setState(() => _dragValue = v)
+                        : null,
+                    onChangeEnd: totalMs > 0
+                        ? (v) {
+                            setState(() => _dragValue = null);
+                            _c.seek(
+                              Duration(milliseconds: (totalMs * v).round()),
+                            );
+                          }
+                        : null,
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        _formatClock(displaySeconds),
+                        style: TerminalTheme.monoTime,
+                      ),
+                      Text(
+                        Track.formatDuration(_c.duration.inSeconds),
+                        style: TerminalTheme.monoTime,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    IconButton(
+                      iconSize: 34,
+                      tooltip: 'Önceki',
+                      onPressed: () {
+                        HapticFeedback.selectionClick();
+                        _c.previous();
+                      },
+                      icon: const Icon(
+                        Icons.skip_previous_rounded,
+                        color: TerminalTheme.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(width: 20),
+                    Material(
+                      color: TerminalTheme.accent,
+                      shape: const CircleBorder(),
+                      child: InkWell(
+                        customBorder: const CircleBorder(),
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          _c.togglePlayPause();
+                        },
+                        child: SizedBox(
+                          width: 64,
+                          height: 64,
+                          child: Icon(
+                            _c.isPlaying
+                                ? Icons.pause_rounded
+                                : Icons.play_arrow_rounded,
+                            color: TerminalTheme.bg,
+                            size: 36,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 20),
+                    IconButton(
+                      iconSize: 34,
+                      tooltip: 'Sonraki',
+                      onPressed: () {
+                        HapticFeedback.selectionClick();
+                        _c.next();
+                      },
+                      icon: const Icon(
+                        Icons.skip_next_rounded,
+                        color: TerminalTheme.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 22),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    _ActionPill(
+                      icon: isFav
+                          ? Icons.star_rounded
+                          : Icons.star_outline_rounded,
+                      label: isFav ? 'Favori' : 'Favorile',
+                      active: isFav,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        _c.toggleFavorite(track);
+                      },
+                    ),
+                    _ActionPill(
+                      icon: Icons.playlist_add_rounded,
+                      label: 'Listeye Ekle',
+                      onTap: () => widget.onOpenTrackActions(track),
+                    ),
+                    _ActionPill(
+                      icon: isFollowing
+                          ? Icons.person_remove_rounded
+                          : Icons.person_add_alt_1_rounded,
+                      label: isFollowing ? 'Takipte' : 'Takip Et',
+                      active: isFollowing,
+                      onTap: () async {
+                        HapticFeedback.selectionClick();
+                        try {
+                          final followed = await _c.toggleFollowArtist(
+                            artistId: track.artistId,
+                            artistName: track.artist,
+                          );
+                          widget.onMessage(
+                            followed
+                                ? '${track.artist} takip ediliyor'
+                                : '${track.artist} takipten çıkarıldı',
+                          );
+                        } catch (e) {
+                          widget.onMessage('İşlem başarısız: $e');
+                        }
+                      },
+                    ),
+                    _ActionPill(
+                      icon: Icons.radio_rounded,
+                      label: _c.autoRadio ? 'Radyo: Açık' : 'Radyo: Kapalı',
+                      active: _c.autoRadio,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        _c.toggleAutoRadio();
+                      },
+                    ),
+                    _ActionPill(
+                      icon: _c.lowDataMode
+                          ? Icons.data_saver_on_rounded
+                          : Icons.high_quality_rounded,
+                      label: _c.lowDataMode ? 'Tasarruf' : 'Yüksek Ses',
+                      active: _c.lowDataMode,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        _c.toggleLowDataMode();
+                      },
+                    ),
+                    _ActionPill(
+                      icon: Icons.queue_music_rounded,
+                      label: 'Sıra (${_c.queue.length})',
+                      onTap: widget.onOpenQueue,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _ActionPill extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  const _ActionPill({
+    required this.icon,
+    required this.label,
+    this.active = false,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: active ? TerminalTheme.accentDim : TerminalTheme.surface,
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+          border: Border.all(
+            color: active
+                ? TerminalTheme.accent.withValues(alpha: 0.55)
+                : TerminalTheme.border,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 16,
+              color:
+                  active ? TerminalTheme.accent : TerminalTheme.textSecondary,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                color:
+                    active ? TerminalTheme.accent : TerminalTheme.textPrimary,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PlaylistTile extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final int count;
+  final VoidCallback onTap;
+  final VoidCallback? onDelete;
+
+  const _PlaylistTile({
+    required this.icon,
+    required this.title,
+    required this.count,
+    required this.onTap,
+    this.onDelete,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: TerminalTheme.surface,
+      borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+            border: Border.all(color: TerminalTheme.border),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: TerminalTheme.accentDim,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(icon, color: TerminalTheme.accent, size: 20),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: const TextStyle(
+                        color: TerminalTheme.textPrimary,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14.5,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '$count şarkı',
+                      style: const TextStyle(
+                        fontFamily: TerminalTheme.monoFont,
+                        color: TerminalTheme.textMuted,
+                        fontSize: 11.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (onDelete != null)
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Sil',
+                  onPressed: onDelete,
+                  icon: const Icon(
+                    Icons.delete_outline_rounded,
+                    size: 19,
+                    color: TerminalTheme.textMuted,
+                  ),
+                ),
+              const Icon(
+                Icons.chevron_right_rounded,
+                color: TerminalTheme.textMuted,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CreatePlaylistDialog extends StatefulWidget {
+  const _CreatePlaylistDialog();
+
+  @override
+  State<_CreatePlaylistDialog> createState() => _CreatePlaylistDialogState();
+}
+
+class _CreatePlaylistDialogState extends State<_CreatePlaylistDialog> {
+  final TextEditingController _nameCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: TerminalTheme.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(TerminalTheme.radiusLg),
+        side: const BorderSide(color: TerminalTheme.border),
+      ),
+      title: const Text(
+        'Yeni Liste Oluştur',
+        style: TextStyle(
+          color: TerminalTheme.textPrimary,
+          fontSize: 16,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      content: TextField(
+        controller: _nameCtrl,
+        autofocus: true,
+        style: const TextStyle(color: TerminalTheme.textPrimary),
+        cursorColor: TerminalTheme.accent,
+        decoration: _inputDecoration('Örn: Gece, Spor, Yol...'),
+        onSubmitted: (val) => Navigator.of(context).pop(val.trim()),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text(
+            'İptal',
+            style: TextStyle(color: TerminalTheme.textSecondary),
+          ),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(_nameCtrl.text.trim()),
+          child: const Text(
+            'Oluştur',
+            style: TextStyle(
+              color: TerminalTheme.accent,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _HoverTrackCard extends StatefulWidget {
+  final Track track;
+  final int index;
+  final bool isCurrent;
+  final bool isPlaying;
+  final bool isFav;
+  final String? tagLabel;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+  final VoidCallback onToggleFav;
+  final VoidCallback onMore;
+  final VoidCallback? onRemove;
+
+  const _HoverTrackCard({
+    required this.track,
+    required this.index,
+    required this.isCurrent,
+    required this.isPlaying,
+    required this.isFav,
+    this.tagLabel,
+    required this.onTap,
+    required this.onLongPress,
+    required this.onToggleFav,
+    required this.onMore,
+    this.onRemove,
+  });
+
+  @override
+  State<_HoverTrackCard> createState() => _HoverTrackCardState();
+}
+
+class _HoverTrackCardState extends State<_HoverTrackCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final track = widget.track;
+    final isCurrent = widget.isCurrent;
+    final showActions = _hovered;
+
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Material(
+        color: isCurrent
+            ? TerminalTheme.accentSoft.withValues(alpha: 0.7)
+            : _hovered
+                ? TerminalTheme.surfaceElevated
+                : TerminalTheme.surface,
+        borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+          onTap: widget.onTap,
+          onLongPress: widget.onLongPress,
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+              border: Border.all(
+                color: isCurrent
+                    ? TerminalTheme.accent.withValues(alpha: 0.55)
+                    : _hovered
+                        ? TerminalTheme.accent.withValues(alpha: 0.35)
+                        : TerminalTheme.border,
+              ),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 34,
+                  height: 34,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: isCurrent
+                        ? TerminalTheme.accentDim
+                        : TerminalTheme.surfaceElevated,
+                    borderRadius: BorderRadius.circular(TerminalTheme.radiusSm),
+                  ),
+                  child: isCurrent
+                      ? Icon(
+                          widget.isPlaying
+                              ? Icons.graphic_eq_rounded
+                              : Icons.play_arrow_rounded,
+                          color: TerminalTheme.accent,
+                          size: 18,
+                        )
+                      : _hovered
+                          ? const Icon(
+                              Icons.play_arrow_rounded,
+                              color: TerminalTheme.accent,
+                              size: 19,
+                            )
+                          : Text(
+                              '${widget.index + 1}'.padLeft(2, '0'),
+                              style: const TextStyle(
+                                fontFamily: TerminalTheme.monoFont,
+                                color: TerminalTheme.textMuted,
+                                fontWeight: FontWeight.w600,
+                                fontSize: 11.5,
+                              ),
+                            ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        track.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: isCurrent
+                              ? TerminalTheme.accent
+                              : TerminalTheme.textPrimary,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 14.5,
+                          height: 1.25,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Row(
+                        children: [
+                          if (widget.tagLabel != null) ...[
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: TerminalTheme.accentDim,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                widget.tagLabel!,
+                                style: const TextStyle(
+                                  fontFamily: TerminalTheme.monoFont,
+                                  color: TerminalTheme.accent,
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                          ],
+                          Flexible(
+                            child: Text(
+                              track.artist,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: TerminalTheme.textSecondary,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (showActions) ...[
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 32,
+                    ),
+                    padding: EdgeInsets.zero,
+                    tooltip:
+                        widget.isFav ? 'Favoriden çıkar' : 'Favoriye ekle',
+                    onPressed: widget.onToggleFav,
+                    icon: Icon(
+                      widget.isFav
+                          ? Icons.star_rounded
+                          : Icons.star_outline_rounded,
+                      size: 19,
+                      color: widget.isFav
+                          ? TerminalTheme.accent
+                          : TerminalTheme.textSecondary,
+                    ),
+                  ),
+                  if (widget.onRemove != null)
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                      padding: EdgeInsets.zero,
+                      tooltip: 'Listeden çıkar',
+                      onPressed: widget.onRemove,
+                      icon: const Icon(
+                        Icons.remove_circle_outline_rounded,
+                        size: 19,
+                        color: TerminalTheme.danger,
+                      ),
+                    )
+                  else
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                      padding: EdgeInsets.zero,
+                      tooltip: 'İşlemler',
+                      onPressed: widget.onMore,
+                      icon: const Icon(
+                        Icons.more_horiz_rounded,
+                        size: 20,
+                        color: TerminalTheme.textPrimary,
+                      ),
+                    ),
+                ] else ...[
+                  if (widget.isFav) ...[
+                    const Icon(
+                      Icons.star_rounded,
+                      size: 14,
+                      color: TerminalTheme.accent,
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  Text(
+                    track.formattedDuration,
+                    style: const TextStyle(
+                      fontFamily: TerminalTheme.monoFont,
+                      color: TerminalTheme.textMuted,
+                      fontSize: 11,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _HoverArtistCard extends StatefulWidget {
+  final DiscoverArtist artist;
+  final bool followed;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+  final VoidCallback onToggleFollow;
+  final VoidCallback onShowActions;
+
+  const _HoverArtistCard({
+    required this.artist,
+    required this.followed,
+    required this.onTap,
+    required this.onLongPress,
+    required this.onToggleFollow,
+    required this.onShowActions,
+  });
+
+  @override
+  State<_HoverArtistCard> createState() => _HoverArtistCardState();
+}
+
+class _HoverArtistCardState extends State<_HoverArtistCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final artist = widget.artist;
+    final initial =
+        artist.name.isNotEmpty ? artist.name.characters.first.toUpperCase() : '?';
+
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Material(
+        color: _hovered ? TerminalTheme.surfaceElevated : TerminalTheme.surface,
+        borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+          onTap: widget.onTap,
+          onLongPress: widget.onLongPress,
+          child: Container(
+            width: 118,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+              border: Border.all(
+                color: _hovered || widget.followed
+                    ? TerminalTheme.accent.withValues(alpha: 0.45)
+                    : TerminalTheme.border,
+              ),
+            ),
+            child: Stack(
+              children: [
+                Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Stack(
+                        children: [
+                          CircleAvatar(
+                            radius: 22,
+                            backgroundColor: TerminalTheme.accentDim,
+                            child: Text(
+                              initial,
+                              style: const TextStyle(
+                                color: TerminalTheme.accent,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 17,
+                              ),
+                            ),
+                          ),
+                          if (widget.followed)
+                            Positioned(
+                              right: 0,
+                              bottom: 0,
+                              child: Container(
+                                width: 15,
+                                height: 15,
+                                decoration: BoxDecoration(
+                                  color: TerminalTheme.accent,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: TerminalTheme.surface,
+                                    width: 1.5,
+                                  ),
+                                ),
+                                child: const Icon(
+                                  Icons.check_rounded,
+                                  size: 10,
+                                  color: TerminalTheme.bg,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        artist.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: TerminalTheme.textPrimary,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                      if (artist.subtitle.isNotEmpty)
+                        Text(
+                          artist.subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            fontFamily: TerminalTheme.monoFont,
+                            color: TerminalTheme.textMuted,
+                            fontSize: 9.5,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                if (_hovered)
+                  Positioned(
+                    top: -4,
+                    right: -4,
+                    child: Material(
+                      color: TerminalTheme.bg.withValues(alpha: 0.85),
+                      shape: const CircleBorder(),
+                      child: InkWell(
+                        customBorder: const CircleBorder(),
+                        onTap: widget.onShowActions,
+                        child: const Padding(
+                          padding: EdgeInsets.all(4),
+                          child: Icon(
+                            Icons.more_horiz_rounded,
+                            size: 16,
+                            color: TerminalTheme.accent,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ArtistTile extends StatefulWidget {
+  final String name;
+  final bool followed;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+  final VoidCallback onToggleFollow;
+  final VoidCallback onBlock;
+
+  const _ArtistTile({
+    required this.name,
+    required this.followed,
+    required this.onTap,
+    required this.onLongPress,
+    required this.onToggleFollow,
+    required this.onBlock,
+  });
+
+  @override
+  State<_ArtistTile> createState() => _ArtistTileState();
+}
+
+class _ArtistTileState extends State<_ArtistTile> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final initial = widget.name.isNotEmpty
+        ? widget.name.characters.first.toUpperCase()
+        : '?';
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Material(
+        color: _hovered ? TerminalTheme.surfaceElevated : TerminalTheme.surface,
+        borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+          onTap: widget.onTap,
+          onLongPress: widget.onLongPress,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+              border: Border.all(
+                color: _hovered
+                    ? TerminalTheme.accent.withValues(alpha: 0.35)
+                    : TerminalTheme.border,
+              ),
+            ),
+            child: Row(
+              children: [
+                CircleAvatar(
+                  radius: 18,
+                  backgroundColor: TerminalTheme.accentDim,
+                  child: Text(
+                    initial,
+                    style: const TextStyle(
+                      color: TerminalTheme.accent,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 14,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    widget.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: TerminalTheme.textPrimary,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 14.5,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (_hovered) ...[
+                  InkWell(
+                    borderRadius:
+                        BorderRadius.circular(TerminalTheme.radiusPill),
+                    onTap: widget.onToggleFollow,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: widget.followed
+                            ? TerminalTheme.surfaceMuted
+                            : TerminalTheme.accentDim,
+                        borderRadius: BorderRadius.circular(
+                          TerminalTheme.radiusPill,
+                        ),
+                        border: Border.all(
+                          color: widget.followed
+                              ? TerminalTheme.border
+                              : TerminalTheme.accent.withValues(alpha: 0.5),
+                        ),
+                      ),
+                      child: Text(
+                        widget.followed ? 'Bırak' : 'Takip Et',
+                        style: TextStyle(
+                          color: widget.followed
+                              ? TerminalTheme.textSecondary
+                              : TerminalTheme.accent,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(
+                      minWidth: 30,
+                      minHeight: 30,
+                    ),
+                    padding: EdgeInsets.zero,
+                    tooltip: 'Sanatçıyı Engelle',
+                    onPressed: widget.onBlock,
+                    icon: const Icon(
+                      Icons.block_rounded,
+                      size: 18,
+                      color: TerminalTheme.danger,
+                    ),
+                  ),
+                ] else ...[
+                  if (widget.followed)
+                    const Text(
+                      'Takipte',
+                      style: TextStyle(
+                        fontFamily: TerminalTheme.monoFont,
+                        color: TerminalTheme.accent,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  const SizedBox(width: 4),
+                  const Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: TerminalTheme.textMuted,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+InputDecoration _inputDecoration(String hint, {Widget? suffixIcon}) {
+  return InputDecoration(
+    hintText: hint,
+    hintStyle: const TextStyle(color: TerminalTheme.textMuted, fontSize: 13),
+    filled: true,
+    fillColor: TerminalTheme.bg,
+    isDense: true,
+    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+    suffixIcon: suffixIcon,
+    border: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(10),
+      borderSide: const BorderSide(color: TerminalTheme.border),
+    ),
+    enabledBorder: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(10),
+      borderSide: const BorderSide(color: TerminalTheme.border),
+    ),
+    focusedBorder: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(10),
+      borderSide: const BorderSide(color: TerminalTheme.accent),
+    ),
+  );
+}
+
+class _SyncSheet extends StatefulWidget {
+  final PlayerController controller;
+  final String initialGithubToken;
+  final String initialLanAddr;
+  final void Function(String addr) onLanAddrSaved;
+  final void Function(String msg) onMessage;
+
+  const _SyncSheet({
+    required this.controller,
+    required this.initialGithubToken,
+    required this.initialLanAddr,
+    required this.onLanAddrSaved,
+    required this.onMessage,
+  });
+
+  @override
+  State<_SyncSheet> createState() => _SyncSheetState();
+}
+
+class _SyncSheetState extends State<_SyncSheet> {
+  final TextEditingController _clientIdCtrl = TextEditingController();
+  final TextEditingController _clientSecretCtrl = TextEditingController();
+  final TextEditingController _passphraseCtrl = TextEditingController();
+  late final TextEditingController _gistTokenCtrl;
+  late final TextEditingController _lanAddrCtrl;
+  final TextEditingController _lanPinCtrl = TextEditingController();
+
+  GoogleSyncStatus? _status;
+  bool _loadingStatus = true;
+  bool _busy = false;
+  bool _obscureSecret = true;
+  bool _obscurePassphrase = true;
+  bool _showSetupGuide = false;
+  bool _showOtherMethods = false;
+  int _otherMethodTab = 0; // 0: LAN, 1: Gist, 2: JSON
+  String? _feedback;
+  bool _isError = false;
+
+  PlayerController get _c => widget.controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _gistTokenCtrl = TextEditingController(text: widget.initialGithubToken);
+    _lanAddrCtrl = TextEditingController(text: widget.initialLanAddr);
+    _loadStatus();
+  }
+
+  @override
+  void dispose() {
+    _clientIdCtrl.dispose();
+    _clientSecretCtrl.dispose();
+    _passphraseCtrl.dispose();
+    _gistTokenCtrl.dispose();
+    _lanAddrCtrl.dispose();
+    _lanPinCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadStatus() async {
+    try {
+      final s = await _c.getGoogleSyncStatus();
+      if (!mounted) return;
+      if (s.clientId != null && s.clientId!.isNotEmpty) {
+        _clientIdCtrl.text = s.clientId!;
+      }
+      setState(() {
+        _status = s;
+        _loadingStatus = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _status = const GoogleSyncStatus(isConnected: false);
+        _loadingStatus = false;
+      });
+    }
+  }
+
+  Future<void> _connectGoogle() async {
+    final cid = _clientIdCtrl.text.trim();
+    if (cid.isEmpty) {
+      setState(() {
+        _feedback = 'Lütfen Google OAuth Client ID girin.';
+        _isError = true;
+      });
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _feedback = 'Tarayıcıda Google güvenli oturum açılıyor...';
+      _isError = false;
+    });
+    try {
+      final secret = _clientSecretCtrl.text.trim();
+      final pass = _passphraseCtrl.text.trim();
+      final status = await _c.connectGoogleSync(
+        clientId: cid,
+        clientSecret: secret.isEmpty ? null : secret,
+        passphrase: pass.isEmpty ? null : pass,
+      );
+      if (!mounted) return;
+      setState(() {
+        _status = status;
+        _busy = false;
+        _feedback = 'Google hesabınız güvenle bağlandı.';
+        _isError = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _feedback = 'Bağlantı hatası: $e';
+        _isError = true;
+      });
+    }
+  }
+
+  Future<void> _syncGoogleNow() async {
+    setState(() {
+      _busy = true;
+      _feedback = 'Gizli drive.appdata ile eşitleniyor...';
+      _isError = false;
+    });
+    try {
+      final summary = await _c.syncWithGoogle();
+      final refreshed = await _c.getGoogleSyncStatus();
+      if (!mounted) return;
+      setState(() {
+        _status = refreshed;
+        _busy = false;
+        _feedback = summary;
+        _isError = false;
+      });
+      widget.onMessage(summary);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _feedback = 'Eşitleme hatası: $e';
+        _isError = true;
+      });
+    }
+  }
+
+  Future<void> _disconnectGoogle() async {
+    setState(() {
+      _busy = true;
+      _feedback = 'Yetki iptal ediliyor ve anahtarlar siliniyor...';
+      _isError = false;
+    });
+    try {
+      await _c.disconnectGoogleSync();
+      final refreshed = await _c.getGoogleSyncStatus();
+      if (!mounted) return;
+      setState(() {
+        _status = refreshed;
+        _busy = false;
+        _feedback = 'Bağlantı kesildi ve Google yetkisi iptal edildi.';
+        _isError = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _feedback = 'İptal hatası: $e';
+        _isError = true;
+      });
+    }
+  }
+
+  Future<void> _runLanSync() async {
+    final addr = _lanAddrCtrl.text.trim();
+    final pin = _lanPinCtrl.text.trim();
+    if (addr.isEmpty || pin.isEmpty) {
+      setState(() {
+        _feedback = 'PC adresi ve 4 haneli PIN gerekli.';
+        _isError = true;
+      });
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _feedback = null;
+      _isError = false;
+    });
+    try {
+      widget.onLanAddrSaved(addr);
+      final msg = await _c.syncWithPc(addr, pin);
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _feedback = msg;
+        _isError = false;
+      });
+      widget.onMessage(msg);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _feedback = 'Wi-Fi sync hatası: $e';
+        _isError = true;
+      });
+    }
+  }
+
+  Future<void> _runGistSync() async {
+    final tok = _gistTokenCtrl.text.trim();
+    if (tok.isEmpty) {
+      setState(() {
+        _feedback = 'GitHub Token gerekli.';
+        _isError = true;
+      });
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _feedback = null;
+      _isError = false;
+    });
+    try {
+      final msg = await _c.syncWithGithubGist(tok);
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _feedback = msg;
+        _isError = false;
+      });
+      widget.onMessage(msg);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _feedback = 'Gist sync hatası: $e';
+        _isError = true;
+      });
+    }
+  }
+
+  String _formatDateTime(DateTime dt) {
+    final local = dt.toLocal();
+    final hh = local.hour.toString().padLeft(2, '0');
+    final mm = local.minute.toString().padLeft(2, '0');
+    return '${local.day.toString().padLeft(2, '0')}.${local.month.toString().padLeft(2, '0')}.${local.year} $hh:$mm';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final maxHeight = MediaQuery.of(context).size.height * 0.88;
+    final connected = _status?.isConnected == true;
+
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: Padding(
+          padding: EdgeInsets.only(bottom: bottomInset),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const _SheetHandle(),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Google Hesabı ile Güvenli Eşitle',
+                        style: TextStyle(
+                          color: TerminalTheme.textPrimary,
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(
+                        Icons.close_rounded,
+                        color: TerminalTheme.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                // Green Security Shield Banner
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: TerminalTheme.accentDim,
+                    borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+                    border: Border.all(
+                      color: TerminalTheme.accent.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Row(
+                        children: [
+                          Icon(
+                            Icons.verified_user_rounded,
+                            color: TerminalTheme.accent,
+                            size: 18,
+                          ),
+                          SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'En Düşük Yetki Güvenlik Garantisi',
+                              style: TextStyle(
+                                color: TerminalTheme.accent,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      _securityBullet(
+                        'Yalnızca gizli drive.appdata uygulama alanı kullanılır.',
+                      ),
+                      const SizedBox(height: 4),
+                      _securityBullet(
+                        "Drive dosyalarınıza, Gmail'inize veya YouTube geçmişinize ASLA erişilmez.",
+                      ),
+                      const SizedBox(height: 4),
+                      _securityBullet(
+                        'Oturum anahtarları Android Keystore donanım şifrelemesi ile saklanır.',
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+                if (_loadingStatus)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 16),
+                    child: _LoadingState(label: 'Bağlantı durumu kontrol ediliyor...'),
+                  )
+                else if (connected) ...[
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: TerminalTheme.surfaceElevated,
+                      borderRadius: BorderRadius.circular(
+                        TerminalTheme.radiusMd,
+                      ),
+                      border: Border.all(color: TerminalTheme.border),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              width: 9,
+                              height: 9,
+                              decoration: const BoxDecoration(
+                                color: TerminalTheme.accent,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _status?.accountEmail ?? 'Bağlı Google Hesabı',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: TerminalTheme.textPrimary,
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 14,
+                                ),
+                              ),
+                            ),
+                            if (_status?.hasPassphrase == true)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: TerminalTheme.accentDim,
+                                  borderRadius: BorderRadius.circular(
+                                    TerminalTheme.radiusPill,
+                                  ),
+                                ),
+                                child: const Text(
+                                  'E2E ŞİFRELİ',
+                                  style: TextStyle(
+                                    fontFamily: TerminalTheme.monoFont,
+                                    color: TerminalTheme.accent,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          _status?.lastSyncedAt != null
+                              ? 'Son eşitleme: ${_formatDateTime(_status!.lastSyncedAt!)}'
+                              : 'Henüz eşitleme yapılmadı',
+                          style: const TextStyle(
+                            fontFamily: TerminalTheme.monoFont,
+                            color: TerminalTheme.textSecondary,
+                            fontSize: 11.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: TerminalTheme.accent,
+                      foregroundColor: TerminalTheme.bg,
+                      elevation: 0,
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(
+                          TerminalTheme.radiusMd,
+                        ),
+                      ),
+                    ),
+                    onPressed: _busy ? null : _syncGoogleNow,
+                    icon: const Icon(Icons.sync_rounded, size: 19),
+                    label: Text(
+                      _busy ? 'Eşitleniyor...' : 'Şimdi Eşitle',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14.5,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: TerminalTheme.danger,
+                      side: BorderSide(
+                        color: TerminalTheme.danger.withValues(alpha: 0.55),
+                      ),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(
+                          TerminalTheme.radiusMd,
+                        ),
+                      ),
+                    ),
+                    onPressed: _busy ? null : _disconnectGoogle,
+                    icon: const Icon(Icons.link_off_rounded, size: 18),
+                    label: const Text(
+                      'Bağlantıyı Kes & Yetkiyi İptal Et',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                ] else ...[
+                  const _FieldLabel('GOOGLE OAUTH CLIENT ID (ZORUNLU)'),
+                  const SizedBox(height: 6),
+                  TextField(
+                    controller: _clientIdCtrl,
+                    enabled: !_busy,
+                    style: const TextStyle(
+                      color: TerminalTheme.textPrimary,
+                      fontSize: 13.5,
+                    ),
+                    cursorColor: TerminalTheme.accent,
+                    decoration: _inputDecoration(
+                      'xxxx.apps.googleusercontent.com',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  const _FieldLabel('CLIENT SECRET (İSTEĞE BAĞLI)'),
+                  const SizedBox(height: 6),
+                  TextField(
+                    controller: _clientSecretCtrl,
+                    enabled: !_busy,
+                    obscureText: _obscureSecret,
+                    style: const TextStyle(
+                      color: TerminalTheme.textPrimary,
+                      fontSize: 13.5,
+                    ),
+                    cursorColor: TerminalTheme.accent,
+                    decoration: _inputDecoration(
+                      'Masaüstü istemci gerektiriyorsa girin',
+                      suffixIcon: IconButton(
+                        icon: Icon(
+                          _obscureSecret
+                              ? Icons.visibility_off_outlined
+                              : Icons.visibility_outlined,
+                          size: 18,
+                          color: TerminalTheme.textMuted,
+                        ),
+                        onPressed: () =>
+                            setState(() => _obscureSecret = !_obscureSecret),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  const _FieldLabel('UÇTAN UCA ŞİFRELEME PAROLASI (İSTEĞE BAĞLI)'),
+                  const SizedBox(height: 6),
+                  TextField(
+                    controller: _passphraseCtrl,
+                    enabled: !_busy,
+                    obscureText: _obscurePassphrase,
+                    style: const TextStyle(
+                      color: TerminalTheme.textPrimary,
+                      fontSize: 13.5,
+                    ),
+                    cursorColor: TerminalTheme.accent,
+                    decoration: _inputDecoration(
+                      'Girerseniz veriler buluta şifreli gider',
+                      suffixIcon: IconButton(
+                        icon: Icon(
+                          _obscurePassphrase
+                              ? Icons.visibility_off_outlined
+                              : Icons.visibility_outlined,
+                          size: 18,
+                          color: TerminalTheme.textMuted,
+                        ),
+                        onPressed: () => setState(
+                          () => _obscurePassphrase = !_obscurePassphrase,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: TerminalTheme.accent,
+                      foregroundColor: TerminalTheme.bg,
+                      elevation: 0,
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(
+                          TerminalTheme.radiusMd,
+                        ),
+                      ),
+                    ),
+                    onPressed: _busy ? null : _connectGoogle,
+                    icon: const Icon(Icons.lock_outline_rounded, size: 18),
+                    label: Text(
+                      _busy ? 'Bağlanıyor...' : 'Google ile Güvenli Bağlan',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14.5,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () =>
+                        setState(() => _showSetupGuide = !_showSetupGuide),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: TerminalTheme.bg,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: TerminalTheme.border),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(
+                                Icons.help_outline_rounded,
+                                size: 16,
+                                color: TerminalTheme.info,
+                              ),
+                              const SizedBox(width: 8),
+                              const Expanded(
+                                child: Text(
+                                  '1 Dakikada Güvenli Google Kurulumu',
+                                  style: TextStyle(
+                                    color: TerminalTheme.textPrimary,
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              Icon(
+                                _showSetupGuide
+                                    ? Icons.expand_less_rounded
+                                    : Icons.expand_more_rounded,
+                                color: TerminalTheme.textMuted,
+                                size: 20,
+                              ),
+                            ],
+                          ),
+                          if (_showSetupGuide) ...[
+                            const SizedBox(height: 8),
+                            const Text(
+                              '1. Google Cloud Console > APIs & Services > Google Drive API etkinleştirin.\n'
+                              '2. Credentials > Create Credentials > OAuth Client ID > Desktop App seçin.\n'
+                              '3. Oluşan Client ID bilgisini yukarıya yapıştırın (telefon ve PC aynı Client ID ile PKCE güvenli giriş yapar).',
+                              style: TextStyle(
+                                color: TerminalTheme.textSecondary,
+                                fontSize: 11.5,
+                                height: 1.45,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+                if (_feedback != null) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 9,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _isError
+                          ? TerminalTheme.danger.withValues(alpha: 0.12)
+                          : TerminalTheme.surfaceElevated,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: _isError
+                            ? TerminalTheme.danger.withValues(alpha: 0.45)
+                            : TerminalTheme.border,
+                      ),
+                    ),
+                    child: Text(
+                      _feedback!,
+                      style: TextStyle(
+                        color: _isError
+                            ? TerminalTheme.warning
+                            : TerminalTheme.accent,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                const Divider(height: 1, color: TerminalTheme.border),
+                const SizedBox(height: 10),
+                InkWell(
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: () =>
+                      setState(() => _showOtherMethods = !_showOtherMethods),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Row(
+                      children: [
+                        const Expanded(
+                          child: Text(
+                            'Diğer Yöntemler (Wi-Fi LAN, GitHub Gist, JSON)',
+                            style: TextStyle(
+                              color: TerminalTheme.textSecondary,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        Icon(
+                          _showOtherMethods
+                              ? Icons.expand_less_rounded
+                              : Icons.expand_more_rounded,
+                          color: TerminalTheme.textMuted,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (_showOtherMethods) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _SegmentButton(
+                          label: 'Wi-Fi PIN',
+                          active: _otherMethodTab == 0,
+                          onTap: () => setState(() => _otherMethodTab = 0),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: _SegmentButton(
+                          label: 'GitHub Gist',
+                          active: _otherMethodTab == 1,
+                          onTap: () => setState(() => _otherMethodTab = 1),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: _SegmentButton(
+                          label: 'JSON Yedek',
+                          active: _otherMethodTab == 2,
+                          onTap: () => setState(() => _otherMethodTab = 2),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  if (_otherMethodTab == 0) ...[
+                    TextField(
+                      controller: _lanAddrCtrl,
+                      enabled: !_busy,
+                      style: const TextStyle(color: TerminalTheme.textPrimary),
+                      cursorColor: TerminalTheme.accent,
+                      decoration: _inputDecoration(
+                        'PC Adresi (örn: 192.168.1.42:8765)',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: _lanPinCtrl,
+                      enabled: !_busy,
+                      keyboardType: TextInputType.number,
+                      style: const TextStyle(color: TerminalTheme.textPrimary),
+                      cursorColor: TerminalTheme.accent,
+                      decoration: _inputDecoration('4 haneli PIN'),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: TerminalTheme.accent,
+                        side: const BorderSide(color: TerminalTheme.border),
+                      ),
+                      onPressed: _busy ? null : _runLanSync,
+                      child: const Text('Wi-Fi ile Eşitle'),
+                    ),
+                  ] else if (_otherMethodTab == 1) ...[
+                    TextField(
+                      controller: _gistTokenCtrl,
+                      enabled: !_busy,
+                      obscureText: true,
+                      style: const TextStyle(color: TerminalTheme.textPrimary),
+                      cursorColor: TerminalTheme.accent,
+                      decoration: _inputDecoration('ghp_... (Sadece gist yetkili)'),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: TerminalTheme.accent,
+                        side: const BorderSide(color: TerminalTheme.border),
+                      ),
+                      onPressed: _busy ? null : _runGistSync,
+                      child: const Text('GitHub Gist ile Eşitle'),
+                    ),
+                  ] else ...[
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: TerminalTheme.textPrimary,
+                              side: const BorderSide(color: TerminalTheme.border),
+                            ),
+                            onPressed: _busy
+                                ? null
+                                : () async {
+                                    final jsonStr = await _c.exportSyncJson();
+                                    await Clipboard.setData(
+                                      ClipboardData(text: jsonStr),
+                                    );
+                                    widget.onMessage('Yedek panoya kopyalandı');
+                                  },
+                            icon: const Icon(Icons.copy_rounded, size: 16),
+                            label: const Text('JSON Kopyala'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: TerminalTheme.textPrimary,
+                              side: const BorderSide(color: TerminalTheme.border),
+                            ),
+                            onPressed: _busy
+                                ? null
+                                : () async {
+                                    final clip = await Clipboard.getData(
+                                      Clipboard.kTextPlain,
+                                    );
+                                    final text = clip?.text?.trim() ?? '';
+                                    if (text.isEmpty) {
+                                      widget.onMessage('Panoda veri bulunamadı');
+                                      return;
+                                    }
+                                    try {
+                                      await _c.importSyncJson(text);
+                                      widget.onMessage('Panodan içe aktarıldı');
+                                    } catch (e) {
+                                      widget.onMessage('İçe aktarma hatası: $e');
+                                    }
+                                  },
+                            icon: const Icon(Icons.paste_rounded, size: 16),
+                            label: const Text('JSON Yapıştır'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  static Widget _securityBullet(String text) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Padding(
+          padding: EdgeInsets.only(top: 2),
+          child: Icon(
+            Icons.check_circle_outline_rounded,
+            size: 13,
+            color: TerminalTheme.accent,
+          ),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            text,
+            style: const TextStyle(
+              color: TerminalTheme.textPrimary,
+              fontSize: 11.5,
+              height: 1.35,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _FieldLabel extends StatelessWidget {
+  final String text;
+
+  const _FieldLabel(this.text);
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      text,
+      style: const TextStyle(
+        fontFamily: TerminalTheme.monoFont,
+        color: TerminalTheme.textSecondary,
+        fontSize: 10.5,
+        fontWeight: FontWeight.w700,
+        letterSpacing: 0.4,
+      ),
+    );
+  }
+}
+
+class _UpdateDialog extends StatefulWidget {
+  final UpdateService updateService;
+  final String initialRepo;
+  final String initialDirectUrl;
+  final UpdateInfo? initialUpdate;
+  final Future<void> Function(String repo) onSaveRepo;
+  final Future<void> Function(String url) onSaveDirectUrl;
+
+  const _UpdateDialog({
+    required this.updateService,
+    required this.initialRepo,
+    required this.initialDirectUrl,
+    this.initialUpdate,
+    required this.onSaveRepo,
+    required this.onSaveDirectUrl,
+  });
+
+  @override
+  State<_UpdateDialog> createState() => _UpdateDialogState();
+}
+
+class _UpdateDialogState extends State<_UpdateDialog> {
+  late final TextEditingController _repoCtrl;
+  late final TextEditingController _directUrlCtrl;
+  final TextEditingController _sha256Ctrl = TextEditingController();
+
+  int _mode = 0; // 0: GitHub Releases, 1: Doğrudan APK
+  String _deviceAbi = 'arm64-v8a';
+  bool _checking = false;
+  bool _downloading = false;
+  bool _showGuide = false;
+  double _progress = 0.0;
+  UpdateInfo? _updateInfo;
+  String? _statusText;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _repoCtrl = TextEditingController(text: widget.initialRepo);
+    _directUrlCtrl = TextEditingController(text: widget.initialDirectUrl);
+    _updateInfo = widget.initialUpdate;
+    if (_updateInfo?.hasUpdate == true) {
+      _statusText = 'Yeni sürüm hazır: v${_updateInfo!.latestVersion}';
+    }
+    _loadDeviceAbi();
+  }
+
+  Future<void> _loadDeviceAbi() async {
+    try {
+      final abi = await widget.updateService.getDeviceAbi();
+      if (mounted && abi.isNotEmpty) {
+        setState(() => _deviceAbi = abi);
+      }
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    _repoCtrl.dispose();
+    _directUrlCtrl.dispose();
+    _sha256Ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _checkUpdates() async {
+    final repo = _repoCtrl.text.trim();
+    if (repo.isEmpty) {
+      setState(() => _errorText = 'Lütfen owner/repo formatında depo girin.');
+      return;
+    }
+    setState(() {
+      _checking = true;
+      _errorText = null;
+      _statusText = null;
+    });
+    try {
+      await widget.onSaveRepo(repo);
+      final info = await widget.updateService.checkLatestRelease(
+        repo,
+        preferredAbi: _deviceAbi,
+      );
+      if (!mounted) return;
+      setState(() {
+        _updateInfo = info;
+        _statusText = info.hasUpdate
+            ? 'Yeni sürüm mevcut: v${info.latestVersion}'
+            : 'Uygulama güncel (v${info.latestVersion}).';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _errorText = 'Kontrol hatası: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _checking = false);
+      }
+    }
+  }
+
+  Future<void> _installFromGithub() async {
+    final info = _updateInfo;
+    final url = info?.downloadUrl;
+    if (url == null || url.isEmpty) return;
+
+    setState(() {
+      _downloading = true;
+      _progress = 0.0;
+      _errorText = null;
+      _statusText = info?.expectedSha256 != null
+          ? 'APK indiriliyor ve SHA-256 doğrulanacak...'
+          : 'APK indiriliyor...';
+    });
+    try {
+      final path = await widget.updateService.downloadApk(
+        url,
+        onProgress: (p) {
+          if (mounted) {
+            setState(() => _progress = p.clamp(0.0, 1.0));
+          }
+        },
+        expectedSha256: info?.expectedSha256,
+      );
+      if (!mounted) return;
+      setState(() {
+        _statusText = info?.expectedSha256 != null
+            ? 'SHA-256 doğrulandı • Yükleyici başlatılıyor...'
+            : 'Yükleyici başlatılıyor...';
+      });
+      await widget.updateService.installApk(path);
+      if (!mounted) return;
+      setState(() {
+        _downloading = false;
+        _statusText = 'Android kurulum ekranı açıldı.';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _downloading = false;
+        _errorText = 'İndirme/kurulum hatası: $e';
+      });
+    }
+  }
+
+  Future<void> _installFromDirectUrl() async {
+    final url = _directUrlCtrl.text.trim();
+    if (url.isEmpty) {
+      setState(() => _errorText = 'Lütfen geçerli bir APK bağlantısı girin.');
+      return;
+    }
+    final expectedHash = _sha256Ctrl.text.trim();
+
+    setState(() {
+      _downloading = true;
+      _progress = 0.0;
+      _errorText = null;
+      _statusText = 'Doğrudan APK indiriliyor...';
+    });
+    try {
+      await widget.onSaveDirectUrl(url);
+      final path = await widget.updateService.downloadFromDirectUrl(
+        url,
+        onProgress: (p) {
+          if (mounted) {
+            setState(() => _progress = p.clamp(0.0, 1.0));
+          }
+        },
+        expectedSha256: expectedHash.isEmpty ? null : expectedHash,
+      );
+      if (!mounted) return;
+      setState(() {
+        _statusText = expectedHash.isNotEmpty
+            ? 'SHA-256 doğrulandı • Yükleyici başlatılıyor...'
+            : 'APK doğrulandı • Yükleyici başlatılıyor...';
+      });
+      await widget.updateService.installApk(path);
+      if (!mounted) return;
+      setState(() {
+        _downloading = false;
+        _statusText = 'Android kurulum ekranı açıldı.';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _downloading = false;
+        _errorText = 'Doğrudan APK hatası: $e';
+      });
+    }
+  }
+
+  String _formatFileSize(int? bytes) {
+    if (bytes == null || bytes <= 0) return '';
+    final mb = bytes / (1024 * 1024);
+    return '${mb.toStringAsFixed(1)} MB';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final info = _updateInfo;
+    return AlertDialog(
+      backgroundColor: TerminalTheme.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(TerminalTheme.radiusLg),
+        side: const BorderSide(color: TerminalTheme.border),
+      ),
+      titlePadding: const EdgeInsets.fromLTRB(18, 16, 18, 8),
+      contentPadding: const EdgeInsets.fromLTRB(18, 6, 18, 10),
+      title: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Uygulama Güncelleme',
+            style: TextStyle(
+              color: TerminalTheme.textPrimary,
+              fontSize: 16.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              _monoPill('v${UpdateService.appVersion}', TerminalTheme.accent),
+              _monoPill(_deviceAbi, TerminalTheme.textSecondary),
+            ],
+          ),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (info != null && info.hasUpdate) ...[
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: TerminalTheme.accentDim,
+                  borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+                  border: Border.all(
+                    color: TerminalTheme.accent.withValues(alpha: 0.55),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.new_releases_rounded,
+                          color: TerminalTheme.accent,
+                          size: 18,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'Yeni Sürüm: v${info.latestVersion}',
+                            style: const TextStyle(
+                              color: TerminalTheme.accent,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13.5,
+                            ),
+                          ),
+                        ),
+                        if (info.fileSizeBytes != null)
+                          Text(
+                            _formatFileSize(info.fileSizeBytes),
+                            style: const TextStyle(
+                              fontFamily: TerminalTheme.monoFont,
+                              color: TerminalTheme.textSecondary,
+                              fontSize: 11,
+                            ),
+                          ),
+                      ],
+                    ),
+                    if (info.expectedSha256 != null) ...[
+                      const SizedBox(height: 4),
+                      const Row(
+                        children: [
+                          Icon(
+                            Icons.verified_outlined,
+                            size: 13,
+                            color: TerminalTheme.accent,
+                          ),
+                          SizedBox(width: 5),
+                          Text(
+                            'SHA-256 bütünlük doğrulaması aktif',
+                            style: TextStyle(
+                              color: TerminalTheme.textPrimary,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                    if (info.releaseNotes.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        constraints: const BoxConstraints(maxHeight: 110),
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: TerminalTheme.bg.withValues(alpha: 0.75),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: TerminalTheme.border),
+                        ),
+                        child: SingleChildScrollView(
+                          child: Text(
+                            info.releaseNotes,
+                            style: const TextStyle(
+                              color: TerminalTheme.textSecondary,
+                              fontSize: 11.5,
+                              height: 1.35,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 10),
+                    if (info.downloadUrl != null)
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: TerminalTheme.accent,
+                          foregroundColor: TerminalTheme.bg,
+                          elevation: 0,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                        onPressed: _downloading ? null : _installFromGithub,
+                        icon: const Icon(Icons.system_update_rounded, size: 18),
+                        label: Text(
+                          _downloading
+                              ? 'İndiriliyor...'
+                              : 'Tek Dokunuşla Güncelle (v${info.latestVersion})',
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                      )
+                    else
+                      const Text(
+                        'Bu sürümde uygun APK dosyası bulunamadı.',
+                        style: TextStyle(
+                          color: TerminalTheme.warning,
+                          fontSize: 12,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
+            Row(
+              children: [
+                Expanded(
+                  child: _SegmentButton(
+                    label: 'GitHub Releases',
+                    active: _mode == 0,
+                    onTap: () => setState(() {
+                      _mode = 0;
+                      _errorText = null;
+                    }),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: _SegmentButton(
+                    label: 'Doğrudan APK',
+                    active: _mode == 1,
+                    onTap: () => setState(() {
+                      _mode = 1;
+                      _errorText = null;
+                    }),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            if (_mode == 0) ...[
+              const _FieldLabel('GITHUB REPO (owner/repo)'),
+              const SizedBox(height: 6),
+              TextField(
+                controller: _repoCtrl,
+                enabled: !_checking && !_downloading,
+                style: const TextStyle(color: TerminalTheme.textPrimary),
+                cursorColor: TerminalTheme.accent,
+                decoration: _inputDecoration('örn: kullanici/ytm-terminal'),
+              ),
+              const SizedBox(height: 10),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: TerminalTheme.accentDim,
+                  foregroundColor: TerminalTheme.accent,
+                  elevation: 0,
+                  side: BorderSide(
+                    color: TerminalTheme.accent.withValues(alpha: 0.5),
+                  ),
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: (_checking || _downloading) ? null : _checkUpdates,
+                child: Text(
+                  _checking ? 'Kontrol ediliyor...' : 'Güncellemeleri Kontrol Et',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+            ] else ...[
+              const _FieldLabel('DOĞRUDAN APK BAĞLANTISI (HTTPS / LAN)'),
+              const SizedBox(height: 6),
+              TextField(
+                controller: _directUrlCtrl,
+                enabled: !_downloading,
+                style: const TextStyle(color: TerminalTheme.textPrimary),
+                cursorColor: TerminalTheme.accent,
+                decoration: _inputDecoration(
+                  'https://... veya http://192.168.x.x/app.apk',
+                ),
+              ),
+              const SizedBox(height: 8),
+              const _FieldLabel('SHA-256 ÖZETİ (İSTEĞE BAĞLI)'),
+              const SizedBox(height: 6),
+              TextField(
+                controller: _sha256Ctrl,
+                enabled: !_downloading,
+                style: const TextStyle(
+                  fontFamily: TerminalTheme.monoFont,
+                  color: TerminalTheme.textPrimary,
+                  fontSize: 12,
+                ),
+                cursorColor: TerminalTheme.accent,
+                decoration: _inputDecoration('Doğrulama için 64 karakter hex'),
+              ),
+              const SizedBox(height: 10),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: TerminalTheme.accent,
+                  foregroundColor: TerminalTheme.bg,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: _downloading ? null : _installFromDirectUrl,
+                icon: const Icon(Icons.download_rounded, size: 18),
+                label: Text(
+                  _downloading ? 'İndiriliyor...' : 'APK İndir ve Yükle',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+            if (_statusText != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _statusText!,
+                style: const TextStyle(
+                  fontFamily: TerminalTheme.monoFont,
+                  color: TerminalTheme.accent,
+                  fontSize: 11.5,
+                ),
+              ),
+            ],
+            if (_errorText != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _errorText!,
+                style: const TextStyle(
+                  color: TerminalTheme.warning,
+                  fontSize: 12,
+                ),
+              ),
+            ],
+            if (_downloading) ...[
+              const SizedBox(height: 10),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  value: _progress > 0 ? _progress : null,
+                  backgroundColor: TerminalTheme.bg,
+                  color: TerminalTheme.accent,
+                  minHeight: 5,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '${(_progress * 100).round()}%',
+                textAlign: TextAlign.right,
+                style: const TextStyle(
+                  fontFamily: TerminalTheme.monoFont,
+                  color: TerminalTheme.textSecondary,
+                  fontSize: 11,
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: () => setState(() => _showGuide = !_showGuide),
+              child: Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: TerminalTheme.bg,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: TerminalTheme.border),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.help_outline_rounded,
+                          size: 15,
+                          color: TerminalTheme.accent,
+                        ),
+                        const SizedBox(width: 6),
+                        const Expanded(
+                          child: Text(
+                            'Nasıl Çalışır?',
+                            style: TextStyle(
+                              color: TerminalTheme.textPrimary,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        Icon(
+                          _showGuide
+                              ? Icons.expand_less_rounded
+                              : Icons.expand_more_rounded,
+                          size: 18,
+                          color: TerminalTheme.textMuted,
+                        ),
+                      ],
+                    ),
+                    if (_showGuide) ...[
+                      const SizedBox(height: 8),
+                      const Text(
+                        '• GitHub Releases: Deponuzu bir kez kaydedin; her açılışta yeni sürüm otomatik kontrol edilir ve cihaz mimarinize uygun APK tek dokunuşla SHA-256 doğrulamasıyla kurulur.\n'
+                        '• Doğrudan APK: Herhangi bir HTTPS veya yerel Wi-Fi (PC) APK bağlantısını yapıştırıp hemen yükleyebilirsiniz.\n'
+                        '• Favori ve listeleriniz güncelleme sırasında korunur.',
+                        style: TextStyle(
+                          color: TerminalTheme.textSecondary,
+                          fontSize: 11.5,
+                          height: 1.4,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _downloading ? null : () => Navigator.of(context).pop(),
+          child: const Text(
+            'Kapat',
+            style: TextStyle(color: TerminalTheme.textSecondary),
+          ),
+        ),
+      ],
+    );
+  }
+
+  static Widget _monoPill(String text, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: TerminalTheme.bg,
+        borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+        border: Border.all(color: TerminalTheme.border),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontFamily: TerminalTheme.monoFont,
+          color: color,
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+}

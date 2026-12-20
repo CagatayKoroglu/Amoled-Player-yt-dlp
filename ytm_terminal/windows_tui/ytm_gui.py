@@ -1,0 +1,2125 @@
+"""Clickable AMOLED terminal-styled desktop GUI for YouTube & YouTube Music."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+
+from PyQt5.QtCore import QObject, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QPainter
+from PyQt5.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QSlider,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ytm_backend import (
+    APP_VERSION,
+    DISCOVER_GENRES,
+    AudioPlayerProcess,
+    LanSyncServer,
+    LocalStore,
+    Track,
+    YtmBackend,
+    check_latest_github_release,
+    connect_google_sync,
+    disconnect_google_sync,
+    download_and_apply_windows_update,
+    get_google_sync_status,
+    get_local_lan_ip,
+    sync_with_github_gist,
+    sync_with_google,
+)
+
+AMOLED_QSS = """
+QMainWindow, QWidget {
+    background-color: #000000;
+    color: #ECEFF1;
+    font-family: "Segoe UI", "Consolas", sans-serif;
+    font-size: 13px;
+}
+QLineEdit {
+    background-color: #0A0D0E;
+    color: #ECEFF1;
+    border: 1px solid #1E2428;
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 13px;
+}
+QLineEdit:focus {
+    border: 1px solid #00FF66;
+}
+QPushButton {
+    background-color: #0A0D0E;
+    color: #ECEFF1;
+    border: 1px solid #1E2428;
+    border-radius: 8px;
+    padding: 6px 12px;
+}
+QPushButton:hover {
+    border: 1px solid #00FF66;
+    color: #00FF66;
+}
+QPushButton[active="true"] {
+    background-color: #0A2617;
+    color: #00FF66;
+    border: 1px solid #00FF66;
+    font-weight: bold;
+}
+QPushButton#primaryBtn {
+    background-color: #00FF66;
+    color: #000000;
+    border: none;
+    font-family: "Consolas", monospace;
+    font-weight: bold;
+    font-size: 14px;
+    border-radius: 17px;
+    min-width: 36px;
+    min-height: 34px;
+    padding: 0px 10px;
+}
+QPushButton#primaryBtn:hover {
+    background-color: #33FF85;
+    color: #000000;
+}
+QPushButton#transportBtn {
+    background-color: #0A0D0E;
+    color: #ECEFF1;
+    border: 1px solid #1E2428;
+    border-radius: 8px;
+    font-family: "Consolas", monospace;
+    font-weight: bold;
+    font-size: 13px;
+    min-width: 34px;
+    min-height: 34px;
+    padding: 0px 8px;
+}
+QPushButton#transportBtn:hover {
+    border: 1px solid #00FF66;
+    color: #00FF66;
+}
+QListWidget {
+    background-color: #000000;
+    border: none;
+    outline: none;
+}
+QListWidget::item {
+    background-color: #0A0D0E;
+    border: 1px solid #1E2428;
+    border-radius: 8px;
+    margin: 3px 0px;
+    padding: 8px 12px;
+}
+QListWidget#trackList::item {
+    background-color: #0A0D0E;
+    border: 1px solid #1E2428;
+    border-radius: 8px;
+    margin: 3px 0px;
+    padding: 0px;
+}
+QListWidget::item:selected, QListWidget#trackList::item:selected {
+    background-color: #0A2617;
+    border: 1px solid #00FF66;
+}
+QScrollBar:vertical {
+    background: #000000;
+    width: 8px;
+    margin: 0px;
+    border: none;
+}
+QScrollBar::handle:vertical {
+    background: #1E2428;
+    min-height: 28px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #00FF66;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+    background: none;
+    border: none;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: none;
+}
+QScrollBar:horizontal {
+    background: #000000;
+    height: 8px;
+    margin: 0px;
+    border: none;
+}
+QScrollBar::handle:horizontal {
+    background: #1E2428;
+    min-width: 28px;
+    border-radius: 4px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #00FF66;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+    background: none;
+    border: none;
+}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: none;
+}
+QSlider::groove:horizontal {
+    height: 4px;
+    background: #1E2428;
+    border-radius: 2px;
+}
+QSlider::sub-page:horizontal {
+    background: #00FF66;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: #00FF66;
+    width: 12px;
+    height: 12px;
+    margin: -4px 0;
+    border-radius: 6px;
+}
+QMenu {
+    background-color: #0A0D0E;
+    color: #ECEFF1;
+    border: 1px solid #1E2428;
+}
+QMenu::item:selected {
+    background-color: #0A2617;
+    color: #00FF66;
+}
+QPlainTextEdit {
+    background-color: #0A0D0E;
+    color: #ECEFF1;
+    border: 1px solid #1E2428;
+    border-radius: 8px;
+    padding: 6px;
+    font-family: "Consolas", monospace;
+    font-size: 11.5px;
+}
+QProgressBar {
+    background-color: #0A0D0E;
+    color: #ECEFF1;
+    border: 1px solid #1E2428;
+    border-radius: 6px;
+    text-align: center;
+    height: 16px;
+    font-family: "Consolas", monospace;
+    font-size: 10.5px;
+}
+QProgressBar::chunk {
+    background-color: #00FF66;
+    border-radius: 5px;
+}
+"""
+
+
+class ElidedLabel(QLabel):
+    """Single-line label that truncates with an ellipsis instead of expanding horizontally."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        elided = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, self.width())
+        painter.drawText(self.rect(), Qt.AlignLeft | Qt.AlignVCenter, elided)
+
+
+class TrackItemWidget(QWidget):
+    """Clean row that reveals Play/Favorite/Actions on mouse hover or right-click."""
+
+    def __init__(
+        self,
+        index: int,
+        track: Track,
+        is_current: bool,
+        is_fav: bool,
+        on_fav,
+        on_menu,
+        remove_mode: bool = False,
+        on_remove=None,
+    ) -> None:
+        super().__init__()
+        self._index = index
+        self._track = track
+        self._is_current = is_current
+        self._is_fav = is_fav
+        self._on_menu = on_menu
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setStyleSheet("background: transparent;")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 8, 8, 8)
+        layout.setSpacing(8)
+
+        self.idx_lbl = QLabel("▶" if is_current else f"{index + 1:02d}")
+        self.idx_lbl.setFixedWidth(24)
+        self.idx_lbl.setStyleSheet(
+            f"font-family: Consolas; font-weight: bold; "
+            f"color: {'#00FF66' if is_current else '#78828A'};"
+        )
+        layout.addWidget(self.idx_lbl)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(2)
+        title_lbl = ElidedLabel(track.title)
+        title_lbl.setStyleSheet(
+            f"font-weight: 600; color: {'#00FF66' if is_current else '#ECEFF1'};"
+        )
+        sub_lbl = ElidedLabel(track.artist)
+        sub_lbl.setStyleSheet("color: #78828A; font-size: 11.5px;")
+        text_col.addWidget(title_lbl)
+        text_col.addWidget(sub_lbl)
+        layout.addLayout(text_col, 1)
+
+        self.fav_dot = QLabel("★" if is_fav else "")
+        self.fav_dot.setStyleSheet("color: #00FF66; font-size: 12px;")
+        self.fav_dot.setVisible(is_fav)
+        layout.addWidget(self.fav_dot)
+
+        self.dur_lbl = QLabel(track.formatted_duration)
+        self.dur_lbl.setStyleSheet(
+            "font-family: Consolas; color: #78828A; font-size: 11px;"
+        )
+        layout.addWidget(self.dur_lbl)
+
+        self.fav_btn = QPushButton("★" if is_fav else "☆")
+        self.fav_btn.setFixedSize(28, 26)
+        self.fav_btn.setToolTip("Favoriden çıkar" if is_fav else "Favoriye ekle")
+        self.fav_btn.setStyleSheet(
+            f"border: none; font-size: 14px; padding: 0px; "
+            f"color: {'#00FF66' if is_fav else '#9BA7B4'};"
+        )
+        self.fav_btn.clicked.connect(lambda: on_fav(track))
+        self.fav_btn.hide()
+        layout.addWidget(self.fav_btn)
+
+        if remove_mode and on_remove is not None:
+            self.act_btn = QPushButton("✕")
+            self.act_btn.setToolTip("Listeden çıkar")
+            self.act_btn.setFixedSize(28, 26)
+            self.act_btn.setStyleSheet("padding: 0px; color: #FF5C5C;")
+            self.act_btn.clicked.connect(lambda: on_remove(track))
+        else:
+            self.act_btn = QPushButton("⋯")
+            self.act_btn.setToolTip("Şarkı ve sanatçı işlemleri")
+            self.act_btn.setFixedSize(28, 26)
+            self.act_btn.setStyleSheet("padding: 0px;")
+            self.act_btn.clicked.connect(lambda: on_menu(track, self.act_btn))
+        self.act_btn.hide()
+        layout.addWidget(self.act_btn)
+
+    def enterEvent(self, event) -> None:
+        self.fav_dot.hide()
+        self.dur_lbl.hide()
+        self.fav_btn.show()
+        self.act_btn.show()
+        if not self._is_current:
+            self.idx_lbl.setText("▶")
+            self.idx_lbl.setStyleSheet(
+                "font-family: Consolas; font-weight: bold; color: #00FF66;"
+            )
+        self.setStyleSheet("background: #101619; border-radius: 7px;")
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.fav_btn.hide()
+        self.act_btn.hide()
+        self.fav_dot.setVisible(self._is_fav)
+        self.dur_lbl.show()
+        if not self._is_current:
+            self.idx_lbl.setText(f"{self._index + 1:02d}")
+            self.idx_lbl.setStyleSheet(
+                "font-family: Consolas; font-weight: bold; color: #78828A;"
+            )
+        self.setStyleSheet("background: transparent;")
+        super().leaveEvent(event)
+
+    def contextMenuEvent(self, event) -> None:
+        self._on_menu(self._track, self)
+        event.accept()
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        return QSize(hint.width(), max(hint.height(), 52))
+
+
+class _UpdateDialogSignals(QObject):
+    check_done = pyqtSignal(dict)
+    check_error = pyqtSignal(str)
+    download_progress = pyqtSignal(int)
+    download_done = pyqtSignal()
+    download_error = pyqtSignal(str)
+
+
+class _GoogleSyncDialogSignals(QObject):
+    connected = pyqtSignal(object)
+    synced = pyqtSignal(object)
+    disconnected = pyqtSignal()
+    error = pyqtSignal(str)
+
+
+class YtmDesktopApp(QMainWindow):
+    recs_loaded = pyqtSignal(list)
+    discover_loaded = pyqtSignal(dict)
+    search_done = pyqtSignal(list, list, str)
+    playback_started = pyqtSignal(object, int)
+    playback_error = pyqtSignal(str, int)
+    similar_loaded = pyqtSignal(list)
+    track_finished = pyqtSignal()
+    artist_latest_loaded = pyqtSignal(list)
+    artist_search_done = pyqtSignal(list)
+    artist_detail_loaded = pyqtSignal(dict)
+    artist_follow_done = pyqtSignal()
+    sync_received = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"YTM://PLAY — v{APP_VERSION}")
+        self.resize(540, 740)
+
+        self.backend = YtmBackend()
+        self.store = LocalStore()
+        self.player = AudioPlayerProcess(
+            on_complete=lambda: self.track_finished.emit()
+        )
+
+        self.recommendations: list[Track] = []
+        self.discover_artists: list[tuple[str, str, str]] = []
+        self.active_discover_genre: str = "Tümü"
+        self.search_results: list[Track] = []
+        self.search_artists_results: list[tuple[str, str]] = []
+        self.queue: list[Track] = []
+        self.current_index: int = -1
+        self.showing_search: bool = False
+        self.auto_radio: bool = True
+        self.low_data: bool = False
+        self.active_playlist_id: int | None = None
+        self.showing_favorites: bool = False
+        self.playlist_tracks: list[Track] = []
+        self.followed_latest_tracks: list[Track] = []
+        self.artist_search_results: list[tuple[str, str]] = []
+        self.selected_artist: tuple[str, str] | None = None
+        self.selected_artist_profile: dict[str, list[Track]] = {
+            "latest": [],
+            "popular": [],
+            "all": [],
+        }
+        self.artist_profile_tab: str = "latest"
+        self.profile_return_tab: int = 1
+        self.selected_artist_tracks: list[Track] = []
+        self.show_latest_artists_view: bool = True
+        self._buffering: bool = False
+        self._play_generation: int = 0
+        self._similar_fetching: bool = False
+
+        self.sync_server = LanSyncServer(
+            store=self.store,
+            on_synced=lambda: self.sync_received.emit(),
+        )
+        self.sync_server.start()
+
+        self._build_ui()
+        self._connect_signals()
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._update_progress)
+        self._timer.start(500)
+
+        self._load_discover_feed("Tümü")
+
+    @property
+    def current_track(self) -> Track | None:
+        if 0 <= self.current_index < len(self.queue):
+            return self.queue[self.current_index]
+        return None
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        main = QVBoxLayout(root)
+        main.setContentsMargins(12, 10, 12, 10)
+        main.setSpacing(8)
+
+        # Top Bar
+        top = QHBoxLayout()
+        brand = QLabel("● YTM://PLAY")
+        brand.setStyleSheet(
+            "font-family: Consolas; font-weight: bold; color: #00FF66; font-size: 14px;"
+        )
+        top.addWidget(brand)
+        top.addStretch()
+
+        self.btn_quality = QPushButton("YÜKSEK SES")
+        self.btn_quality.clicked.connect(self._toggle_quality)
+        self.btn_radio = QPushButton("RADYO: ON")
+        self.btn_radio.setProperty("active", "true")
+        self.btn_radio.clicked.connect(self._toggle_radio)
+        self.btn_sync = QPushButton("SYNC")
+        self.btn_sync.clicked.connect(self._show_sync_dialog)
+        self.btn_update = QPushButton("Güncelle")
+        self.btn_update.clicked.connect(self._show_update_dialog)
+        top.addWidget(self.btn_quality)
+        top.addWidget(self.btn_radio)
+        top.addWidget(self.btn_sync)
+        top.addWidget(self.btn_update)
+        main.addLayout(top)
+
+        # Navigation Tabs
+        nav = QHBoxLayout()
+        self.tab_btns: list[QPushButton] = []
+        for idx, label in enumerate(
+            ("Keşfet && Ara", "Sanatçılar", "Listeler", "Sıra (0)")
+        ):
+            b = QPushButton(label)
+            b.setProperty("active", "true" if idx == 0 else "false")
+            b.clicked.connect(lambda _, i=idx: self._switch_tab(i))
+            nav.addWidget(b)
+            self.tab_btns.append(b)
+        main.addLayout(nav)
+
+        # Stacked Views
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._build_discover_page())
+        self.stack.addWidget(self._build_artists_page())
+        self.stack.addWidget(self._build_playlists_page())
+        self.stack.addWidget(self._build_queue_page())
+        main.addWidget(self.stack, 1)
+
+        # Mini-Player Dock
+        dock = QFrame()
+        dock.setStyleSheet(
+            "QFrame { background-color: #0A0D0E; border: 1px solid #1E2428; border-radius: 12px; }"
+        )
+        dock_l = QVBoxLayout(dock)
+        dock_l.setContentsMargins(12, 10, 12, 8)
+        dock_l.setSpacing(6)
+
+        row1 = QHBoxLayout()
+        info_col = QVBoxLayout()
+        info_col.setSpacing(1)
+        self.lbl_title = ElidedLabel("Şarkı seçilmedi")
+        self.lbl_title.setStyleSheet(
+            "border: none; color: #00FF66; font-weight: bold; font-size: 13.5px;"
+        )
+        self.lbl_artist = ElidedLabel("Keşfet'ten bir şarkıya tıklayın")
+        self.lbl_artist.setStyleSheet("border: none; color: #78828A; font-size: 11.5px;")
+        info_col.addWidget(self.lbl_title)
+        info_col.addWidget(self.lbl_artist)
+        row1.addLayout(info_col, 1)
+
+        btn_prev = QPushButton("|<")
+        btn_prev.setObjectName("transportBtn")
+        btn_prev.clicked.connect(self._prev_track)
+        self.btn_play = QPushButton("▶")
+        self.btn_play.setObjectName("primaryBtn")
+        self.btn_play.clicked.connect(self._toggle_play)
+        btn_next = QPushButton(">|")
+        btn_next.setObjectName("transportBtn")
+        btn_next.clicked.connect(self._next_track)
+        row1.addWidget(btn_prev)
+        row1.addWidget(self.btn_play)
+        row1.addWidget(btn_next)
+        dock_l.addLayout(row1)
+
+        seek_row = QHBoxLayout()
+        self.lbl_pos = QLabel("00:00")
+        self.lbl_pos.setStyleSheet("border: none; font-family: Consolas; color: #78828A; font-size: 11px;")
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, 1000)
+        self.slider.sliderReleased.connect(self._on_seek)
+        self.lbl_dur = QLabel("00:00")
+        self.lbl_dur.setStyleSheet("border: none; font-family: Consolas; color: #78828A; font-size: 11px;")
+        seek_row.addWidget(self.lbl_pos)
+        seek_row.addWidget(self.slider, 1)
+        seek_row.addWidget(self.lbl_dur)
+        dock_l.addLayout(seek_row)
+
+        main.addWidget(dock)
+
+    def _build_discover_page(self) -> QWidget:
+        w = QWidget()
+        l = QVBoxLayout(w)
+        l.setContentsMargins(0, 0, 0, 0)
+        l.setSpacing(6)
+
+        search_row = QHBoxLayout()
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Şarkı, sanatçı veya YouTube ara...")
+        self.search_input.returnPressed.connect(self._run_search)
+        btn_clear = QPushButton("Temizle")
+        btn_clear.clicked.connect(self._clear_search)
+        search_row.addWidget(self.search_input, 1)
+        search_row.addWidget(btn_clear)
+        l.addLayout(search_row)
+
+        self.discover_genres_row = QHBoxLayout()
+        self.discover_genres_row.setContentsMargins(0, 0, 0, 0)
+        self.discover_genres_row.setSpacing(4)
+        self.genre_btns: dict[str, QPushButton] = {}
+        for g in DISCOVER_GENRES[:6]:
+            gb = QPushButton(g)
+            gb.setProperty("active", "true" if g == "Tümü" else "false")
+            gb.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+            gb.clicked.connect(lambda _, genre=g: self._load_discover_feed(genre))
+            self.genre_btns[g] = gb
+            self.discover_genres_row.addWidget(gb)
+        self.discover_genres_row.addStretch()
+        l.addLayout(self.discover_genres_row)
+
+        self.discover_artists_box = QWidget()
+        dab_l = QVBoxLayout(self.discover_artists_box)
+        dab_l.setContentsMargins(0, 0, 0, 0)
+        dab_l.setSpacing(4)
+        self.lbl_discover_artists = QLabel("POPÜLER & YENİ SANATÇILAR")
+        self.lbl_discover_artists.setStyleSheet(
+            "font-family: Consolas; color: #00FF66; font-size: 11px; font-weight: bold;"
+        )
+        dab_l.addWidget(self.lbl_discover_artists)
+        self.discover_artists_row = QHBoxLayout()
+        self.discover_artists_row.setContentsMargins(0, 0, 0, 0)
+        self.discover_artists_row.setSpacing(6)
+        dab_l.addLayout(self.discover_artists_row)
+        self.discover_artists_box.hide()
+        l.addWidget(self.discover_artists_box)
+
+        hdr = QHBoxLayout()
+        self.lbl_feed_title = QLabel("KEŞFET • YENİ ÇIKANLAR & TRENDLER")
+        self.lbl_feed_title.setStyleSheet(
+            "font-family: Consolas; color: #78828A; font-size: 11.5px; font-weight: bold;"
+        )
+        btn_refresh = QPushButton("Yenile")
+        btn_refresh.clicked.connect(
+            lambda: self._load_discover_feed(self.active_discover_genre)
+        )
+        hdr.addWidget(self.lbl_feed_title)
+        hdr.addStretch()
+        hdr.addWidget(btn_refresh)
+        l.addLayout(hdr)
+
+        self.discover_list = QListWidget()
+        self.discover_list.setObjectName("trackList")
+        self.discover_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.discover_list.itemClicked.connect(self._on_discover_clicked)
+        l.addWidget(self.discover_list, 1)
+        return w
+
+    def _build_artists_page(self) -> QWidget:
+        self.art_stack = QStackedWidget()
+
+        # Page 0: Latest Releases / Followed Artists
+        main_w = QWidget()
+        ml = QVBoxLayout(main_w)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.setSpacing(6)
+
+        sub_nav = QHBoxLayout()
+        self.btn_art_latest = QPushButton("Son")
+        self.btn_art_latest.setProperty("active", "true")
+        self.btn_art_latest.clicked.connect(lambda: self._switch_artist_sub(0))
+        self.btn_art_followed = QPushButton("Takip (0)")
+        self.btn_art_followed.setProperty("active", "false")
+        self.btn_art_followed.clicked.connect(lambda: self._switch_artist_sub(1))
+        self.btn_art_blocked = QPushButton("Engelli (0)")
+        self.btn_art_blocked.setProperty("active", "false")
+        self.btn_art_blocked.clicked.connect(lambda: self._switch_artist_sub(2))
+        btn_art_refresh = QPushButton("Yenile")
+        btn_art_refresh.clicked.connect(self._load_followed_latest)
+        sub_nav.addWidget(self.btn_art_latest, 1)
+        sub_nav.addWidget(self.btn_art_followed, 1)
+        sub_nav.addWidget(self.btn_art_blocked, 1)
+        sub_nav.addWidget(btn_art_refresh)
+        ml.addLayout(sub_nav)
+
+        self.art_sub_stack = QStackedWidget()
+
+        # Sub 0: Latest tracks from followed artists
+        latest_w = QWidget()
+        ll = QVBoxLayout(latest_w)
+        ll.setContentsMargins(0, 0, 0, 0)
+        self.lbl_art_status = QLabel("Takip ettiğiniz sanatçıların en son şarkıları")
+        self.lbl_art_status.setStyleSheet("color: #78828A; font-size: 11.5px;")
+        ll.addWidget(self.lbl_art_status)
+        self.art_latest_list = QListWidget()
+        self.art_latest_list.setObjectName("trackList")
+        self.art_latest_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.art_latest_list.itemClicked.connect(self._on_art_latest_clicked)
+        ll.addWidget(self.art_latest_list, 1)
+        self.art_sub_stack.addWidget(latest_w)
+
+        # Sub 1: Followed artists + search
+        fol_w = QWidget()
+        fl = QVBoxLayout(fol_w)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setSpacing(6)
+
+        as_row = QHBoxLayout()
+        self.art_search_input = QLineEdit()
+        self.art_search_input.setPlaceholderText("Sanatçı ara ve takip et...")
+        self.art_search_input.returnPressed.connect(self._run_artist_search)
+        btn_as_clear = QPushButton("Temizle")
+        btn_as_clear.clicked.connect(self._clear_artist_search)
+        as_row.addWidget(self.art_search_input, 1)
+        as_row.addWidget(btn_as_clear)
+        fl.addLayout(as_row)
+
+        self.art_people_list = QListWidget()
+        self.art_people_list.setObjectName("trackList")
+        self.art_people_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.art_people_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.art_people_list.customContextMenuRequested.connect(
+            self._on_artist_list_context_menu
+        )
+        self.art_people_list.itemClicked.connect(self._on_artist_item_clicked)
+        fl.addWidget(self.art_people_list, 1)
+        self.art_sub_stack.addWidget(fol_w)
+
+        # Sub 2: Blocked artists
+        blk_w = QWidget()
+        bl = QVBoxLayout(blk_w)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(6)
+        lbl_blk = QLabel(
+            "Engellenen sanatçılar Keşfet, Arama, Öneriler, Radyo ve Sıra listelerinden gizlenir. Engeli kaldırmak için tıklayın."
+        )
+        lbl_blk.setWordWrap(True)
+        lbl_blk.setStyleSheet("color: #78828A; font-size: 11.5px;")
+        bl.addWidget(lbl_blk)
+        self.art_blocked_list = QListWidget()
+        self.art_blocked_list.setObjectName("trackList")
+        self.art_blocked_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.art_blocked_list.itemClicked.connect(self._on_blocked_item_clicked)
+        bl.addWidget(self.art_blocked_list, 1)
+        self.art_sub_stack.addWidget(blk_w)
+
+        ml.addWidget(self.art_sub_stack, 1)
+        self.art_stack.addWidget(main_w)
+
+        # Page 1: Artist detail
+        detail_w = QWidget()
+        dl = QVBoxLayout(detail_w)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(6)
+
+        d_top = QHBoxLayout()
+        btn_back = QPushButton("◀ Geri")
+        btn_back.clicked.connect(self._back_from_artist_profile)
+        self.lbl_art_detail_name = QLabel("Sanatçı")
+        self.lbl_art_detail_name.setStyleSheet("font-weight: bold; font-size: 15px;")
+        btn_play_art = QPushButton("▶ Tümünü Çal")
+        btn_play_art.setProperty("active", "true")
+        btn_play_art.clicked.connect(self._play_all_artist)
+        self.btn_art_unfollow = QPushButton("Takibi Bırak")
+        self.btn_art_unfollow.clicked.connect(self._toggle_selected_artist_follow)
+        self.btn_art_block = QPushButton("Engelle")
+        self.btn_art_block.setStyleSheet("color: #FF5C5C; border-color: #3A2020;")
+        self.btn_art_block.clicked.connect(self._block_selected_artist)
+        d_top.addWidget(btn_back)
+        d_top.addWidget(self.lbl_art_detail_name, 1)
+        d_top.addWidget(btn_play_art)
+        d_top.addWidget(self.btn_art_unfollow)
+        d_top.addWidget(self.btn_art_block)
+        dl.addLayout(d_top)
+
+        p_tabs = QHBoxLayout()
+        self.btn_prof_latest = QPushButton("Son Şarkılar")
+        self.btn_prof_latest.setProperty("active", "true")
+        self.btn_prof_latest.clicked.connect(
+            lambda: self._switch_artist_profile_tab("latest")
+        )
+        self.btn_prof_popular = QPushButton("Popüler")
+        self.btn_prof_popular.setProperty("active", "false")
+        self.btn_prof_popular.clicked.connect(
+            lambda: self._switch_artist_profile_tab("popular")
+        )
+        self.btn_prof_all = QPushButton("Tüm Şarkılar")
+        self.btn_prof_all.setProperty("active", "false")
+        self.btn_prof_all.clicked.connect(
+            lambda: self._switch_artist_profile_tab("all")
+        )
+        p_tabs.addWidget(self.btn_prof_latest, 1)
+        p_tabs.addWidget(self.btn_prof_popular, 1)
+        p_tabs.addWidget(self.btn_prof_all, 1)
+        dl.addLayout(p_tabs)
+
+        self.art_detail_list = QListWidget()
+        self.art_detail_list.setObjectName("trackList")
+        self.art_detail_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.art_detail_list.itemClicked.connect(self._on_art_detail_clicked)
+        dl.addWidget(self.art_detail_list, 1)
+        self.art_stack.addWidget(detail_w)
+
+        return self.art_stack
+
+    def _build_playlists_page(self) -> QWidget:
+        self.pl_stack = QStackedWidget()
+
+        # Page 0: Playlists overview
+        overview = QWidget()
+        ol = QVBoxLayout(overview)
+        ol.setContentsMargins(0, 0, 0, 0)
+        ol.setSpacing(8)
+
+        btn_new = QPushButton("+ Yeni Liste Oluştur")
+        btn_new.setProperty("active", "true")
+        btn_new.clicked.connect(lambda: self._create_playlist_dialog())
+        ol.addWidget(btn_new)
+
+        self.pl_overview_list = QListWidget()
+        self.pl_overview_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.pl_overview_list.itemClicked.connect(self._on_playlist_clicked)
+        ol.addWidget(self.pl_overview_list, 1)
+        self.pl_stack.addWidget(overview)
+
+        # Page 1: Playlist detail
+        detail = QWidget()
+        dl = QVBoxLayout(detail)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(6)
+
+        d_top = QHBoxLayout()
+        btn_back = QPushButton("◀ Geri")
+        btn_back.clicked.connect(self._close_playlist_detail)
+        self.lbl_pl_name = QLabel("Liste")
+        self.lbl_pl_name.setStyleSheet("font-weight: bold; font-size: 15px;")
+        btn_play_all = QPushButton("▶ Tümünü Çal")
+        btn_play_all.setProperty("active", "true")
+        btn_play_all.clicked.connect(self._play_all_playlist)
+        self.btn_del_pl = QPushButton("Sil")
+        self.btn_del_pl.clicked.connect(self._delete_current_playlist)
+        d_top.addWidget(btn_back)
+        d_top.addWidget(self.lbl_pl_name, 1)
+        d_top.addWidget(btn_play_all)
+        d_top.addWidget(self.btn_del_pl)
+        dl.addLayout(d_top)
+
+        self.pl_detail_list = QListWidget()
+        self.pl_detail_list.setObjectName("trackList")
+        self.pl_detail_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.pl_detail_list.itemClicked.connect(self._on_pl_track_clicked)
+        dl.addWidget(self.pl_detail_list, 1)
+        self.pl_stack.addWidget(detail)
+
+        return self.pl_stack
+
+    def _build_queue_page(self) -> QWidget:
+        w = QWidget()
+        l = QVBoxLayout(w)
+        l.setContentsMargins(0, 0, 0, 0)
+        self.queue_list = QListWidget()
+        self.queue_list.setObjectName("trackList")
+        self.queue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.queue_list.itemClicked.connect(self._on_queue_clicked)
+        l.addWidget(self.queue_list, 1)
+        return w
+
+    def _connect_signals(self) -> None:
+        self.recs_loaded.connect(self._on_recs_loaded)
+        self.discover_loaded.connect(self._on_discover_loaded)
+        self.search_done.connect(self._on_search_done)
+        self.playback_started.connect(self._on_playback_started)
+        self.playback_error.connect(self._on_playback_error)
+        self.similar_loaded.connect(self._on_similar_loaded)
+        self.track_finished.connect(self._next_track)
+        self.artist_latest_loaded.connect(self._on_followed_latest_loaded)
+        self.artist_search_done.connect(self._on_artist_search_done)
+        self.artist_detail_loaded.connect(self._on_artist_detail_loaded)
+        self.artist_follow_done.connect(self._refresh_artists_ui)
+        self.sync_received.connect(self._on_sync_received)
+
+    def _switch_tab(self, index: int) -> None:
+        self.stack.setCurrentIndex(index)
+        for i, b in enumerate(self.tab_btns):
+            b.setProperty("active", "true" if i == index else "false")
+            b.style().unpolish(b)
+            b.style().polish(b)
+        if index == 1:
+            self.art_stack.setCurrentIndex(0)
+            self._refresh_artists_ui()
+            if self.show_latest_artists_view and not self.followed_latest_tracks:
+                self._load_followed_latest()
+        elif index == 2:
+            self._close_playlist_detail()
+            self._render_playlists_overview()
+        elif index == 3:
+            self._render_queue()
+
+    def _load_discover_feed(self, genre: str = "Tümü") -> None:
+        self.active_discover_genre = genre
+        for g, btn in self.genre_btns.items():
+            btn.setProperty("active", "true" if g == genre else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        if not self.showing_search:
+            self.lbl_feed_title.setText(f"KEŞFET • {genre.upper()} (yükleniyor...)")
+
+        def worker() -> None:
+            feed = self.backend.get_discover_feed(genre=genre)
+            self.discover_loaded.emit(feed)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_discover_loaded(self, feed: dict) -> None:
+        if feed.get("genre") != self.active_discover_genre:
+            return
+        combined: list[Track] = []
+        seen: set[str] = set()
+        for t in list(feed.get("new_tracks", [])) + list(feed.get("trending_tracks", [])):
+            if t.video_id not in seen:
+                seen.add(t.video_id)
+                combined.append(t)
+        self.recommendations = combined
+        self.discover_artists = list(feed.get("artists", []))
+        if not self.showing_search:
+            label = (
+                "KEŞFET • YENİ ÇIKANLAR & TRENDLER"
+                if self.active_discover_genre == "Tümü"
+                else f"KEŞFET • {self.active_discover_genre.upper()}"
+            )
+            self.lbl_feed_title.setText(label)
+            self._render_discover_artists()
+            self._render_discover()
+
+    def _load_recommendations(self) -> None:
+        self._load_discover_feed(self.active_discover_genre)
+
+    def _on_recs_loaded(self, recs: list[Track]) -> None:
+        self.recommendations = recs
+        if not self.showing_search:
+            self.lbl_feed_title.setText("ÖNERİLENLER")
+            self._render_discover()
+
+    def _run_search(self) -> None:
+        q = self.search_input.text().strip()
+        if not q:
+            return
+        self.showing_search = True
+        self.lbl_feed_title.setText(f'ARAMA: "{q}" (aranıyor...)')
+
+        def worker() -> None:
+            res = self.backend.search(q)
+            arts = self.backend.search_artists(q)[:4]
+            self.search_done.emit(res, arts, q)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _clear_search(self) -> None:
+        self.search_input.clear()
+        self.showing_search = False
+        self.search_artists_results = []
+        label = (
+            "KEŞFET • YENİ ÇIKANLAR & TRENDLER"
+            if self.active_discover_genre == "Tümü"
+            else f"KEŞFET • {self.active_discover_genre.upper()}"
+        )
+        self.lbl_feed_title.setText(label)
+        self._render_discover_artists()
+        self._render_discover()
+
+    def _on_search_done(self, results: list[Track], artists: list, q: str) -> None:
+        self.search_results = results
+        self.search_artists_results = artists
+        if self.showing_search:
+            self.lbl_feed_title.setText(f'ARAMA: "{q}" ({len(results)} sonuç)')
+            self._render_discover_artists()
+            self._render_discover()
+
+    def _render_discover_artists(self) -> None:
+        while self.discover_artists_row.count():
+            child = self.discover_artists_row.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+        if self.showing_search:
+            items = [
+                (a, n)
+                for a, n in self.search_artists_results
+                if not self.store.is_artist_blocked(a, n)
+            ][:4]
+            self.lbl_discover_artists.setText("SANATÇILAR")
+        else:
+            items = [
+                (a, n)
+                for a, n, _ in self.discover_artists
+                if not self.store.is_artist_blocked(a, n)
+            ][:4]
+            self.lbl_discover_artists.setText("POPÜLER & YENİ SANATÇILAR")
+        if not items:
+            self.discover_artists_box.hide()
+            return
+        for aid, name in items:
+            btn = QPushButton(f"👤 {name}")
+            btn.setProperty("active", "true")
+            btn.setToolTip("Profili aç • Sağ tık: Takip Et / Engelle")
+            btn.setContextMenuPolicy(Qt.CustomContextMenu)
+            btn.customContextMenuRequested.connect(
+                lambda pos, b=btn, a=aid, n=name: self._show_artist_context_menu(
+                    a, n, b.mapToGlobal(pos), return_tab=0
+                )
+            )
+            btn.clicked.connect(
+                lambda _, a=aid, n=name: self._open_artist_profile(a, n, return_tab=0)
+            )
+            self.discover_artists_row.addWidget(btn)
+        self.discover_artists_row.addStretch()
+        self.discover_artists_box.show()
+
+    def _populate_track_list(
+        self,
+        widget: QListWidget,
+        tracks: list[Track],
+        remove_mode: bool = False,
+        on_remove=None,
+    ) -> None:
+        widget.clear()
+        fav_ids = {t.video_id for t in self.store.get_favorites()}
+        cur_id = self.current_track.video_id if self.current_track else None
+        for idx, track in enumerate(tracks):
+            item = QListWidgetItem(widget)
+            item.setData(Qt.UserRole, track)
+            row = TrackItemWidget(
+                index=idx,
+                track=track,
+                is_current=(track.video_id == cur_id),
+                is_fav=(track.video_id in fav_ids),
+                on_fav=self._toggle_favorite,
+                on_menu=self._show_track_menu,
+                remove_mode=remove_mode,
+                on_remove=on_remove,
+            )
+            item.setSizeHint(QSize(0, max(row.sizeHint().height() + 8, 60)))
+            widget.addItem(item)
+            widget.setItemWidget(item, row)
+
+    def _render_discover(self) -> None:
+        raw_tracks = self.search_results if self.showing_search else self.recommendations
+        tracks = [t for t in raw_tracks if not self.store.is_track_blocked(t)]
+        self._populate_track_list(self.discover_list, tracks)
+
+    def _render_queue(self) -> None:
+        self.tab_btns[3].setText(f"Sıra ({len(self.queue)})")
+        self._populate_track_list(self.queue_list, self.queue)
+
+    def _switch_artist_sub(self, tab_idx: int) -> None:
+        if isinstance(tab_idx, bool):
+            tab_idx = 0 if tab_idx else 1
+        self.show_latest_artists_view = tab_idx == 0
+        self.art_sub_stack.setCurrentIndex(tab_idx)
+        for idx, b in enumerate(
+            (self.btn_art_latest, self.btn_art_followed, self.btn_art_blocked)
+        ):
+            b.setProperty("active", "true" if idx == tab_idx else "false")
+            b.style().unpolish(b)
+            b.style().polish(b)
+        if tab_idx == 0 and not self.followed_latest_tracks:
+            self._load_followed_latest()
+        else:
+            self._refresh_artists_ui()
+
+    def _refresh_artists_ui(self) -> None:
+        followed = self.store.get_followed_artists()
+        blocked = self.store.get_blocked_artists()
+        self.btn_art_followed.setText(f"Takip ({len(followed)})")
+        self.btn_art_blocked.setText(f"Engelli ({len(blocked)})")
+        self.art_people_list.clear()
+        if self.art_search_input.text().strip():
+            for aid, name in self.artist_search_results:
+                if self.store.is_artist_blocked(aid, name):
+                    continue
+                is_fol = self.store.is_artist_followed(aid, name)
+                tag = "✓ Takip Ediliyor" if is_fol else "+ Takip Et"
+                it = QListWidgetItem(f"👤  {name}   [{tag}]")
+                it.setData(Qt.UserRole, (aid, name))
+                self.art_people_list.addItem(it)
+        else:
+            for aid, name in followed:
+                it = QListWidgetItem(f"👤  {name}   [Aç / Şarkılar]")
+                it.setData(Qt.UserRole, (aid, name))
+                self.art_people_list.addItem(it)
+
+        self.art_blocked_list.clear()
+        for bkey, bid, bname in blocked:
+            it = QListWidgetItem(f"⊘  {bname}   [Engeli Kaldır]")
+            it.setData(Qt.UserRole, (bkey, bid, bname))
+            self.art_blocked_list.addItem(it)
+
+    def _on_blocked_item_clicked(self, item: QListWidgetItem) -> None:
+        bkey, bid, bname = item.data(Qt.UserRole)
+        self.store.unblock_artist(artist_key=bkey, artist_id=bid, name=bname)
+        self._refresh_artists_ui()
+        self._render_discover_artists()
+        self._render_discover()
+
+    def _block_artist_and_refresh(
+        self, artist_id: str | None, artist_name: str, close_profile: bool = False
+    ) -> None:
+        reply = QMessageBox.question(
+            self,
+            "Sanatçıyı Engelle",
+            f'"{artist_name}" engellensin mi?\n\nŞarkıları Keşfet, Öneriler, Arama, Radyo ve Sıra listelerinden gizlenecek.',
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self.store.block_artist(artist_id, artist_name)
+        # Drop blocked artist songs from active queue cleanly.
+        cur = self.current_track
+        cur_blocked = bool(cur and self.store.is_track_blocked(cur))
+        removed_before = sum(
+            1
+            for i, t in enumerate(self.queue)
+            if i < self.current_index and self.store.is_track_blocked(t)
+        )
+        self.queue = [t for t in self.queue if not self.store.is_track_blocked(t)]
+        if not self.queue:
+            self.current_index = -1
+            if cur_blocked:
+                self.player.stop()
+        elif cur_blocked:
+            self.current_index = max(
+                0, min(self.current_index - removed_before, len(self.queue) - 1)
+            )
+            self._start_current()
+        elif self.current_index >= 0:
+            self.current_index = max(
+                0, min(self.current_index - removed_before, len(self.queue) - 1)
+            )
+        if close_profile:
+            self._back_from_artist_profile()
+        self._refresh_artists_ui()
+        self._render_discover_artists()
+        self._render_discover()
+        self._render_queue()
+
+    def _load_followed_latest(self) -> None:
+        followed = self.store.get_followed_artists()
+        if not followed:
+            self.followed_latest_tracks = []
+            self.lbl_art_status.setText(
+                "Henüz takip ettiğiniz sanatçı yok — Takip sekmesinden ekleyin"
+            )
+            self._populate_track_list(self.art_latest_list, [])
+            return
+        self.lbl_art_status.setText("Son şarkılar getiriliyor...")
+
+        def worker() -> None:
+            combined: list[Track] = []
+            seen: set[str] = set()
+            for aid, name in followed[:10]:
+                for t in self.backend.get_artist_latest_tracks(
+                    aid, artist_name=name, max_tracks=5
+                ):
+                    if t.video_id not in seen:
+                        seen.add(t.video_id)
+                        combined.append(t)
+            self.artist_latest_loaded.emit(combined)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_followed_latest_loaded(self, tracks: list[Track]) -> None:
+        visible = [t for t in tracks if not self.store.is_track_blocked(t)]
+        self.followed_latest_tracks = visible
+        self.lbl_art_status.setText(
+            f"Takip edilen sanatçılardan {len(visible)} şarkı"
+            if visible
+            else "Şarkı bulunamadı"
+        )
+        self._populate_track_list(self.art_latest_list, visible)
+
+    def _run_artist_search(self) -> None:
+        q = self.art_search_input.text().strip()
+        if not q:
+            return
+
+        def worker() -> None:
+            res = self.backend.search_artists(q)
+            self.artist_search_done.emit(res)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _clear_artist_search(self) -> None:
+        self.art_search_input.clear()
+        self.artist_search_results = []
+        self._refresh_artists_ui()
+
+    def _on_artist_search_done(self, results: list) -> None:
+        self.artist_search_results = results
+        self._refresh_artists_ui()
+
+    def _on_artist_item_clicked(self, item: QListWidgetItem) -> None:
+        aid, name = item.data(Qt.UserRole)
+        self._open_artist_profile(aid, name, return_tab=1)
+
+    def _open_artist_profile(
+        self, aid: str, name: str, return_tab: int = 1
+    ) -> None:
+        self.profile_return_tab = return_tab
+        self.selected_artist = (aid, name)
+        self.lbl_art_detail_name.setText(name)
+        is_fol = self.store.is_artist_followed(aid, name)
+        self.btn_art_unfollow.setText("Takibi Bırak" if is_fol else "+ Takip Et")
+        self.selected_artist_profile = {"latest": [], "popular": [], "all": []}
+        self.selected_artist_tracks = []
+        self.art_detail_list.clear()
+        self._switch_artist_profile_tab("latest", reload_list=False)
+
+        self.stack.setCurrentIndex(1)
+        for i, b in enumerate(self.tab_btns):
+            b.setProperty("active", "true" if i == 1 else "false")
+            b.style().unpolish(b)
+            b.style().polish(b)
+        self.art_stack.setCurrentIndex(1)
+
+        def worker() -> None:
+            profile = self.backend.get_artist_profile(aid, artist_name=name)
+            self.artist_detail_loaded.emit(profile)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _back_from_artist_profile(self) -> None:
+        self.art_stack.setCurrentIndex(0)
+        if self.profile_return_tab != 1:
+            self._switch_tab(self.profile_return_tab)
+
+    def _switch_artist_profile_tab(
+        self, tab_key: str, reload_list: bool = True
+    ) -> None:
+        self.artist_profile_tab = tab_key
+        mapping = {
+            "latest": self.btn_prof_latest,
+            "popular": self.btn_prof_popular,
+            "all": self.btn_prof_all,
+        }
+        for key, btn in mapping.items():
+            btn.setProperty("active", "true" if key == tab_key else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        if reload_list:
+            tracks = self.selected_artist_profile.get(tab_key) or []
+            if tab_key == "latest" and not tracks:
+                tracks = self.selected_artist_profile.get("popular") or []
+            self.selected_artist_tracks = tracks
+            self._populate_track_list(self.art_detail_list, tracks)
+
+    def _on_artist_detail_loaded(self, profile: dict) -> None:
+        self.selected_artist_profile = profile
+        self._switch_artist_profile_tab(self.artist_profile_tab, reload_list=True)
+
+    def _play_all_artist(self) -> None:
+        if self.selected_artist_tracks:
+            self._play_track(
+                self.selected_artist_tracks[0],
+                from_list=self.selected_artist_tracks,
+            )
+
+    def _toggle_selected_artist_follow(self) -> None:
+        if not self.selected_artist:
+            return
+        aid, name = self.selected_artist
+        if self.store.is_artist_followed(aid, name):
+            self.store.unfollow_artist(aid)
+            self.btn_art_unfollow.setText("+ Takip Et")
+        else:
+            self.store.follow_artist(aid, name)
+            self.btn_art_unfollow.setText("Takibi Bırak")
+        self._refresh_artists_ui()
+
+    def _block_selected_artist(self) -> None:
+        if not self.selected_artist:
+            return
+        aid, name = self.selected_artist
+        self._block_artist_and_refresh(aid, name, close_profile=True)
+
+    def _on_art_latest_clicked(self, item: QListWidgetItem) -> None:
+        track: Track = item.data(Qt.UserRole)
+        self._play_track(track, from_list=self.followed_latest_tracks)
+
+    def _on_art_detail_clicked(self, item: QListWidgetItem) -> None:
+        track: Track = item.data(Qt.UserRole)
+        self._play_track(track, from_list=self.selected_artist_tracks)
+
+    def _render_playlists_overview(self) -> None:
+        self.pl_overview_list.clear()
+        fav_count = len(self.store.get_favorites())
+        fav_item = QListWidgetItem(f"★  Favorilerim  ({fav_count} şarkı)")
+        fav_item.setData(Qt.UserRole, ("fav", None))
+        self.pl_overview_list.addItem(fav_item)
+
+        for pid, name, count in self.store.get_playlists():
+            it = QListWidgetItem(f"♫  {name}  ({count} şarkı)")
+            it.setData(Qt.UserRole, ("pl", (pid, name)))
+            self.pl_overview_list.addItem(it)
+
+    def _on_playlist_clicked(self, item: QListWidgetItem) -> None:
+        kind, payload = item.data(Qt.UserRole)
+        if kind == "fav":
+            self.showing_favorites = True
+            self.active_playlist_id = None
+            self.lbl_pl_name.setText("Favorilerim")
+            self.btn_del_pl.hide()
+            self.playlist_tracks = self.store.get_favorites()
+            self._populate_track_list(self.pl_detail_list, self.playlist_tracks)
+        else:
+            pid, name = payload
+            self.showing_favorites = False
+            self.active_playlist_id = pid
+            self.lbl_pl_name.setText(name)
+            self.btn_del_pl.show()
+            self.playlist_tracks = self.store.get_playlist_tracks(pid)
+            self._populate_track_list(
+                self.pl_detail_list,
+                self.playlist_tracks,
+                remove_mode=True,
+                on_remove=self._remove_from_active_playlist,
+            )
+        self.pl_stack.setCurrentIndex(1)
+
+    def _close_playlist_detail(self) -> None:
+        self.pl_stack.setCurrentIndex(0)
+
+    def _play_all_playlist(self) -> None:
+        if self.playlist_tracks:
+            self._play_track(self.playlist_tracks[0], from_list=self.playlist_tracks)
+
+    def _delete_current_playlist(self) -> None:
+        if self.active_playlist_id is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Listeyi Sil",
+            f'"{self.lbl_pl_name.text()}" listesini silmek istediğinize emin misiniz?',
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self.store.delete_playlist(self.active_playlist_id)
+        self.active_playlist_id = None
+        self._close_playlist_detail()
+        self._render_playlists_overview()
+
+    def _remove_from_active_playlist(self, track: Track) -> None:
+        if self.active_playlist_id is None:
+            return
+        self.store.remove_track_from_playlist(self.active_playlist_id, track.video_id)
+        self.playlist_tracks = self.store.get_playlist_tracks(self.active_playlist_id)
+        self._populate_track_list(
+            self.pl_detail_list,
+            self.playlist_tracks,
+            remove_mode=True,
+            on_remove=self._remove_from_active_playlist,
+        )
+
+    def _create_playlist_dialog(self, add_track: Track | None = None) -> None:
+        name, ok = QInputDialog.getText(
+            self, "Yeni Liste", "Liste adı (örn: Gece, Spor):"
+        )
+        if ok and name.strip():
+            pid = self.store.create_playlist(name.strip())
+            if add_track is not None:
+                self.store.add_track_to_playlist(pid, add_track)
+            self._render_playlists_overview()
+
+    def _show_artist_context_menu(
+        self, aid: str, name: str, global_pos, return_tab: int = 1
+    ) -> None:
+        menu = QMenu(self)
+        act_open = menu.addAction("Profili Aç")
+        is_fol = self.store.is_artist_followed(aid, name)
+        act_follow = menu.addAction(
+            f"Takibi Bırak: {name}" if is_fol else f"Takip Et: {name}"
+        )
+        act_block = menu.addAction(f"Sanatçıyı Engelle: {name}")
+        chosen = menu.exec_(global_pos)
+        if chosen is None:
+            return
+        if chosen == act_open:
+            self._open_artist_profile(aid, name, return_tab=return_tab)
+        elif chosen == act_follow:
+            if is_fol:
+                self.store.unfollow_artist(aid)
+            else:
+                self.store.follow_artist(aid, name)
+            self._refresh_artists_ui()
+        elif chosen == act_block:
+            self._block_artist_and_refresh(aid, name)
+
+    def _on_artist_list_context_menu(self, pos) -> None:
+        item = self.art_people_list.itemAt(pos)
+        if item is None:
+            return
+        aid, name = item.data(Qt.UserRole)
+        self._show_artist_context_menu(
+            aid, name, self.art_people_list.mapToGlobal(pos), return_tab=1
+        )
+
+    def _show_track_menu(self, track: Track, anchor: QWidget) -> None:
+        menu = QMenu(self)
+        act_queue = menu.addAction("Sıraya Ekle")
+        is_fol = self.store.is_artist_followed(track.artist_id, track.artist)
+        act_follow = menu.addAction(
+            f"Takibi Bırak: {track.artist}"
+            if is_fol
+            else f"Sanatçıyı Takip Et: {track.artist}"
+        )
+        act_block = menu.addAction(f"Sanatçıyı Engelle: {track.artist}")
+        act_new = menu.addAction("+ Yeni Liste Oluştur ve Ekle")
+        menu.addSeparator()
+
+        pl_actions = {}
+        for pid, name, _ in self.store.get_playlists():
+            pl_actions[menu.addAction(f"Listeye Ekle: {name}")] = pid
+
+        chosen = menu.exec_(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        if chosen is None:
+            return
+        if chosen == act_queue:
+            if all(t.video_id != track.video_id for t in self.queue):
+                self.queue.append(track)
+                self._render_queue()
+        elif chosen == act_follow:
+            def follow_worker() -> None:
+                if is_fol:
+                    for aid, aname in self.store.get_followed_artists():
+                        if (track.artist_id and aid == track.artist_id) or (
+                            aname.strip().lower() == track.artist.strip().lower()
+                        ):
+                            self.store.unfollow_artist(aid)
+                            break
+                else:
+                    aid = track.artist_id
+                    aname = track.artist
+                    if not aid:
+                        found = self.backend.resolve_artist_by_name(track.artist)
+                        if found:
+                            aid, aname = found
+                    if aid:
+                        self.store.follow_artist(aid, aname)
+                self.artist_follow_done.emit()
+
+            threading.Thread(target=follow_worker, daemon=True).start()
+        elif chosen == act_block:
+            self._block_artist_and_refresh(track.artist_id, track.artist)
+        elif chosen == act_new:
+            self._create_playlist_dialog(add_track=track)
+        elif chosen in pl_actions:
+            self.store.add_track_to_playlist(pl_actions[chosen], track)
+
+    def _toggle_favorite(self, track: Track) -> None:
+        self.store.toggle_favorite(track)
+        self._render_discover()
+        self._render_queue()
+        if self.pl_stack.currentIndex() == 1 and self.showing_favorites:
+            self.playlist_tracks = self.store.get_favorites()
+            self._populate_track_list(self.pl_detail_list, self.playlist_tracks)
+
+    def _on_discover_clicked(self, item: QListWidgetItem) -> None:
+        track: Track = item.data(Qt.UserRole)
+        raw_tracks = self.search_results if self.showing_search else self.recommendations
+        tracks = [t for t in raw_tracks if not self.store.is_track_blocked(t)]
+        self._play_track(track, from_list=tracks)
+
+    def _on_pl_track_clicked(self, item: QListWidgetItem) -> None:
+        track: Track = item.data(Qt.UserRole)
+        self._play_track(track, from_list=self.playlist_tracks)
+
+    def _on_queue_clicked(self, item: QListWidgetItem) -> None:
+        track: Track = item.data(Qt.UserRole)
+        self._play_track(track)
+
+    def _play_track(self, track: Track, from_list: list[Track] | None = None) -> None:
+        if from_list:
+            self.queue = list(from_list)
+            self.current_index = next(
+                (i for i, t in enumerate(self.queue) if t.video_id == track.video_id),
+                0,
+            )
+        else:
+            idx = next(
+                (i for i, t in enumerate(self.queue) if t.video_id == track.video_id),
+                -1,
+            )
+            if idx >= 0:
+                self.current_index = idx
+            else:
+                self.queue.append(track)
+                self.current_index = len(self.queue) - 1
+
+        self._start_current()
+
+    def _start_current(self) -> None:
+        track = self.current_track
+        if not track:
+            return
+        self._play_generation += 1
+        gen = self._play_generation
+        self._buffering = True
+        self.lbl_title.setText(track.title)
+        self.lbl_artist.setText("bağlanıyor...")
+        self.btn_play.setText("||")
+        self._render_discover()
+        self._render_queue()
+
+        low_data = self.low_data
+
+        def worker() -> None:
+            try:
+                url = self.backend.resolve_audio_url(track.video_id, low_data=low_data)
+                if gen != self._play_generation:
+                    return
+                self.player.play_url(url)
+                if gen != self._play_generation:
+                    return
+                self.store.record_history(track)
+                self.playback_started.emit(track, gen)
+            except Exception as exc:
+                self.playback_error.emit(str(exc), gen)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+        if (
+            self.auto_radio
+            and not self._similar_fetching
+            and len(self.queue) - self.current_index <= 2
+        ):
+            self._similar_fetching = True
+
+            def similar_worker() -> None:
+                try:
+                    self.similar_loaded.emit(self.backend.get_similar(track.video_id))
+                except Exception:
+                    self.similar_loaded.emit([])
+
+            threading.Thread(target=similar_worker, daemon=True).start()
+
+    def _on_playback_started(self, track: Track, gen: int) -> None:
+        if gen != self._play_generation:
+            return
+        self._buffering = False
+        self.lbl_title.setText(track.title)
+        self.lbl_artist.setText(track.artist)
+        self.btn_play.setText("||")
+
+    def _on_playback_error(self, err: str, gen: int) -> None:
+        if gen != self._play_generation:
+            return
+        self._buffering = False
+        self.lbl_artist.setText(f"Hata: {err}")
+        self.btn_play.setText("▶")
+
+    def _on_similar_loaded(self, similar: list[Track]) -> None:
+        self._similar_fetching = False
+        existing = {t.video_id for t in self.queue}
+        added = [
+            t
+            for t in similar
+            if t.video_id not in existing and not self.store.is_track_blocked(t)
+        ][:10]
+        if added:
+            self.queue.extend(added)
+            self._render_queue()
+
+    def _toggle_play(self) -> None:
+        if not self.current_track or self._buffering:
+            return
+        if not self.player.is_playing and not self.player.is_paused:
+            self._start_current()
+            return
+        playing = self.player.toggle_pause()
+        self.btn_play.setText("||" if playing else "▶")
+
+    def _next_track(self) -> None:
+        if self.current_index + 1 < len(self.queue):
+            self.current_index += 1
+            self._start_current()
+
+    def _prev_track(self) -> None:
+        if self.player.position_seconds > 4:
+            self.player.seek(0)
+        elif self.current_index > 0:
+            self.current_index -= 1
+            self._start_current()
+
+    def _on_seek(self) -> None:
+        track = self.current_track
+        if not track or not track.duration_seconds:
+            return
+        target = (self.slider.value() / 1000.0) * track.duration_seconds
+        self.player.seek(target)
+
+    def _update_progress(self) -> None:
+        track = self.current_track
+        if not track:
+            return
+        pos = self.player.position_seconds
+        dur = track.duration_seconds or 0
+        self.lbl_pos.setText(Track.format_duration(pos))
+        self.lbl_dur.setText(Track.format_duration(dur))
+        if not self.slider.isSliderDown() and dur > 0:
+            self.slider.setValue(int(min(1.0, pos / dur) * 1000))
+
+    def _toggle_radio(self) -> None:
+        self.auto_radio = not self.auto_radio
+        self.btn_radio.setText("RADYO: ON" if self.auto_radio else "RADYO: OFF")
+        self.btn_radio.setProperty("active", "true" if self.auto_radio else "false")
+        self.btn_radio.style().unpolish(self.btn_radio)
+        self.btn_radio.style().polish(self.btn_radio)
+
+    def _toggle_quality(self) -> None:
+        self.low_data = not self.low_data
+        self.btn_quality.setText("TASARRUF" if self.low_data else "YÜKSEK SES")
+        self.btn_quality.setProperty("active", "true" if self.low_data else "false")
+        self.btn_quality.style().unpolish(self.btn_quality)
+        self.btn_quality.style().polish(self.btn_quality)
+
+    def _on_sync_received(self) -> None:
+        self._render_discover()
+        self._refresh_artists_ui()
+        self._render_playlists_overview()
+        self._render_queue()
+
+    def _show_sync_dialog(self) -> None:
+        ip = get_local_lan_ip()
+        addr = f"{ip}:{self.sync_server.port}"
+        saved_token = self.store.get_pref("github_token") or ""
+        g_status = get_google_sync_status()
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Telefon ↔ PC Senkronizasyon")
+        dlg.setMinimumWidth(460)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(8)
+
+        # 1. Google Account Secure Sync (drive.appdata + PKCE + DPAPI + optional E2E)
+        lbl_google = QLabel("1. GOOGLE HESABI İLE EŞİTLE (GÜVENLİ)")
+        lbl_google.setStyleSheet(
+            "font-family: Consolas; color: #00FF66; font-weight: bold; font-size: 12px;"
+        )
+        lay.addWidget(lbl_google)
+
+        shield_box = QFrame()
+        shield_box.setStyleSheet(
+            "QFrame { background-color: #05120A; border: 1px solid #0E3A20; border-radius: 8px; }"
+        )
+        shield_lay = QVBoxLayout(shield_box)
+        shield_lay.setContentsMargins(10, 8, 10, 8)
+        shield_lay.setSpacing(3)
+        lbl_shield = QLabel(
+            "🛡️ Güvenlik: Yalnızca gizli 'drive.appdata' uygulama alanı istenir.\n"
+            "Drive dosyalarınıza, Gmail veya YouTube hesabınıza ASLA erişilmez.\n"
+            "Oturum anahtarları Windows DPAPI ile şifrelenerek saklanır (PKCE S256)."
+        )
+        lbl_shield.setWordWrap(True)
+        lbl_shield.setStyleSheet("border: none; color: #9FD8B4; font-size: 11px;")
+        shield_lay.addWidget(lbl_shield)
+        lay.addWidget(shield_box)
+
+        lbl_g_state = QLabel("")
+        lbl_g_state.setWordWrap(True)
+        lbl_g_state.setStyleSheet("color: #ECEFF1; font-size: 11.5px; font-weight: bold;")
+        lay.addWidget(lbl_g_state)
+
+        g_client_input = QLineEdit(g_status.client_id or "")
+        g_client_input.setPlaceholderText(
+            "Google OAuth Desktop Client ID (örn: 123456-...apps.googleusercontent.com)"
+        )
+        lay.addWidget(g_client_input)
+
+        g_secret_row = QHBoxLayout()
+        g_secret_input = QLineEdit()
+        g_secret_input.setEchoMode(QLineEdit.Password)
+        g_secret_input.setPlaceholderText(
+            "Client Secret (isteğe bağlı — kayıtlıysa boş bırakın)"
+            if g_status.has_client_secret
+            else "Client Secret (isteğe bağlı)"
+        )
+        g_pass_input = QLineEdit()
+        g_pass_input.setEchoMode(QLineEdit.Password)
+        g_pass_input.setPlaceholderText(
+            "Uçtan uca parola (kayıtlı — değiştirmek için girin)"
+            if g_status.has_passphrase
+            else "Uçtan uca şifreleme parolası (isteğe bağlı)"
+        )
+        g_secret_row.addWidget(g_secret_input, 1)
+        g_secret_row.addWidget(g_pass_input, 1)
+        lay.addLayout(g_secret_row)
+
+        lbl_g_msg = QLabel("")
+        lbl_g_msg.setWordWrap(True)
+        lbl_g_msg.setStyleSheet("color: #00FF66; font-size: 11.5px;")
+        lay.addWidget(lbl_g_msg)
+
+        g_btn_row = QHBoxLayout()
+        btn_g_connect = QPushButton("Google ile Güvenli Bağlan")
+        btn_g_connect.setProperty("active", "true")
+        btn_g_sync = QPushButton("Şimdi Eşitle")
+        btn_g_sync.setProperty("active", "true")
+        btn_g_disconnect = QPushButton("Bağlantıyı Kes & İptal Et")
+        btn_g_disconnect.setStyleSheet(
+            "color: #FF6B6B; border: 1px solid #3A1C1C;"
+        )
+        g_btn_row.addWidget(btn_g_connect)
+        g_btn_row.addWidget(btn_g_sync)
+        g_btn_row.addWidget(btn_g_disconnect)
+        lay.addLayout(g_btn_row)
+
+        g_signals = _GoogleSyncDialogSignals(dlg)
+
+        def refresh_google_ui(st) -> None:
+            if st.is_connected:
+                email_txt = st.account_email or "Google Hesabı"
+                last_txt = (
+                    f" • Son eşitleme: {st.last_synced_at.strftime('%d.%m.%Y %H:%M')}"
+                    if st.last_synced_at
+                    else ""
+                )
+                enc_txt = " • 🔒 Uçtan uca şifreli" if st.has_passphrase else ""
+                lbl_g_state.setText(f"● Bağlı: {email_txt}{enc_txt}{last_txt}")
+                lbl_g_state.setStyleSheet(
+                    "color: #00FF66; font-size: 11.5px; font-weight: bold;"
+                )
+            else:
+                lbl_g_state.setText("○ Bağlı değil — Google Cloud Masaüstü Client ID girip bağlanın")
+                lbl_g_state.setStyleSheet("color: #9BA7B4; font-size: 11.5px;")
+            btn_g_sync.setEnabled(st.is_connected)
+            btn_g_disconnect.setEnabled(st.is_connected)
+
+        def set_google_busy(busy: bool) -> None:
+            btn_g_connect.setEnabled(not busy)
+            if busy:
+                btn_g_sync.setEnabled(False)
+                btn_g_disconnect.setEnabled(False)
+            else:
+                refresh_google_ui(get_google_sync_status())
+
+        def on_g_connected(st) -> None:
+            set_google_busy(False)
+            refresh_google_ui(st)
+            lbl_g_msg.setStyleSheet("color: #00FF66; font-size: 11.5px;")
+            lbl_g_msg.setText(
+                f"✓ Bağlandı: {st.account_email or 'Google Hesabı'} (drive.appdata)"
+            )
+
+        def on_g_synced(res) -> None:
+            set_google_busy(False)
+            refresh_google_ui(get_google_sync_status())
+            self._on_sync_received()
+            lbl_g_msg.setStyleSheet("color: #00FF66; font-size: 11.5px;")
+            lbl_g_msg.setText(f"✓ {res.summary}")
+
+        def on_g_disconnected() -> None:
+            set_google_busy(False)
+            g_client_input.clear()
+            g_secret_input.clear()
+            g_pass_input.clear()
+            refresh_google_ui(get_google_sync_status())
+            lbl_g_msg.setStyleSheet("color: #9BA7B4; font-size: 11.5px;")
+            lbl_g_msg.setText("✓ Google yetkisi iptal edildi ve yerel şifreli kasa temizlendi.")
+
+        def on_g_error(err: str) -> None:
+            set_google_busy(False)
+            lbl_g_msg.setStyleSheet("color: #FF6B6B; font-size: 11.5px;")
+            lbl_g_msg.setText(f"Hata: {err}")
+
+        g_signals.connected.connect(on_g_connected)
+        g_signals.synced.connect(on_g_synced)
+        g_signals.disconnected.connect(on_g_disconnected)
+        g_signals.error.connect(on_g_error)
+        refresh_google_ui(g_status)
+
+        def do_google_connect() -> None:
+            cid = g_client_input.text().strip()
+            if not cid:
+                lbl_g_msg.setStyleSheet("color: #FF6B6B; font-size: 11.5px;")
+                lbl_g_msg.setText("Lütfen Google OAuth Client ID girin.")
+                return
+            csec = g_secret_input.text().strip() or None
+            pp = g_pass_input.text() or None
+            set_google_busy(True)
+            lbl_g_msg.setStyleSheet("color: #00FF66; font-size: 11.5px;")
+            lbl_g_msg.setText("Tarayıcıda Google girişi bekleniyor...")
+
+            def worker() -> None:
+                try:
+                    st = connect_google_sync(
+                        client_id=cid,
+                        client_secret=csec,
+                        passphrase=pp,
+                    )
+                    g_signals.connected.emit(st)
+                except Exception as exc:
+                    g_signals.error.emit(str(exc))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def do_google_sync() -> None:
+            set_google_busy(True)
+            lbl_g_msg.setStyleSheet("color: #00FF66; font-size: 11.5px;")
+            lbl_g_msg.setText("Google appDataFolder eşitleniyor...")
+
+            def worker() -> None:
+                try:
+                    res = sync_with_google(self.store)
+                    g_signals.synced.emit(res)
+                except Exception as exc:
+                    g_signals.error.emit(str(exc))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def do_google_disconnect() -> None:
+            reply = QMessageBox.question(
+                dlg,
+                "Google Bağlantısını Kes",
+                "Google erişim yetkisi iptal edilecek ve yerel DPAPI kasasındaki "
+                "tüm oturum anahtarları silinecek. Devam edilsin mi?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+            set_google_busy(True)
+            lbl_g_msg.setStyleSheet("color: #9BA7B4; font-size: 11.5px;")
+            lbl_g_msg.setText("Yetki iptal ediliyor...")
+
+            def worker() -> None:
+                try:
+                    disconnect_google_sync()
+                    g_signals.disconnected.emit()
+                except Exception as exc:
+                    g_signals.error.emit(str(exc))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        btn_g_connect.clicked.connect(do_google_connect)
+        btn_g_sync.clicked.connect(do_google_sync)
+        btn_g_disconnect.clicked.connect(do_google_disconnect)
+
+        sep0 = QFrame()
+        sep0.setFrameShape(QFrame.HLine)
+        sep0.setStyleSheet("color: #1E2428;")
+        lay.addWidget(sep0)
+
+        lbl_cloud = QLabel("2. ALTERNATİF BULUT (GitHub Gizli Gist)")
+        lbl_cloud.setStyleSheet(
+            "font-family: Consolas; color: #ECEFF1; font-weight: bold; font-size: 11.5px;"
+        )
+        lay.addWidget(lbl_cloud)
+
+        lbl_cloud_desc = QLabel(
+            "Sadece 'gist' yetkili GitHub Token ile alternatif bulut eşitleme:"
+        )
+        lbl_cloud_desc.setWordWrap(True)
+        lbl_cloud_desc.setStyleSheet("color: #78828A; font-size: 11.5px;")
+        lay.addWidget(lbl_cloud_desc)
+
+        tok_input = QLineEdit(saved_token)
+        tok_input.setEchoMode(QLineEdit.Password)
+        tok_input.setPlaceholderText("ghp_... (GitHub Token)")
+        lay.addWidget(tok_input)
+
+        lbl_cloud_status = QLabel("")
+        lbl_cloud_status.setStyleSheet("color: #00FF66; font-size: 11.5px;")
+        lay.addWidget(lbl_cloud_status)
+
+        btn_cloud = QPushButton("GitHub Gist Eşitle")
+
+        def do_cloud_sync() -> None:
+            tok = tok_input.text().strip()
+            if not tok:
+                lbl_cloud_status.setText("Lütfen GitHub Token girin.")
+                return
+            btn_cloud.setEnabled(False)
+            lbl_cloud_status.setText("Eşitleniyor...")
+            QApplication.processEvents()
+            try:
+                msg = sync_with_github_gist(self.store, tok)
+                self._on_sync_received()
+                lbl_cloud_status.setText(f"✓ {msg}")
+            except Exception as exc:
+                lbl_cloud_status.setText(f"Hata: {exc}")
+            finally:
+                btn_cloud.setEnabled(True)
+
+        btn_cloud.clicked.connect(do_cloud_sync)
+        lay.addWidget(btn_cloud)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setStyleSheet("color: #1E2428;")
+        lay.addWidget(sep)
+
+        lbl_lan = QLabel("3. AYNI WI-FI (Yerel Ağ)")
+        lbl_lan.setStyleSheet(
+            "font-family: Consolas; color: #ECEFF1; font-weight: bold; font-size: 11.5px;"
+        )
+        lay.addWidget(lbl_lan)
+
+        lbl_lan_info = QLabel(
+            f"Telefonda SYNC -> Wi-Fi ile Eşitle:\n"
+            f"Adres: {addr}   |   PIN: {self.sync_server.pin}"
+        )
+        lbl_lan_info.setStyleSheet("font-family: Consolas; color: #78828A; font-size: 12px;")
+        lay.addWidget(lbl_lan_info)
+
+        file_row = QHBoxLayout()
+        btn_export = QPushButton("JSON Dışa Aktar")
+        btn_import = QPushButton("JSON İçe Aktar")
+        btn_close = QPushButton("Kapat")
+        file_row.addWidget(btn_export)
+        file_row.addWidget(btn_import)
+        file_row.addWidget(btn_close)
+        lay.addLayout(file_row)
+
+        def do_export() -> None:
+            path, _ = QFileDialog.getSaveFileName(
+                dlg, "Yedek Kaydet", "ytm_sync.json", "JSON (*.json)"
+            )
+            if path:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        self.store.export_sync_snapshot(),
+                        f,
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+
+        def do_import() -> None:
+            path, _ = QFileDialog.getOpenFileName(
+                dlg, "Yedek Yükle", "", "JSON (*.json)"
+            )
+            if path:
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if not isinstance(data, dict):
+                        raise ValueError("Geçersiz yedek dosyası")
+                    self.store.merge_sync_snapshot(data)
+                    self._on_sync_received()
+                    lbl_cloud_status.setText("✓ JSON içe aktarıldı")
+                except Exception as exc:
+                    QMessageBox.warning(dlg, "İçe Aktarma Hatası", str(exc))
+
+        btn_export.clicked.connect(do_export)
+        btn_import.clicked.connect(do_import)
+        btn_close.clicked.connect(dlg.accept)
+        dlg.exec_()
+
+    def _show_update_dialog(self) -> None:
+        saved_repo = self.store.get_pref("github_update_repo") or ""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Uygulama Güncellemesi")
+        dlg.setMinimumWidth(420)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(8)
+
+        lbl_ver = QLabel(f"Mevcut Sürüm: v{APP_VERSION}")
+        lbl_ver.setStyleSheet(
+            "font-family: Consolas; color: #00FF66; font-weight: bold; font-size: 12px;"
+        )
+        lay.addWidget(lbl_ver)
+
+        lbl_repo = QLabel("GitHub Deposu (sahip/depo):")
+        lbl_repo.setStyleSheet("color: #78828A; font-size: 11.5px;")
+        lay.addWidget(lbl_repo)
+
+        repo_row = QHBoxLayout()
+        repo_input = QLineEdit(saved_repo)
+        repo_input.setPlaceholderText("kullanici/ytm-terminal")
+        btn_check = QPushButton("Kontrol Et")
+        btn_check.setProperty("active", "true")
+        repo_row.addWidget(repo_input, 1)
+        repo_row.addWidget(btn_check)
+        lay.addLayout(repo_row)
+
+        lbl_status = QLabel("Depo adını girip güncellemeleri kontrol edin.")
+        lbl_status.setWordWrap(True)
+        lbl_status.setStyleSheet("color: #ECEFF1; font-size: 12px;")
+        lay.addWidget(lbl_status)
+
+        notes_box = QPlainTextEdit()
+        notes_box.setReadOnly(True)
+        notes_box.setMinimumHeight(110)
+        notes_box.setPlaceholderText("Sürüm notları burada görünecek...")
+        lay.addWidget(notes_box)
+
+        progress_bar = QProgressBar()
+        progress_bar.setRange(0, 100)
+        progress_bar.setValue(0)
+        progress_bar.hide()
+        lay.addWidget(progress_bar)
+
+        btn_row = QHBoxLayout()
+        btn_apply = QPushButton("İndir ve Güncelle")
+        btn_apply.setProperty("active", "true")
+        btn_apply.setEnabled(False)
+        btn_close = QPushButton("Kapat")
+        btn_row.addWidget(btn_apply, 1)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+
+        guide_box = QFrame()
+        guide_box.setStyleSheet(
+            "QFrame { background-color: #05080A; border: 1px solid #1E2830; border-radius: 6px; }"
+        )
+        guide_lay = QVBoxLayout(guide_box)
+        guide_lay.setContentsMargins(10, 8, 10, 8)
+        guide_lay.setSpacing(4)
+
+        guide_title = QLabel("Nasıl Çalışır?")
+        guide_title.setStyleSheet(
+            "border: none; font-family: Consolas; color: #00FF66; font-weight: bold; font-size: 11px;"
+        )
+        guide_lay.addWidget(guide_title)
+
+        guide_body = QLabel(
+            "<span style='color:#ECEFF1; font-weight:bold;'>1. GitHub Deposu:</span> "
+            "Kendi GitHub deponuzu <code>kullanici/depo</code> biçiminde girin (bir kez girmeniz yeterlidir, kaydedilir).<br>"
+            "<span style='color:#ECEFF1; font-weight:bold;'>2. Yeni Sürüm Yayınlama:</span> "
+            "Releases altına mevcut sürümden (<code>v1.0.0</code>) daha büyük bir etiketle (örn. <code>v1.0.1</code>) "
+            "<code>YTM_Terminal.exe</code> dosyasını yükleyin.<br>"
+            "<span style='color:#ECEFF1; font-weight:bold;'>3. Tek Tıkla Güncelleme:</span> "
+            "Kontrol Et &rarr; İndir ve Güncelle tıklandığında uygulama kapanıp <code>.exe</code> otomatik değiştirilir "
+            "ve <code>data/</code> verileriniz korunarak yeniden başlar."
+        )
+        guide_body.setWordWrap(True)
+        guide_body.setTextFormat(Qt.RichText)
+        guide_body.setStyleSheet("border: none; color: #78828A; font-size: 11px;")
+        guide_lay.addWidget(guide_body)
+        lay.addWidget(guide_box)
+
+        signals = _UpdateDialogSignals(dlg)
+        state: dict[str, str | None] = {"download_url": None}
+
+        def on_check_done(info: dict) -> None:
+            btn_check.setEnabled(True)
+            latest = info.get("latest_version") or ""
+            notes = info.get("release_notes") or "Sürüm notu belirtilmemiş."
+            notes_box.setPlainText(notes)
+            dl_url = info.get("download_url")
+            state["download_url"] = dl_url
+            if info.get("has_update"):
+                if dl_url:
+                    lbl_status.setText(
+                        f"✓ Yeni sürüm bulundu: v{latest} (İndirmeye hazır)"
+                    )
+                    btn_apply.setEnabled(True)
+                else:
+                    lbl_status.setText(
+                        f"v{latest} yayınlanmış ancak .exe dosyası (asset) bulunamadı."
+                    )
+                    btn_apply.setEnabled(False)
+            else:
+                lbl_status.setText(f"✓ Güncel sürümü kullanıyorsunuz (v{latest}).")
+                btn_apply.setEnabled(False)
+
+        def on_check_error(err: str) -> None:
+            btn_check.setEnabled(True)
+            btn_apply.setEnabled(False)
+            lbl_status.setText(f"Hata: {err}")
+
+        def on_download_progress(pct: int) -> None:
+            progress_bar.setValue(pct)
+
+        def on_download_done() -> None:
+            lbl_status.setText("✓ Güncelleme indirildi. Uygulama yeniden başlatılıyor...")
+            dlg.accept()
+            self.close()
+
+        def on_download_error(err: str) -> None:
+            btn_check.setEnabled(True)
+            btn_apply.setEnabled(bool(state["download_url"]))
+            progress_bar.hide()
+            lbl_status.setText(f"İndirme hatası: {err}")
+
+        signals.check_done.connect(on_check_done)
+        signals.check_error.connect(on_check_error)
+        signals.download_progress.connect(on_download_progress)
+        signals.download_done.connect(on_download_done)
+        signals.download_error.connect(on_download_error)
+
+        def do_check() -> None:
+            repo = repo_input.text().strip()
+            if not repo:
+                lbl_status.setText("Lütfen GitHub deposunu girin (örn: kullanici/depo).")
+                return
+            self.store.set_pref("github_update_repo", repo)
+            btn_check.setEnabled(False)
+            btn_apply.setEnabled(False)
+            lbl_status.setText("GitHub kontrol ediliyor...")
+
+            def worker() -> None:
+                try:
+                    info = check_latest_github_release(repo)
+                    signals.check_done.emit(info)
+                except Exception as exc:
+                    signals.check_error.emit(str(exc))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def do_apply() -> None:
+            dl_url = state.get("download_url")
+            if not dl_url:
+                return
+            btn_check.setEnabled(False)
+            btn_apply.setEnabled(False)
+            progress_bar.setValue(0)
+            progress_bar.show()
+            lbl_status.setText("Güncelleme indiriliyor...")
+
+            def worker() -> None:
+                try:
+                    download_and_apply_windows_update(
+                        dl_url,
+                        progress_cb=lambda p: signals.download_progress.emit(int(p * 100)),
+                    )
+                    signals.download_done.emit()
+                except Exception as exc:
+                    signals.download_error.emit(str(exc))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        btn_check.clicked.connect(do_check)
+        btn_apply.clicked.connect(do_apply)
+        btn_close.clicked.connect(dlg.reject)
+        dlg.exec_()
+
+    def closeEvent(self, event) -> None:
+        self.sync_server.stop()
+        self.player.stop()
+        super().closeEvent(event)
+
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    app.setStyleSheet(AMOLED_QSS)
+    win = YtmDesktopApp()
+    win.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()

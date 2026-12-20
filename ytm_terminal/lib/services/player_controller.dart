@@ -1,0 +1,1227 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:audio_service/audio_service.dart';
+import 'package:audio_session/audio_session.dart';
+import 'package:flutter/foundation.dart';
+import 'package:just_audio/just_audio.dart';
+
+import '../models/track.dart';
+import 'google_sync_service.dart';
+import 'local_store.dart';
+import 'stream_service.dart';
+import 'update_service.dart';
+import 'ytm_client.dart';
+
+/// Background audio handler for Android lock-screen and notification controls.
+class TerminalAudioHandler extends BaseAudioHandler with SeekHandler {
+  final AudioPlayer player;
+  final Future<void> Function() onSkipNext;
+  final Future<void> Function() onSkipPrevious;
+  late final StreamSubscription<PlaybackEvent> _playbackEventSub;
+
+  TerminalAudioHandler({
+    required this.player,
+    required this.onSkipNext,
+    required this.onSkipPrevious,
+  }) {
+    _playbackEventSub = player.playbackEventStream.listen(
+      (event) {
+        playbackState.add(_transformEvent(event));
+      },
+      onError: (Object _, StackTrace __) {},
+    );
+  }
+
+  Future<void> dispose() => _playbackEventSub.cancel();
+
+  void setTrack(Track track) {
+    mediaItem.add(MediaItem(
+      id: track.videoId,
+      title: track.title,
+      artist: track.artist,
+      duration: track.durationSeconds != null
+          ? Duration(seconds: track.durationSeconds!)
+          : null,
+    ));
+  }
+
+  PlaybackState _transformEvent(PlaybackEvent event) {
+    return PlaybackState(
+      controls: [
+        MediaControl.skipToPrevious,
+        if (player.playing) MediaControl.pause else MediaControl.play,
+        MediaControl.skipToNext,
+      ],
+      systemActions: const {
+        MediaAction.seek,
+        MediaAction.seekForward,
+        MediaAction.seekBackward,
+      },
+      androidCompactActionIndices: const [0, 1, 2],
+      processingState: const {
+        ProcessingState.idle: AudioProcessingState.idle,
+        ProcessingState.loading: AudioProcessingState.loading,
+        ProcessingState.buffering: AudioProcessingState.buffering,
+        ProcessingState.ready: AudioProcessingState.ready,
+        ProcessingState.completed: AudioProcessingState.completed,
+      }[player.processingState]!,
+      playing: player.playing,
+      updatePosition: player.position,
+      bufferedPosition: player.bufferedPosition,
+      speed: player.speed,
+      queueIndex: event.currentIndex,
+    );
+  }
+
+  @override
+  Future<void> play() => player.play();
+
+  @override
+  Future<void> pause() => player.pause();
+
+  @override
+  Future<void> seek(Duration position) => player.seek(position);
+
+  @override
+  Future<void> skipToNext() => onSkipNext();
+
+  @override
+  Future<void> skipToPrevious() => onSkipPrevious();
+
+  @override
+  Future<void> stop() => player.stop();
+}
+
+/// Central state & playback controller for the AMOLED terminal player.
+class PlayerController extends ChangeNotifier {
+  final YtmClient ytmClient;
+  final StreamService streamService;
+  final LocalStore localStore;
+  final GoogleSyncService googleSyncService;
+  final UpdateService updateService;
+  final AudioPlayer _player;
+
+  TerminalAudioHandler? _audioHandler;
+  StreamSubscription<Duration>? _posSub;
+  StreamSubscription<Duration?>? _durSub;
+  StreamSubscription<PlayerState>? _stateSub;
+  StreamSubscription<PlaybackEvent>? _eventSub;
+
+  bool _disposed = false;
+  int _playGeneration = 0;
+  int _completedGeneration = -1;
+  int _recoveredGeneration = -1;
+  bool _isLoadingSource = false;
+  bool _isAppendingRadio = false;
+  UpdateInfo? _availableUpdate;
+  GoogleSyncStatus? _googleSyncStatus;
+
+  List<Track> _queue = [];
+  int _currentIndex = -1;
+  List<Track> _recommendations = [];
+  List<Track> _discoverTrending = [];
+  List<Track> _discoverNewReleases = [];
+  List<DiscoverArtist> _discoverArtists = [];
+  String _activeDiscoverGenre = 'Tümü';
+  bool _isLoadingDiscover = false;
+  List<Track> _searchResults = [];
+  List<FollowedArtist> _searchArtists = [];
+  List<Track> _favorites = [];
+  List<Track> _history = [];
+  List<UserPlaylist> _playlists = [];
+  List<FollowedArtist> _followedArtists = [];
+  List<BlockedArtist> _blockedArtists = [];
+  List<Track> _followedLatestTracks = [];
+  List<FollowedArtist> _artistSearchResults = [];
+
+  Duration _position = Duration.zero;
+  Duration _duration = Duration.zero;
+  bool _isPlaying = false;
+  bool _isBuffering = false;
+  bool _isLoadingList = false;
+  bool _isLoadingArtists = false;
+  bool _autoRadio = true;
+  bool _lowDataMode = false;
+  String? _statusMessage;
+
+  PlayerController({
+    YtmClient? ytmClient,
+    StreamService? streamService,
+    LocalStore? localStore,
+    GoogleSyncService? googleSyncService,
+    UpdateService? updateService,
+    AudioPlayer? player,
+  })  : ytmClient = ytmClient ?? YtmClient(),
+        streamService = streamService ?? StreamService(),
+        localStore = localStore ?? LocalStore(),
+        googleSyncService = googleSyncService ?? GoogleSyncService(),
+        updateService = updateService ?? UpdateService(),
+        _player = player ??
+            AudioPlayer(
+              audioLoadConfiguration: const AudioLoadConfiguration(
+                androidLoadControl: AndroidLoadControl(
+                  minBufferDuration: Duration(seconds: 15),
+                  maxBufferDuration: Duration(seconds: 50),
+                  bufferForPlaybackDuration: Duration(milliseconds: 1000),
+                  bufferForPlaybackAfterRebufferDuration: Duration(seconds: 3),
+                ),
+              ),
+            );
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) {
+      super.notifyListeners();
+    }
+  }
+
+  List<Track> get queue => List.unmodifiable(_queue);
+  int get currentIndex => _currentIndex;
+  Track? get currentTrack =>
+      (_currentIndex >= 0 && _currentIndex < _queue.length)
+          ? _queue[_currentIndex]
+          : null;
+  List<Track> get recommendations => List.unmodifiable(
+        _recommendations.where((t) => !isTrackBlocked(t)),
+      );
+  List<Track> get discoverTrending => List.unmodifiable(
+        _discoverTrending.where((t) => !isTrackBlocked(t)),
+      );
+  List<Track> get discoverNewReleases => List.unmodifiable(
+        _discoverNewReleases.where((t) => !isTrackBlocked(t)),
+      );
+  List<DiscoverArtist> get discoverArtists => List.unmodifiable(
+        _discoverArtists.where(
+          (a) => !isArtistBlocked(artistId: a.artistId, artistName: a.name),
+        ),
+      );
+  String get activeDiscoverGenre => _activeDiscoverGenre;
+  bool get isLoadingDiscover => _isLoadingDiscover;
+  List<Track> get searchResults => List.unmodifiable(
+        _searchResults.where((t) => !isTrackBlocked(t)),
+      );
+  List<FollowedArtist> get searchArtistsResults => List.unmodifiable(
+        _searchArtists.where(
+          (a) => !isArtistBlocked(artistId: a.artistId, artistName: a.name),
+        ),
+      );
+  List<Track> get favorites => List.unmodifiable(_favorites);
+  List<Track> get history => List.unmodifiable(_history);
+  List<UserPlaylist> get playlists => List.unmodifiable(_playlists);
+  List<FollowedArtist> get followedArtists =>
+      List.unmodifiable(_followedArtists);
+  List<BlockedArtist> get blockedArtists =>
+      List.unmodifiable(_blockedArtists);
+  List<Track> get followedLatestTracks => List.unmodifiable(
+        _followedLatestTracks.where((t) => !isTrackBlocked(t)),
+      );
+  List<FollowedArtist> get artistSearchResults => List.unmodifiable(
+        _artistSearchResults.where(
+          (a) => !isArtistBlocked(artistId: a.artistId, artistName: a.name),
+        ),
+      );
+
+  Duration get position => _position;
+  Duration get duration => _duration;
+  bool get isPlaying => _isPlaying;
+  bool get isBuffering => _isBuffering;
+  bool get isLoadingList => _isLoadingList;
+  bool get isLoadingArtists => _isLoadingArtists;
+  bool get autoRadio => _autoRadio;
+  bool get lowDataMode => _lowDataMode;
+  String? get statusMessage => _statusMessage;
+  UpdateInfo? get availableUpdate => _availableUpdate;
+  GoogleSyncStatus? get googleSyncStatus => _googleSyncStatus;
+  bool get isGoogleSyncConnected => _googleSyncStatus?.isConnected ?? false;
+
+  Future<void> init() async {
+    try {
+      final session = await AudioSession.instance;
+      await session.configure(const AudioSessionConfiguration.music());
+    } catch (_) {
+      // AudioSession may be unavailable in tests or unsupported platforms.
+    }
+
+    if (Platform.isAndroid) {
+      try {
+        _audioHandler = await AudioService.init(
+          builder: () => TerminalAudioHandler(
+            player: _player,
+            onSkipNext: next,
+            onSkipPrevious: previous,
+          ),
+          config: const AudioServiceConfig(
+            androidNotificationChannelId: 'com.ytmterminal.channel.audio',
+            androidNotificationChannelName: 'YTM Terminal Playback',
+            androidNotificationOngoing: true,
+            androidStopForegroundOnPause: true,
+          ),
+        );
+      } catch (_) {
+        // Continue with direct AudioPlayer if notification service fails on device.
+      }
+    }
+
+    _posSub = _player.positionStream.listen((pos) {
+      _position = pos;
+      notifyListeners();
+    });
+    _durSub = _player.durationStream.listen((dur) {
+      if (dur != null) {
+        _duration = dur;
+        notifyListeners();
+      }
+    });
+    _stateSub = _player.playerStateStream.listen(
+      (state) {
+        _isPlaying = state.playing;
+        _isBuffering = state.processingState == ProcessingState.loading ||
+            state.processingState == ProcessingState.buffering;
+        if (state.processingState == ProcessingState.completed &&
+            _completedGeneration != _playGeneration) {
+          _completedGeneration = _playGeneration;
+          unawaited(next());
+        }
+        notifyListeners();
+      },
+      onError: _handleAsyncPlaybackError,
+    );
+    _eventSub = _player.playbackEventStream.listen(
+      (_) {},
+      onError: (Object err, StackTrace st) {
+        _handleAsyncPlaybackError(err);
+      },
+    );
+
+    await refreshLibrary();
+    await loadRecommendations();
+    unawaited(loadDiscoverFeed());
+    unawaited(_refreshGoogleSyncStatusSilently());
+    unawaited(checkForUpdatesSilently());
+  }
+
+  Future<void> _refreshGoogleSyncStatusSilently() async {
+    try {
+      final status = await googleSyncService.getStatus();
+      if (_disposed) return;
+      _googleSyncStatus = status;
+      notifyListeners();
+    } catch (_) {
+      // Non-fatal: secure vault may be unavailable in tests/headless mode.
+    }
+  }
+
+  Future<void> checkForUpdatesSilently() async {
+    try {
+      final repo = (await localStore.getPref('github_update_repo'))?.trim();
+      if (repo == null || repo.isEmpty) return;
+      final info = await updateService.checkSilently(repo);
+      if (_disposed) return;
+      if (info != null && info.hasUpdate) {
+        _availableUpdate = info;
+        notifyListeners();
+      }
+    } catch (_) {
+      // Silent startup update check must never surface errors.
+    }
+  }
+
+  Future<GoogleSyncStatus> getGoogleSyncStatus() async {
+    final status = await googleSyncService.getStatus();
+    if (!_disposed) {
+      _googleSyncStatus = status;
+      notifyListeners();
+    }
+    return status;
+  }
+
+  Future<GoogleSyncStatus> connectGoogleSync({
+    required String clientId,
+    String? clientSecret,
+    String? passphrase,
+  }) async {
+    final status = await googleSyncService.connectWithGoogle(
+      clientId: clientId,
+      clientSecret: clientSecret,
+      passphrase: passphrase,
+    );
+    if (!_disposed) {
+      _googleSyncStatus = status;
+      notifyListeners();
+    }
+    return status;
+  }
+
+  Future<String> syncWithGoogle() async {
+    final localPayload = await localStore.exportSyncSnapshot();
+    final result = await googleSyncService.syncPayload(
+      localPayload,
+      mergeFn: _mergeSyncPayloads,
+    );
+    await localStore.mergeSyncSnapshot(result.mergedPayload);
+    await refreshLibrary();
+    try {
+      _googleSyncStatus = await googleSyncService.getStatus();
+    } catch (_) {}
+    notifyListeners();
+    return result.summary.isNotEmpty
+        ? result.summary
+        : 'Google hesabı ile eşitleme tamamlandı';
+  }
+
+  Future<void> disconnectGoogleSync() async {
+    await googleSyncService.disconnectAndRevoke();
+    try {
+      _googleSyncStatus = await googleSyncService.getStatus();
+    } catch (_) {
+      _googleSyncStatus = const GoogleSyncStatus(isConnected: false);
+    }
+    notifyListeners();
+  }
+
+  static Map<String, dynamic> _mergeSyncPayloads(
+    Map<String, dynamic> local,
+    Map<String, dynamic> remote,
+  ) {
+    final favMap = <String, Map<String, dynamic>>{};
+    for (final src in [remote, local]) {
+      final favs = (src['favorites'] as List?) ?? const [];
+      for (final raw in favs) {
+        if (raw is! Map) continue;
+        final m = Map<String, dynamic>.from(raw);
+        final vid = m['videoId'] as String?;
+        if (vid != null && vid.isNotEmpty) {
+          favMap[vid] = m;
+        }
+      }
+    }
+
+    final artistMap = <String, Map<String, dynamic>>{};
+    for (final src in [remote, local]) {
+      final artists = (src['followedArtists'] as List?) ?? const [];
+      for (final raw in artists) {
+        if (raw is! Map) continue;
+        final m = Map<String, dynamic>.from(raw);
+        final aid = m['artistId'] as String?;
+        if (aid != null && aid.isNotEmpty) {
+          artistMap[aid] = m;
+        }
+      }
+    }
+
+    final playlistNames = <String, String>{};
+    final playlistTracks = <String, Map<String, Map<String, dynamic>>>{};
+    for (final src in [remote, local]) {
+      final playlists = (src['playlists'] as List?) ?? const [];
+      for (final raw in playlists) {
+        if (raw is! Map) continue;
+        final name = (raw['name'] as String?)?.trim();
+        if (name == null || name.isEmpty) continue;
+        final key = name.toLowerCase();
+        playlistNames.putIfAbsent(key, () => name);
+        final trackMap =
+            playlistTracks.putIfAbsent(key, () => <String, Map<String, dynamic>>{});
+        final tracks = (raw['tracks'] as List?) ?? const [];
+        for (final tRaw in tracks) {
+          if (tRaw is! Map) continue;
+          final tm = Map<String, dynamic>.from(tRaw);
+          final vid = tm['videoId'] as String?;
+          if (vid != null && vid.isNotEmpty) {
+            trackMap[vid] = tm;
+          }
+        }
+      }
+    }
+
+    final blockedMap = <String, Map<String, dynamic>>{};
+    for (final src in [remote, local]) {
+      final blocked = (src['blockedArtists'] as List?) ?? const [];
+      for (final raw in blocked) {
+        if (raw is! Map) continue;
+        final m = Map<String, dynamic>.from(raw);
+        final name = (m['name'] as String?)?.trim();
+        if (name == null || name.isEmpty) continue;
+        final aid = (m['artistId'] as String?)?.trim();
+        final key = (m['artistKey'] as String?)?.trim();
+        final finalKey = (key != null && key.isNotEmpty)
+            ? key
+            : BlockedArtist.buildKey(artistId: aid, name: name);
+        blockedMap[finalKey] = <String, dynamic>{
+          'artistKey': finalKey,
+          if (aid != null && aid.isNotEmpty) 'artistId': aid,
+          'name': name,
+        };
+      }
+    }
+
+    return <String, dynamic>{
+      'favorites': favMap.values.toList(),
+      'followedArtists': artistMap.values.toList(),
+      'blockedArtists': blockedMap.values.toList(),
+      'playlists': playlistNames.entries
+          .map(
+            (e) => <String, dynamic>{
+              'name': e.value,
+              'tracks': playlistTracks[e.key]?.values.toList() ?? const [],
+            },
+          )
+          .toList(),
+    };
+  }
+
+  Future<void> refreshLibrary() async {
+    _favorites = await localStore.getFavorites();
+    _history = await localStore.getRecentHistory();
+    _playlists = await localStore.getPlaylists();
+    _followedArtists = await localStore.getFollowedArtists();
+    _blockedArtists = await localStore.getBlockedArtists();
+    notifyListeners();
+  }
+
+  bool isArtistBlocked({String? artistId, required String artistName}) {
+    for (final b in _blockedArtists) {
+      if (b.matches(trackArtistId: artistId, trackArtistName: artistName)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool isTrackBlocked(Track track) =>
+      isArtistBlocked(artistId: track.artistId, artistName: track.artist);
+
+  Future<BlockedArtist> blockArtist({
+    String? artistId,
+    required String artistName,
+  }) async {
+    final blocked = await localStore.blockArtist(
+      artistId: artistId,
+      name: artistName,
+    );
+    _blockedArtists = await localStore.getBlockedArtists();
+    _followedArtists = await localStore.getFollowedArtists();
+
+    // Remove queued songs from the newly blocked artist; skip if currently playing.
+    final playing = currentTrack;
+    final playingWasBlocked = playing != null &&
+        blocked.matches(
+          trackArtistId: playing.artistId,
+          trackArtistName: playing.artist,
+        );
+    final oldIdx = _currentIndex;
+    final removedBeforeCurrent = <int>[];
+    for (var i = 0; i < _queue.length; i++) {
+      final t = _queue[i];
+      if (blocked.matches(trackArtistId: t.artistId, trackArtistName: t.artist)) {
+        if (i < oldIdx) removedBeforeCurrent.add(i);
+      }
+    }
+    _queue.removeWhere(
+      (t) => blocked.matches(
+        trackArtistId: t.artistId,
+        trackArtistName: t.artist,
+      ),
+    );
+    if (_queue.isEmpty) {
+      _currentIndex = -1;
+      if (playingWasBlocked) {
+        unawaited(_player.stop());
+      }
+    } else if (playingWasBlocked) {
+      _currentIndex = (oldIdx - removedBeforeCurrent.length)
+          .clamp(0, _queue.length - 1);
+      unawaited(_playCurrentIndex());
+    } else if (oldIdx >= 0) {
+      _currentIndex = (oldIdx - removedBeforeCurrent.length)
+          .clamp(0, _queue.length - 1);
+    }
+
+    notifyListeners();
+    return blocked;
+  }
+
+  Future<void> unblockArtist(BlockedArtist artist) async {
+    await localStore.unblockArtist(
+      artistKey: artist.artistKey,
+      artistId: artist.artistId,
+      name: artist.name,
+    );
+    await refreshLibrary();
+  }
+
+  bool isFollowingArtist(String? artistId, String artistName) {
+    if (artistId != null &&
+        _followedArtists.any((a) => a.artistId == artistId)) {
+      return true;
+    }
+    final normalized = artistName.trim().toLowerCase();
+    return _followedArtists.any((a) => a.name.trim().toLowerCase() == normalized);
+  }
+
+  Future<bool> toggleFollowArtist({
+    String? artistId,
+    required String artistName,
+  }) async {
+    final existing = _followedArtists.where((a) =>
+        (artistId != null && a.artistId == artistId) ||
+        a.name.trim().toLowerCase() == artistName.trim().toLowerCase());
+    if (existing.isNotEmpty) {
+      await localStore.unfollowArtist(existing.first.artistId);
+      await refreshLibrary();
+      return false;
+    }
+
+    String? resolvedId = artistId;
+    String resolvedName = artistName;
+    if (resolvedId == null || resolvedId.isEmpty) {
+      final found = await ytmClient.resolveArtistByName(artistName);
+      if (found == null) return false;
+      resolvedId = found.artistId;
+      resolvedName = found.name;
+    }
+    await localStore.followArtist(resolvedId, resolvedName);
+    await refreshLibrary();
+    return true;
+  }
+
+  Future<void> followArtist(FollowedArtist artist) async {
+    await localStore.followArtist(artist.artistId, artist.name);
+    await refreshLibrary();
+  }
+
+  Future<void> unfollowArtist(String artistId) async {
+    await localStore.unfollowArtist(artistId);
+    _followedLatestTracks.removeWhere((t) => t.artistId == artistId);
+    await refreshLibrary();
+  }
+
+  Future<void> searchArtists(String query) async {
+    final q = query.trim();
+    if (q.isEmpty) {
+      _artistSearchResults = [];
+      notifyListeners();
+      return;
+    }
+    _isLoadingArtists = true;
+    notifyListeners();
+    try {
+      _artistSearchResults = await ytmClient.searchArtists(q);
+    } finally {
+      _isLoadingArtists = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> loadFollowedLatestTracks() async {
+    if (_followedArtists.isEmpty) {
+      _followedLatestTracks = [];
+      notifyListeners();
+      return;
+    }
+    _isLoadingArtists = true;
+    notifyListeners();
+
+    try {
+      final combined = <Track>[];
+      final seen = <String>{};
+      for (final artist in _followedArtists.take(10)) {
+        final tracks = await ytmClient.getArtistLatestTracks(
+          artist.artistId,
+          artistName: artist.name,
+          maxTracks: 5,
+        );
+        for (final t in tracks) {
+          if (seen.add(t.videoId)) combined.add(t);
+        }
+      }
+      _followedLatestTracks = combined;
+    } finally {
+      _isLoadingArtists = false;
+      notifyListeners();
+    }
+  }
+
+  Future<List<Track>> getArtistTracks(FollowedArtist artist) {
+    return ytmClient.getArtistLatestTracks(
+      artist.artistId,
+      artistName: artist.name,
+      maxTracks: 15,
+    );
+  }
+
+  Future<ArtistProfile> getArtistProfile(FollowedArtist artist) {
+    return ytmClient.getArtistProfile(
+      artist.artistId,
+      artistName: artist.name,
+    );
+  }
+
+  Future<String> syncWithPc(String address, String pin) async {
+    final trimmed = address.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError('PC adresi boş olamaz');
+    }
+    final normalized = (trimmed.startsWith('http://') ||
+                trimmed.startsWith('https://')
+            ? trimmed
+            : 'http://$trimmed')
+        .replaceAll(RegExp(r'/+$'), '');
+    final uri = Uri.parse('$normalized/sync');
+
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final snapshot = await localStore.exportSyncSnapshot();
+      final req = await client.postUrl(uri);
+      req.headers.set('Content-Type', 'application/json; charset=utf-8');
+      req.headers.set('X-Sync-Pin', pin.trim());
+      req.add(utf8.encode(jsonEncode(snapshot)));
+
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      final body = await utf8.decodeStream(resp);
+      if (resp.statusCode == 403) {
+        throw StateError('PIN hatalı');
+      }
+      if (resp.statusCode != 200) {
+        throw StateError('Sunucu hatası (${resp.statusCode})');
+      }
+      final merged = jsonDecode(body);
+      if (merged is Map<String, dynamic>) {
+        await localStore.mergeSyncSnapshot(merged);
+        await refreshLibrary();
+      }
+      return 'Senkronizasyon tamamlandı';
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<String?> getSavedPref(String key) => localStore.getPref(key);
+  Future<void> savePref(String key, String value) =>
+      localStore.setPref(key, value);
+
+  Future<String> exportSyncJson() async {
+    final snap = await localStore.exportSyncSnapshot();
+    return jsonEncode(snap);
+  }
+
+  Future<void> importSyncJson(String rawJson) async {
+    final decoded = jsonDecode(rawJson);
+    if (decoded is! Map<String, dynamic>) {
+      throw ArgumentError('Geçersiz JSON formatı');
+    }
+    await localStore.mergeSyncSnapshot(decoded);
+    await refreshLibrary();
+  }
+
+  /// Cross-network bidirectional sync via a private GitHub Gist (`ytm_terminal_sync.json`).
+  Future<String> syncWithGithubGist(String token) async {
+    final tok = token.trim();
+    if (tok.isEmpty) {
+      throw ArgumentError('GitHub Token boş olamaz');
+    }
+    await localStore.setPref('github_token', tok);
+    String? gistId = await localStore.getPref('github_gist_id');
+
+    const syncFileName = 'ytm_terminal_sync.json';
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+
+    Future<Map<String, dynamic>> ghReq(
+      String method,
+      String path, {
+      Map<String, dynamic>? body,
+    }) async {
+      final req =
+          await client.openUrl(method, Uri.parse('https://api.github.com$path'));
+      req.headers.set('Accept', 'application/vnd.github+json');
+      req.headers.set('Authorization', 'Bearer $tok');
+      req.headers.set('User-Agent', 'YTM-Terminal-App');
+      if (body != null) {
+        req.headers.set('Content-Type', 'application/json; charset=utf-8');
+        req.add(utf8.encode(jsonEncode(body)));
+      }
+      final resp = await req.close().timeout(const Duration(seconds: 15));
+      final text = await utf8.decodeStream(resp);
+      if (resp.statusCode == 401 || resp.statusCode == 403) {
+        throw StateError('GitHub Token geçersiz veya "gist" yetkisi eksik');
+      }
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        throw StateError('GitHub hatası (${resp.statusCode})');
+      }
+      final parsed = jsonDecode(text);
+      return parsed is Map<String, dynamic> ? parsed : <String, dynamic>{};
+    }
+
+    try {
+      // 1. Find existing gist if gistId is not cached yet.
+      if (gistId == null || gistId.isEmpty) {
+        final req = await client.openUrl(
+          'GET',
+          Uri.parse('https://api.github.com/gists?per_page=30'),
+        );
+        req.headers.set('Accept', 'application/vnd.github+json');
+        req.headers.set('Authorization', 'Bearer $tok');
+        req.headers.set('User-Agent', 'YTM-Terminal-App');
+        final resp = await req.close().timeout(const Duration(seconds: 15));
+        final text = await utf8.decodeStream(resp);
+        if (resp.statusCode == 200) {
+          final list = jsonDecode(text);
+          if (list is List) {
+            for (final g in list) {
+              if (g is Map &&
+                  g['files'] is Map &&
+                  (g['files'] as Map).containsKey(syncFileName)) {
+                gistId = g['id'] as String?;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Pull and merge remote snapshot if gist exists.
+      if (gistId != null && gistId.isNotEmpty) {
+        try {
+          final gistData = await ghReq('GET', '/gists/$gistId');
+          final files = gistData['files'];
+          if (files is Map && files[syncFileName] is Map) {
+            final content = files[syncFileName]['content'] as String?;
+            if (content != null && content.trim().isNotEmpty) {
+              final remote = jsonDecode(content);
+              if (remote is Map<String, dynamic>) {
+                await localStore.mergeSyncSnapshot(remote);
+                await refreshLibrary();
+              }
+            }
+          }
+        } catch (_) {
+          gistId = null;
+        }
+      }
+
+      // 3. Push merged snapshot back to private Gist.
+      final merged = await localStore.exportSyncSnapshot();
+      final payload = {
+        'description': 'YTM Terminal Sync (Private)',
+        'public': false,
+        'files': {
+          syncFileName: {
+            'content': const JsonEncoder.withIndent('  ').convert(merged),
+          },
+        },
+      };
+
+      if (gistId != null && gistId.isNotEmpty) {
+        await ghReq('PATCH', '/gists/$gistId', body: payload);
+      } else {
+        final created = await ghReq('POST', '/gists', body: payload);
+        gistId = created['id'] as String?;
+      }
+      if (gistId != null && gistId.isNotEmpty) {
+        await localStore.setPref('github_gist_id', gistId);
+      }
+      return 'Bulut senkronizasyonu tamamlandı';
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<int> createPlaylist(String name) async {
+    final id = await localStore.createPlaylist(name);
+    await refreshLibrary();
+    return id;
+  }
+
+  Future<void> deletePlaylist(int playlistId) async {
+    await localStore.deletePlaylist(playlistId);
+    await refreshLibrary();
+  }
+
+  Future<List<Track>> getPlaylistTracks(int playlistId) =>
+      localStore.getPlaylistTracks(playlistId);
+
+  Future<void> addTrackToPlaylist(int playlistId, Track track) async {
+    await localStore.addTrackToPlaylist(playlistId, track);
+    await refreshLibrary();
+  }
+
+  Future<void> removeTrackFromPlaylist(int playlistId, String videoId) async {
+    await localStore.removeTrackFromPlaylist(playlistId, videoId);
+    await refreshLibrary();
+  }
+
+  bool isFavorite(String videoId) =>
+      _favorites.any((t) => t.videoId == videoId);
+
+  Future<void> toggleFavorite(Track track) async {
+    await localStore.toggleFavorite(track);
+    await refreshLibrary();
+  }
+
+  Future<void> loadDiscoverFeed({
+    String? genre,
+    bool forceRefresh = false,
+  }) async {
+    final targetGenre = (genre ?? _activeDiscoverGenre).trim().isEmpty
+        ? 'Tümü'
+        : (genre ?? _activeDiscoverGenre).trim();
+    if (!forceRefresh &&
+        targetGenre == _activeDiscoverGenre &&
+        (_discoverTrending.isNotEmpty || _discoverNewReleases.isNotEmpty)) {
+      return;
+    }
+
+    _activeDiscoverGenre = targetGenre;
+    _isLoadingDiscover = true;
+    notifyListeners();
+
+    try {
+      final feed = await ytmClient.getDiscoverFeed(genre: targetGenre);
+      if (_disposed || _activeDiscoverGenre != targetGenre) return;
+      _discoverTrending = feed.trendingTracks;
+      _discoverNewReleases = feed.newTracks;
+      _discoverArtists = feed.artists;
+      if (_recommendations.isEmpty && feed.trendingTracks.isNotEmpty) {
+        _recommendations = feed.trendingTracks;
+      }
+    } catch (_) {
+      // Non-fatal: keep previous discovery content if network temporarily drops.
+    } finally {
+      if (!_disposed && _activeDiscoverGenre == targetGenre) {
+        _isLoadingDiscover = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> loadRecommendations() async {
+    _isLoadingList = true;
+    _statusMessage = 'loading recommendations...';
+    notifyListeners();
+
+    try {
+      final combined = <Track>[];
+      final seen = <String>{};
+
+      // First prioritize tracks similar to the user's most recently played song.
+      if (_history.isNotEmpty) {
+        final similar =
+            await ytmClient.getSimilarTracks(_history.first.videoId);
+        for (final t in similar) {
+          if (seen.add(t.videoId)) combined.add(t);
+        }
+      }
+
+      if (combined.length < 15) {
+        final home = await ytmClient.getHomeRecommendations();
+        for (final t in home) {
+          if (seen.add(t.videoId)) combined.add(t);
+        }
+      }
+
+      _recommendations = combined;
+      _statusMessage =
+          combined.isEmpty ? 'ready — search to play' : 'recommendations ready';
+    } catch (e) {
+      _statusMessage = 'offline or api error: $e';
+    } finally {
+      _isLoadingList = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> search(String query) async {
+    final q = query.trim();
+    if (q.isEmpty) return;
+
+    _isLoadingList = true;
+    _statusMessage = 'searching "$q"...';
+    notifyListeners();
+
+    try {
+      final resultsFuture = ytmClient.search(q);
+      final artistsFuture = ytmClient.searchArtists(q);
+      _searchResults = await resultsFuture;
+      _searchArtists = (await artistsFuture).take(5).toList();
+      _statusMessage = '${_searchResults.length} results for "$q"';
+    } catch (e) {
+      _statusMessage = 'search failed: $e';
+    } finally {
+      _isLoadingList = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> playTrack(Track track, {List<Track>? fromList}) async {
+    if (fromList != null && fromList.isNotEmpty) {
+      _queue = List<Track>.from(fromList);
+      _currentIndex = _queue.indexWhere((t) => t.videoId == track.videoId);
+      if (_currentIndex < 0) {
+        _queue.insert(0, track);
+        _currentIndex = 0;
+      }
+    } else {
+      final existingIdx = _queue.indexWhere((t) => t.videoId == track.videoId);
+      if (existingIdx >= 0) {
+        _currentIndex = existingIdx;
+      } else {
+        _queue.add(track);
+        _currentIndex = _queue.length - 1;
+      }
+    }
+
+    await _playCurrentIndex();
+
+    if (_autoRadio && _queue.length - _currentIndex <= 2) {
+      unawaited(_appendSimilarTracks(track.videoId));
+    }
+  }
+
+  Future<void> retryCurrentTrack() async {
+    if (currentTrack == null) return;
+    await _playCurrentIndex();
+  }
+
+  Future<void> _playCurrentIndex() async {
+    final track = currentTrack;
+    if (track == null) return;
+
+    final gen = ++_playGeneration;
+    _isLoadingSource = true;
+    _isBuffering = true;
+    _position = Duration.zero;
+    _duration = track.durationSeconds != null
+        ? Duration(seconds: track.durationSeconds!)
+        : Duration.zero;
+    _statusMessage = 'resolving stream: ${track.title}';
+    notifyListeners();
+
+    try {
+      _audioHandler?.setTrack(track);
+      Object? lastErr;
+      var loaded = false;
+
+      try {
+        final proxyUri = await streamService.getProxyStreamUri(
+          track.videoId,
+          lowDataMode: _lowDataMode,
+        );
+        if (gen != _playGeneration || _disposed) return;
+        await _player.setAudioSource(AudioSource.uri(proxyUri));
+        loaded = true;
+      } catch (err) {
+        lastErr = err;
+      }
+
+      if (!loaded) {
+        try {
+          await _loadDirectFallback(track, gen, forceRefresh: true);
+          loaded = true;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!loaded) {
+        throw lastErr ?? StateError('Ses kaynağı yüklenemedi');
+      }
+      if (gen != _playGeneration || _disposed) return;
+
+      unawaited(_player.play());
+      await localStore.recordHistory(track);
+      if (gen != _playGeneration || _disposed) return;
+
+      _history = await localStore.getRecentHistory();
+      _statusMessage = 'playing: ${track.title}';
+    } catch (e) {
+      if (gen != _playGeneration || _disposed) return;
+      _statusMessage = 'playback error: $e';
+      _isBuffering = false;
+    } finally {
+      if (gen == _playGeneration) {
+        _isLoadingSource = false;
+      }
+    }
+    if (gen == _playGeneration && !_disposed) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> _loadDirectFallback(
+    Track track,
+    int gen, {
+    required bool forceRefresh,
+  }) async {
+    if (forceRefresh) {
+      streamService.invalidateVideo(track.videoId);
+    }
+    final sources = await streamService.resolveAudioSources(
+      track.videoId,
+      lowDataMode: _lowDataMode,
+      forceRefresh: forceRefresh,
+    );
+    if (gen != _playGeneration || _disposed) return;
+
+    Object? lastErr;
+    for (final source in sources) {
+      if (gen != _playGeneration || _disposed) return;
+      try {
+        await _player.setAudioSource(
+          AudioSource.uri(
+            source.url,
+            headers: <String, String>{
+              HttpHeaders.userAgentHeader: source.effectiveUserAgent,
+            },
+          ),
+        );
+        return;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr ?? StateError('Ses kaynağı yüklenemedi');
+  }
+
+  void _handleAsyncPlaybackError(Object err) {
+    if (_disposed || _isLoadingSource) return;
+    final track = currentTrack;
+    if (track != null && _recoveredGeneration != _playGeneration) {
+      _recoveredGeneration = _playGeneration;
+      unawaited(_recoverAsyncPlayback(_playGeneration));
+      return;
+    }
+    _isBuffering = false;
+    _statusMessage = 'playback error: $err';
+    notifyListeners();
+  }
+
+  Future<void> _recoverAsyncPlayback(int gen) async {
+    if (gen != _playGeneration || _disposed) return;
+    final track = currentTrack;
+    if (track == null) return;
+
+    _isLoadingSource = true;
+    _isBuffering = true;
+    _statusMessage = 'retrying stream: ${track.title}';
+    notifyListeners();
+
+    try {
+      await _loadDirectFallback(track, gen, forceRefresh: true);
+      if (gen != _playGeneration || _disposed) return;
+      unawaited(_player.play());
+      _statusMessage = 'playing: ${track.title}';
+    } catch (e) {
+      if (gen != _playGeneration || _disposed) return;
+      _isBuffering = false;
+      _statusMessage = 'playback error: $e';
+    } finally {
+      if (gen == _playGeneration) {
+        _isLoadingSource = false;
+      }
+    }
+    if (gen == _playGeneration && !_disposed) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> _appendSimilarTracks(String videoId) async {
+    if (_isAppendingRadio || _disposed) return;
+    _isAppendingRadio = true;
+    try {
+      final similar = await ytmClient.getSimilarTracks(videoId);
+      if (_disposed) return;
+      final existingIds = _queue.map((t) => t.videoId).toSet();
+      final toAdd = similar
+          .where((t) => !existingIds.contains(t.videoId) && !isTrackBlocked(t))
+          .take(10);
+      if (toAdd.isNotEmpty) {
+        _queue.addAll(toAdd);
+        notifyListeners();
+      }
+    } catch (_) {
+      // Non-fatal: radio expansion can fail silently.
+    } finally {
+      _isAppendingRadio = false;
+    }
+  }
+
+  Future<void> togglePlayPause() async {
+    if (currentTrack == null) return;
+    if (_player.playing) {
+      await _player.pause();
+    } else {
+      if (_player.processingState == ProcessingState.completed) {
+        await _player.seek(Duration.zero);
+      }
+      await _player.play();
+    }
+  }
+
+  Future<void> next() async {
+    if (_queue.isEmpty) return;
+    if (_currentIndex + 1 < _queue.length) {
+      _currentIndex++;
+      await _playCurrentIndex();
+      if (_autoRadio && _queue.length - _currentIndex <= 2) {
+        final track = currentTrack;
+        if (track != null) unawaited(_appendSimilarTracks(track.videoId));
+      }
+    } else if (_autoRadio && currentTrack != null) {
+      await _appendSimilarTracks(currentTrack!.videoId);
+      if (_currentIndex + 1 < _queue.length) {
+        _currentIndex++;
+        await _playCurrentIndex();
+      }
+    }
+  }
+
+  Future<void> previous() async {
+    if (_queue.isEmpty) return;
+    if (_position.inSeconds > 4 || _currentIndex <= 0) {
+      await seek(Duration.zero);
+      return;
+    }
+    _currentIndex--;
+    await _playCurrentIndex();
+  }
+
+  Future<void> seek(Duration position) => _player.seek(position);
+
+  void toggleAutoRadio() {
+    _autoRadio = !_autoRadio;
+    _statusMessage = 'auto-radio: ${_autoRadio ? "ON" : "OFF"}';
+    notifyListeners();
+  }
+
+  void toggleLowDataMode() {
+    _lowDataMode = !_lowDataMode;
+    _statusMessage =
+        'stream quality: ${_lowDataMode ? "LOW (battery/data saver)" : "HIGH"}';
+    notifyListeners();
+  }
+
+  void addToQueue(Track track) {
+    if (!_queue.any((t) => t.videoId == track.videoId)) {
+      _queue.add(track);
+      _statusMessage = 'queued: ${track.title}';
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _posSub?.cancel();
+    _durSub?.cancel();
+    _stateSub?.cancel();
+    _eventSub?.cancel();
+    _audioHandler?.dispose();
+    _player.dispose();
+    ytmClient.dispose();
+    streamService.dispose();
+    localStore.close();
+    super.dispose();
+  }
+}

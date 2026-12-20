@@ -1,0 +1,940 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:ytm_terminal/models/track.dart';
+import 'package:ytm_terminal/screens/terminal_player_screen.dart';
+import 'package:ytm_terminal/services/google_sync_service.dart';
+import 'package:ytm_terminal/services/local_store.dart';
+import 'package:ytm_terminal/services/player_controller.dart';
+import 'package:ytm_terminal/services/stream_service.dart';
+import 'package:ytm_terminal/services/update_service.dart';
+import 'package:ytm_terminal/services/ytm_client.dart';
+import 'package:ytm_terminal/theme/terminal_theme.dart';
+
+class FakePlayerController extends ChangeNotifier implements PlayerController {
+  @override
+  YtmClient get ytmClient => throw UnimplementedError();
+
+  @override
+  StreamService get streamService => throw UnimplementedError();
+
+  @override
+  LocalStore get localStore => throw UnimplementedError();
+
+  @override
+  GoogleSyncService get googleSyncService => throw UnimplementedError();
+
+  @override
+  UpdateService get updateService => const UpdateService();
+
+  List<Track> _queue = [];
+  int _currentIndex = -1;
+  List<Track> _recommendations = [];
+  List<Track> _discoverTrending = [];
+  List<Track> _discoverNewReleases = [];
+  List<DiscoverArtist> _discoverArtists = [];
+  String _activeDiscoverGenre = 'Tümü';
+  final bool _isLoadingDiscover = false;
+  final List<Track> _searchResults = [];
+  final List<Track> _favorites = [];
+  final List<Track> _history = [];
+  List<UserPlaylist> _playlists = [];
+  final List<BlockedArtist> _blockedArtists = [];
+  Duration _position = Duration.zero;
+  Duration _duration = Duration.zero;
+  bool _isPlaying = false;
+  final bool _isBuffering = false;
+  final bool _isLoadingList = false;
+  bool _autoRadio = true;
+  bool _lowDataMode = false;
+  String? _statusMessage;
+  UpdateInfo? _availableUpdate;
+  GoogleSyncStatus? _googleSyncStatus;
+
+  Duration? lastSeek;
+  int deleteCalls = 0;
+  int retryCalls = 0;
+  int googleSyncCalls = 0;
+  int googleDisconnectCalls = 0;
+  int _nextPlaylistId = 1;
+  final Map<int, List<Track>> _playlistTracks = {};
+  final Map<String, String> savedPrefs = {};
+
+  @override
+  List<Track> get queue => List.unmodifiable(_queue);
+  @override
+  int get currentIndex => _currentIndex;
+  @override
+  Track? get currentTrack =>
+      (_currentIndex >= 0 && _currentIndex < _queue.length)
+          ? _queue[_currentIndex]
+          : null;
+  @override
+  List<Track> get recommendations => List.unmodifiable(_recommendations);
+  @override
+  List<Track> get discoverTrending => List.unmodifiable(_discoverTrending);
+  @override
+  List<Track> get discoverNewReleases =>
+      List.unmodifiable(_discoverNewReleases);
+  @override
+  List<DiscoverArtist> get discoverArtists =>
+      List.unmodifiable(_discoverArtists);
+  @override
+  String get activeDiscoverGenre => _activeDiscoverGenre;
+  @override
+  bool get isLoadingDiscover => _isLoadingDiscover;
+  @override
+  Future<void> loadDiscoverFeed({
+    String? genre,
+    bool forceRefresh = false,
+  }) async {
+    if (genre != null && genre.trim().isNotEmpty) {
+      _activeDiscoverGenre = genre.trim();
+      notifyListeners();
+    }
+  }
+  @override
+  List<Track> get searchResults => List.unmodifiable(_searchResults);
+  @override
+  List<FollowedArtist> get searchArtistsResults => const [];
+  @override
+  List<Track> get favorites => List.unmodifiable(_favorites);
+  @override
+  List<Track> get history => List.unmodifiable(_history);
+  @override
+  List<UserPlaylist> get playlists => List.unmodifiable(_playlists);
+  @override
+  List<FollowedArtist> get followedArtists => const [];
+  @override
+  List<BlockedArtist> get blockedArtists => List.unmodifiable(_blockedArtists);
+  @override
+  bool isArtistBlocked({String? artistId, required String artistName}) =>
+      _blockedArtists.any(
+        (b) => b.matches(trackArtistId: artistId, trackArtistName: artistName),
+      );
+  @override
+  bool isTrackBlocked(Track track) =>
+      isArtistBlocked(artistId: track.artistId, artistName: track.artist);
+  @override
+  Future<BlockedArtist> blockArtist({
+    String? artistId,
+    required String artistName,
+  }) async {
+    final b = BlockedArtist(
+      artistKey: BlockedArtist.buildKey(artistId: artistId, name: artistName),
+      artistId: artistId,
+      name: artistName,
+    );
+    _blockedArtists.removeWhere((e) => e.artistKey == b.artistKey);
+    _blockedArtists.add(b);
+    notifyListeners();
+    return b;
+  }
+  @override
+  Future<void> unblockArtist(BlockedArtist artist) async {
+    _blockedArtists.removeWhere((e) => e.artistKey == artist.artistKey);
+    notifyListeners();
+  }
+  @override
+  List<Track> get followedLatestTracks => const [];
+  @override
+  List<FollowedArtist> get artistSearchResults => const [];
+  @override
+  bool get isLoadingArtists => false;
+  @override
+  bool isFollowingArtist(String? artistId, String artistName) => false;
+  @override
+  Future<bool> toggleFollowArtist({
+    String? artistId,
+    required String artistName,
+  }) async =>
+      true;
+  @override
+  Future<void> followArtist(FollowedArtist artist) async {}
+  @override
+  Future<void> unfollowArtist(String artistId) async {}
+  @override
+  Future<void> searchArtists(String query) async {}
+  @override
+  Future<void> loadFollowedLatestTracks() async {}
+  @override
+  Future<List<Track>> getArtistTracks(FollowedArtist artist) async => const [];
+  @override
+  Future<ArtistProfile> getArtistProfile(FollowedArtist artist) async =>
+      ArtistProfile(
+        artistId: artist.artistId,
+        name: artist.name,
+        latestTracks: const [],
+        popularTracks: const [],
+        allTracks: const [],
+      );
+  @override
+  Future<String> syncWithPc(String address, String pin) async =>
+      'Senkronizasyon tamamlandı';
+  @override
+  Future<String?> getSavedPref(String key) async => savedPrefs[key];
+  @override
+  Future<void> savePref(String key, String value) async {
+    savedPrefs[key] = value;
+  }
+
+  @override
+  Future<String> exportSyncJson() async => '{}';
+  @override
+  Future<void> importSyncJson(String rawJson) async {}
+  @override
+  Future<String> syncWithGithubGist(String token) async =>
+      'Bulut senkronizasyonu tamamlandı';
+
+  @override
+  UpdateInfo? get availableUpdate => _availableUpdate;
+  @override
+  GoogleSyncStatus? get googleSyncStatus => _googleSyncStatus;
+  @override
+  bool get isGoogleSyncConnected => _googleSyncStatus?.isConnected ?? false;
+
+  @override
+  Future<void> checkForUpdatesSilently() async {}
+
+  @override
+  Future<GoogleSyncStatus> getGoogleSyncStatus() async =>
+      _googleSyncStatus ?? const GoogleSyncStatus(isConnected: false);
+
+  @override
+  Future<GoogleSyncStatus> connectGoogleSync({
+    required String clientId,
+    String? clientSecret,
+    String? passphrase,
+  }) async {
+    _googleSyncStatus = GoogleSyncStatus(
+      isConnected: true,
+      accountEmail: 'user@example.com',
+      clientId: clientId,
+      hasClientSecret: clientSecret != null && clientSecret.isNotEmpty,
+      hasPassphrase: passphrase != null && passphrase.isNotEmpty,
+    );
+    notifyListeners();
+    return _googleSyncStatus!;
+  }
+
+  @override
+  Future<String> syncWithGoogle() async {
+    googleSyncCalls++;
+    _googleSyncStatus = GoogleSyncStatus(
+      isConnected: true,
+      accountEmail: _googleSyncStatus?.accountEmail ?? 'user@example.com',
+      clientId: _googleSyncStatus?.clientId,
+      hasClientSecret: _googleSyncStatus?.hasClientSecret ?? false,
+      hasPassphrase: _googleSyncStatus?.hasPassphrase ?? false,
+      lastSyncedAt: DateTime(2026, 12, 17, 10, 30),
+    );
+    notifyListeners();
+    return 'Google eşitleme tamamlandı';
+  }
+
+  @override
+  Future<void> disconnectGoogleSync() async {
+    googleDisconnectCalls++;
+    _googleSyncStatus = const GoogleSyncStatus(isConnected: false);
+    notifyListeners();
+  }
+
+  @override
+  Future<void> retryCurrentTrack() async {
+    retryCalls++;
+  }
+
+  @override
+  Duration get position => _position;
+  @override
+  Duration get duration => _duration;
+  @override
+  bool get isPlaying => _isPlaying;
+  @override
+  bool get isBuffering => _isBuffering;
+  @override
+  bool get isLoadingList => _isLoadingList;
+  @override
+  bool get autoRadio => _autoRadio;
+  @override
+  bool get lowDataMode => _lowDataMode;
+  @override
+  String? get statusMessage => _statusMessage;
+
+  void seed({
+    List<Track>? recommendations,
+    List<Track>? discoverTrending,
+    List<Track>? discoverNewReleases,
+    List<DiscoverArtist>? discoverArtists,
+    String? activeDiscoverGenre,
+    List<UserPlaylist>? playlists,
+    List<Track>? queue,
+    int currentIndex = -1,
+    Duration position = Duration.zero,
+    Duration duration = Duration.zero,
+    String? statusMessage,
+    UpdateInfo? availableUpdate,
+    GoogleSyncStatus? googleSyncStatus,
+  }) {
+    if (recommendations != null) {
+      _recommendations = List<Track>.from(recommendations);
+    }
+    if (discoverTrending != null) {
+      _discoverTrending = List<Track>.from(discoverTrending);
+    }
+    if (discoverNewReleases != null) {
+      _discoverNewReleases = List<Track>.from(discoverNewReleases);
+    }
+    if (discoverArtists != null) {
+      _discoverArtists = List<DiscoverArtist>.from(discoverArtists);
+    }
+    if (activeDiscoverGenre != null) {
+      _activeDiscoverGenre = activeDiscoverGenre;
+    }
+    if (playlists != null) {
+      _playlists = List<UserPlaylist>.from(playlists);
+    }
+    if (queue != null) _queue = List<Track>.from(queue);
+    _currentIndex = currentIndex;
+    _position = position;
+    _duration = duration;
+    _statusMessage = statusMessage;
+    _availableUpdate = availableUpdate;
+    _googleSyncStatus = googleSyncStatus;
+    notifyListeners();
+  }
+
+  @override
+  bool isFavorite(String videoId) =>
+      _favorites.any((t) => t.videoId == videoId);
+
+  @override
+  Future<void> toggleFavorite(Track track) async {
+    if (isFavorite(track.videoId)) {
+      _favorites.removeWhere((t) => t.videoId == track.videoId);
+    } else {
+      _favorites.add(track);
+    }
+    notifyListeners();
+  }
+
+  @override
+  Future<int> createPlaylist(String name) async {
+    final id = _nextPlaylistId++;
+    _playlists.add(UserPlaylist(id: id, name: name, trackCount: 0));
+    _playlistTracks[id] = [];
+    notifyListeners();
+    return id;
+  }
+
+  @override
+  Future<void> deletePlaylist(int playlistId) async {
+    deleteCalls++;
+    _playlists.removeWhere((p) => p.id == playlistId);
+    _playlistTracks.remove(playlistId);
+    notifyListeners();
+  }
+
+  @override
+  Future<List<Track>> getPlaylistTracks(int playlistId) async =>
+      List.unmodifiable(_playlistTracks[playlistId] ?? const []);
+
+  @override
+  Future<void> addTrackToPlaylist(int playlistId, Track track) async {
+    final list = _playlistTracks.putIfAbsent(playlistId, () => []);
+    if (!list.any((t) => t.videoId == track.videoId)) {
+      list.add(track);
+    }
+    notifyListeners();
+  }
+
+  @override
+  Future<void> removeTrackFromPlaylist(int playlistId, String videoId) async {
+    _playlistTracks[playlistId]?.removeWhere((t) => t.videoId == videoId);
+    notifyListeners();
+  }
+
+  @override
+  Future<void> seek(Duration position) async {
+    lastSeek = position;
+    _position = position;
+    notifyListeners();
+  }
+
+  @override
+  void addToQueue(Track track) {
+    if (!_queue.any((t) => t.videoId == track.videoId)) {
+      _queue.add(track);
+      notifyListeners();
+    }
+  }
+
+  @override
+  Future<void> init() async {}
+  @override
+  Future<void> refreshLibrary() async {}
+  @override
+  Future<void> loadRecommendations() async {}
+  @override
+  Future<void> search(String query) async {}
+  @override
+  Future<void> playTrack(Track track, {List<Track>? fromList}) async {}
+  @override
+  Future<void> togglePlayPause() async {
+    _isPlaying = !_isPlaying;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> next() async {}
+  @override
+  Future<void> previous() async {}
+  @override
+  void toggleAutoRadio() {
+    _autoRadio = !_autoRadio;
+    notifyListeners();
+  }
+
+  @override
+  void toggleLowDataMode() {
+    _lowDataMode = !_lowDataMode;
+    notifyListeners();
+  }
+}
+
+void main() {
+  group('LocalStore playlist and library CRUD', () {
+    late LocalStore store;
+
+    setUp(() {
+      store = LocalStore(dbPath: inMemoryDatabasePath);
+    });
+
+    tearDown(() async {
+      await store.close();
+    });
+
+    test('creates playlist, adds/removes tracks, and deletes atomically',
+        () async {
+      const t1 = Track(
+        videoId: 'v1',
+        title: 'Track One',
+        artist: 'Artist A',
+        durationSeconds: 180,
+      );
+      const t2 = Track(
+        videoId: 'v2',
+        title: 'Track Two',
+        artist: 'Artist B',
+        durationSeconds: 200,
+      );
+
+      final id = await store.createPlaylist('Night Drive');
+      await store.addTrackToPlaylist(id, t1);
+      await store.addTrackToPlaylist(id, t2);
+
+      var playlists = await store.getPlaylists();
+      expect(playlists.length, 1);
+      expect(playlists.first.name, 'Night Drive');
+      expect(playlists.first.trackCount, 2);
+
+      var tracks = await store.getPlaylistTracks(id);
+      expect(tracks.map((t) => t.videoId), ['v1', 'v2']);
+
+      await store.removeTrackFromPlaylist(id, 'v1');
+      tracks = await store.getPlaylistTracks(id);
+      expect(tracks.map((t) => t.videoId), ['v2']);
+
+      await store.deletePlaylist(id);
+      playlists = await store.getPlaylists();
+      expect(playlists, isEmpty);
+    });
+
+    test('rejects empty playlist names', () async {
+      expect(() => store.createPlaylist('   '), throwsArgumentError);
+    });
+
+    test('toggles favorites and records history', () async {
+      const t1 = Track(videoId: 'f1', title: 'Fav', artist: 'Art');
+      expect(await store.toggleFavorite(t1), isTrue);
+      expect(await store.isFavorite('f1'), isTrue);
+      expect(await store.toggleFavorite(t1), isFalse);
+      expect(await store.isFavorite('f1'), isFalse);
+
+      await store.recordHistory(t1);
+      final hist = await store.getRecentHistory();
+      expect(hist.length, 1);
+      expect(hist.first.videoId, 'f1');
+    });
+
+    test('blocks and unblocks artists, auto-unfollows, and matches collabs',
+        () async {
+      await store.followArtist('UCbad', 'Bad Artist');
+      expect(await store.isArtistFollowed('UCbad'), isTrue);
+
+      final blocked =
+          await store.blockArtist(artistId: 'UCbad', name: 'Bad Artist');
+      expect(await store.isArtistFollowed('UCbad'), isFalse);
+      expect(blocked.matches(trackArtistId: 'UCbad', trackArtistName: 'Alias'),
+          isTrue);
+      expect(
+          blocked.matches(
+              trackArtistId: null, trackArtistName: 'Good One feat. Bad Artist'),
+          isTrue);
+      expect(
+          blocked.matches(
+              trackArtistId: null, trackArtistName: 'Totally Different'),
+          isFalse);
+
+      final snap = await store.exportSyncSnapshot();
+      expect((snap['blockedArtists'] as List).length, 1);
+
+      await store.unblockArtist(artistKey: blocked.artistKey);
+      expect(await store.getBlockedArtists(), isEmpty);
+    });
+  });
+
+  group('TerminalPlayerScreen UI & UX', () {
+    testWidgets('renders on narrow 320px screen without overflow',
+        (tester) async {
+      tester.view.physicalSize = const Size(320, 568);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          recommendations: const [
+            Track(
+              videoId: 't1',
+              title: 'Very Long Track Title That Should Ellipsize Cleanly',
+              artist: 'Very Long Artist Name',
+              durationSeconds: 210,
+            ),
+          ],
+          queue: const [
+            Track(
+              videoId: 't1',
+              title: 'Now Playing Track',
+              artist: 'Artist',
+              durationSeconds: 210,
+            ),
+          ],
+          currentIndex: 0,
+          position: Duration.zero,
+          duration: const Duration(seconds: 210),
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('YTM'), findsOneWidget);
+      expect(find.text('Now Playing Track'), findsOneWidget);
+      expect(find.textContaining('00:00 / 03:30'), findsOneWidget);
+    });
+
+    testWidgets('track action sheet scrolls cleanly with many playlists',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final playlists = List.generate(
+        15,
+        (i) =>
+            UserPlaylist(id: i + 1, name: 'Playlist ${i + 1}', trackCount: i),
+      );
+      final ctrl = FakePlayerController()
+        ..seed(
+          recommendations: const [
+            Track(
+              videoId: 't1',
+              title: 'Sample Song',
+              artist: 'Artist',
+              durationSeconds: 180,
+            ),
+          ],
+          playlists: playlists,
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.longPress(find.text('Sample Song'));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Playlist 1'), findsOneWidget);
+    });
+
+    testWidgets('playlist delete asks for confirmation before deleting',
+        (tester) async {
+      final ctrl = FakePlayerController()
+        ..seed(
+          playlists: const [
+            UserPlaylist(id: 1, name: 'Roadtrip', trackCount: 3),
+          ],
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Listeler'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byIcon(Icons.delete_outline_rounded));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Listeyi Sil'), findsOneWidget);
+      expect(ctrl.deleteCalls, 0);
+
+      await tester.tap(find.text('Sil'));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.deleteCalls, 1);
+      expect(find.text('Roadtrip'), findsNothing);
+    });
+
+    testWidgets('mini-player opens Now Playing sheet and slider seeks cleanly',
+        (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          queue: const [
+            Track(
+              videoId: 't1',
+              title: 'Seekable Song',
+              artist: 'Artist',
+              durationSeconds: 100,
+            ),
+          ],
+          currentIndex: 0,
+          position: const Duration(seconds: 10),
+          duration: const Duration(seconds: 100),
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Seekable Song'));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('00:10'), findsOneWidget);
+      expect(find.text('01:40'), findsOneWidget);
+
+      final sliderFinder = find.byKey(const Key('now_playing_slider'));
+      expect(sliderFinder, findsOneWidget);
+
+      await tester.drag(sliderFinder, const Offset(100, 0));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.lastSeek, isNotNull);
+      expect(ctrl.lastSeek!.inSeconds, greaterThan(10));
+    });
+
+    testWidgets('mini-player shows 1-tap retry button on playback error',
+        (tester) async {
+      final ctrl = FakePlayerController()
+        ..seed(
+          queue: const [
+            Track(
+              videoId: 't1',
+              title: 'Flaky Song',
+              artist: 'Artist',
+              durationSeconds: 180,
+            ),
+          ],
+          currentIndex: 0,
+          statusMessage: 'playback error: Source error',
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Tekrar Dene'), findsOneWidget);
+      await tester.tap(find.text('Tekrar Dene'));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.retryCalls, 1);
+    });
+
+    testWidgets('Update dialog shows GitHub Releases, Direct APK, and 1-tap CTA',
+        (tester) async {
+      final ctrl = FakePlayerController()
+        ..seed(
+          availableUpdate: const UpdateInfo(
+            hasUpdate: true,
+            latestVersion: '1.2.0',
+            downloadUrl: 'https://example.com/app-arm64-v8a-release.apk',
+            releaseNotes: '- Daha hızlı ses akışı',
+            expectedSha256:
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            fileSizeBytes: 22 * 1024 * 1024,
+          ),
+        );
+      ctrl.savedPrefs['github_update_repo'] = 'owner/ytm-terminal';
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('header_update_btn')));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Tek Dokunuşla Güncelle (v1.2.0)'), findsOneWidget);
+      expect(find.text('SHA-256 bütünlük doğrulaması aktif'), findsOneWidget);
+      expect(find.text('GITHUB REPO (owner/repo)'), findsOneWidget);
+      expect(find.text('owner/ytm-terminal'), findsOneWidget);
+      expect(find.text('Güncellemeleri Kontrol Et'), findsOneWidget);
+
+      await tester.tap(find.text('Doğrudan APK'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('DOĞRUDAN APK BAĞLANTISI (HTTPS / LAN)'),
+        findsOneWidget,
+      );
+      expect(find.text('APK İndir ve Yükle'), findsOneWidget);
+
+      await tester.tap(find.text('Kapat'));
+      await tester.pumpAndSettle();
+      expect(find.text('Uygulama Güncelleme'), findsNothing);
+    });
+
+    testWidgets(
+        'Sync sheet shows Google drive.appdata security badge and connected controls',
+        (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          googleSyncStatus: GoogleSyncStatus(
+            isConnected: true,
+            accountEmail: 'music@gmail.com',
+            hasPassphrase: true,
+            lastSyncedAt: DateTime(2026, 12, 17, 10, 0),
+          ),
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('header_sync_btn')));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Google Hesabı ile Güvenli Eşitle'), findsOneWidget);
+      expect(
+        find.textContaining('Yalnızca gizli drive.appdata uygulama alanı'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Android Keystore donanım şifrelemesi'),
+        findsOneWidget,
+      );
+      expect(find.text('music@gmail.com'), findsOneWidget);
+      expect(find.text('E2E ŞİFRELİ'), findsOneWidget);
+      expect(find.text('Şimdi Eşitle'), findsOneWidget);
+      expect(find.text('Bağlantıyı Kes & Yetkiyi İptal Et'), findsOneWidget);
+
+      await tester.tap(find.text('Şimdi Eşitle'));
+      await tester.pumpAndSettle();
+      expect(ctrl.googleSyncCalls, 1);
+
+      await tester.tap(find.text('Bağlantıyı Kes & Yetkiyi İptal Et'));
+      await tester.pumpAndSettle();
+      expect(ctrl.googleDisconnectCalls, 1);
+      expect(find.text('Google ile Güvenli Bağlan'), findsOneWidget);
+    });
+
+    testWidgets(
+        'Discover page shows genres, trending artists carousel, new releases, and trends without overflow',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 740);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          discoverArtists: const [
+            DiscoverArtist(
+              artistId: 'UCabc123',
+              name: 'Blok3',
+              subtitle: '2,35 Mn abone',
+            ),
+            DiscoverArtist(
+              artistId: 'UCdef456',
+              name: 'mor ve ötesi',
+              subtitle: '1,1 Mn abone',
+            ),
+          ],
+          discoverNewReleases: const [
+            Track(
+              videoId: 'new1',
+              title: 'Yeni Şarkı',
+              artist: 'Blok3',
+              durationSeconds: 185,
+              sourceType: 'NEW',
+            ),
+          ],
+          discoverTrending: const [
+            Track(
+              videoId: 'tr1',
+              title: 'Trend Şarkı',
+              artist: 'mor ve ötesi',
+              durationSeconds: 220,
+              sourceType: 'TREND',
+            ),
+          ],
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Türkçe Pop'), findsOneWidget);
+      expect(find.text('POPÜLER & YENİ SANATÇILAR'), findsOneWidget);
+      expect(find.text('Blok3'), findsNWidgets(2));
+      expect(find.text('YENİ ÇIKANLAR'), findsOneWidget);
+      expect(find.text('Yeni Şarkı'), findsOneWidget);
+      expect(find.text('TRENDLER & HİT ŞARKILAR'), findsOneWidget);
+      expect(find.text('Trend Şarkı'), findsOneWidget);
+
+      await tester.tap(find.text('Türkçe Pop'));
+      await tester.pumpAndSettle();
+      expect(ctrl.activeDiscoverGenre, 'Türkçe Pop');
+    });
+
+    testWidgets(
+        'Artists Engelli tab displays blocked artists and allows unblocking',
+        (tester) async {
+      final ctrl = FakePlayerController();
+      await ctrl.blockArtist(artistId: 'UCblk1', artistName: 'İstenmeyen Sanatçı');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Sanatçılar'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Engelli (1)'));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('İstenmeyen Sanatçı'), findsOneWidget);
+      expect(find.text('Engeli Kaldır'), findsOneWidget);
+
+      await tester.tap(find.text('Engeli Kaldır'));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.blockedArtists, isEmpty);
+      expect(find.text('Engellenen sanatçı yok'), findsOneWidget);
+    });
+
+    testWidgets(
+        'track & artist cards stay clean idle and open actions on long-press',
+        (tester) async {
+      final ctrl = FakePlayerController()
+        ..seed(
+          discoverArtists: const [
+            DiscoverArtist(
+              artistId: 'UCart1',
+              name: 'Test Sanatçı',
+              subtitle: '100 B abone',
+            ),
+          ],
+          discoverTrending: const [
+            Track(
+              videoId: 's1',
+              title: 'Temiz Şarkı',
+              artist: 'Test Sanatçı',
+              durationSeconds: 180,
+            ),
+          ],
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Idle rows stay uncluttered: no permanent star/add/follow clutter buttons.
+      expect(find.byIcon(Icons.star_outline_rounded), findsNothing);
+      expect(find.text('+ Takip Et'), findsNothing);
+
+      // Long-press on artist card opens artist action sheet.
+      await tester.longPress(find.text('Test Sanatçı').first);
+      await tester.pumpAndSettle();
+      expect(find.text('Profili Aç'), findsOneWidget);
+      expect(find.text('Takip Et'), findsOneWidget);
+      expect(find.text('Sanatçıyı Engelle'), findsOneWidget);
+
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      // Long-press on song card opens track action sheet.
+      await tester.longPress(find.text('Temiz Şarkı'));
+      await tester.pumpAndSettle();
+      expect(find.text('Sıraya Ekle'), findsOneWidget);
+      expect(find.text('Favorilere Ekle'), findsOneWidget);
+      expect(find.textContaining('Sanatçıyı Engelle'), findsOneWidget);
+    });
+  });
+}
