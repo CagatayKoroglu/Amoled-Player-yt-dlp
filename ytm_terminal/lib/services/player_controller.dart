@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
@@ -94,12 +95,37 @@ class TerminalAudioHandler extends BaseAudioHandler with SeekHandler {
   Future<void> stop() => player.stop();
 }
 
+/// Internal HTTP exception used to distinguish 404 from transient failures.
+class _GithubHttpException implements Exception {
+  final int statusCode;
+  final String message;
+
+  const _GithubHttpException(this.statusCode, this.message);
+
+  @override
+  String toString() => message;
+}
+
 /// Central state & playback controller for the AMOLED terminal player.
 class PlayerController extends ChangeNotifier {
+  static final RegExp _gistIdRegex = RegExp(r'^[a-fA-F0-9]{1,64}$');
+  static final RegExp _lanPinRegex = RegExp(r'^\d{4,8}$');
+  static final RegExp _tokenWhitespaceRegex = RegExp(r'[\s\x00-\x1f\x7f]');
+  static final RegExp _urlRedactionRegex = RegExp(r'https?://[^\s)\]>]+');
+  static final RegExp _bearerRedactionRegex =
+      RegExp(r'Bearer\s+[A-Za-z0-9._~+/=-]+', caseSensitive: false);
+  static final RegExp _ghTokenRedactionRegex =
+      RegExp(r'gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+');
+  static final RegExp _winPathRedactionRegex =
+      RegExp(r'[A-Za-z]:\\[^\s"<>|]+');
+  static final RegExp _unixPathRedactionRegex =
+      RegExp(r'/(?:data|storage|sdcard|cache|tmp|var|home|Users)/[^\s"<>|]+');
+
   final YtmClient ytmClient;
   final StreamService streamService;
   final LocalStore localStore;
   final GoogleSyncService googleSyncService;
+  final SecureVault _secureVault;
   final UpdateService updateService;
   final AudioPlayer _player;
 
@@ -151,12 +177,14 @@ class PlayerController extends ChangeNotifier {
     StreamService? streamService,
     LocalStore? localStore,
     GoogleSyncService? googleSyncService,
+    SecureVault? secureVault,
     UpdateService? updateService,
     AudioPlayer? player,
   })  : ytmClient = ytmClient ?? YtmClient(),
         streamService = streamService ?? StreamService(),
         localStore = localStore ?? LocalStore(),
         googleSyncService = googleSyncService ?? GoogleSyncService(),
+        _secureVault = secureVault ?? (googleSyncService?.vault ?? InMemorySecureVault()),
         updateService = updateService ?? UpdateService(),
         _player = player ??
             AudioPlayer(
@@ -296,6 +324,7 @@ class PlayerController extends ChangeNotifier {
     );
 
     await refreshLibrary();
+    await _migrateLegacyGithubToken();
     await loadRecommendations();
     unawaited(loadDiscoverFeed());
     unawaited(_refreshGoogleSyncStatusSilently());
@@ -658,38 +687,160 @@ class PlayerController extends ChangeNotifier {
     );
   }
 
+  /// Strips signed URLs, bearer/GitHub tokens, and local filesystem paths
+  /// before surfacing exception text in the UI.
+  static String sanitizeErrorMessage(
+    Object error, {
+    String fallback = 'İşlem başarısız oldu',
+  }) {
+    if (error is SocketException) {
+      return 'Ağ bağlantısı kurulamadı';
+    }
+    if (error is TimeoutException) {
+      return 'İstek zaman aşımına uğradı';
+    }
+    if (error is HandshakeException) {
+      return 'Güvenli TLS bağlantısı kurulamadı';
+    }
+    if (error is FormatException) {
+      return 'Geçersiz veri biçimi';
+    }
+    if (error is HttpException) {
+      return 'Sunucu bağlantısında hata oluştu';
+    }
+
+    String raw;
+    if (error is StateError) {
+      raw = error.message;
+    } else if (error is ArgumentError) {
+      raw = error.message?.toString() ?? fallback;
+    } else {
+      return fallback;
+    }
+
+    var cleaned = raw
+        .replaceAll(_bearerRedactionRegex, 'Bearer [redacted]')
+        .replaceAll(_ghTokenRedactionRegex, '[redacted]')
+        .replaceAll(_urlRedactionRegex, '[url]')
+        .replaceAll(_winPathRedactionRegex, '[path]')
+        .replaceAll(_unixPathRedactionRegex, '[path]')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (cleaned.isEmpty) return fallback;
+    if (cleaned.length > 160) {
+      cleaned = '${cleaned.substring(0, 157)}...';
+    }
+    return cleaned;
+  }
+
+  static Future<String> _readUtf8Limited(
+    HttpClientResponse resp,
+    int maxBytes,
+  ) async {
+    if (resp.contentLength > maxBytes) {
+      throw StateError('Yanıt boyutu izin verilen sınırı aşıyor.');
+    }
+    final builder = BytesBuilder(copy: false);
+    var total = 0;
+    await for (final chunk in resp) {
+      total += chunk.length;
+      if (total > maxBytes) {
+        throw StateError('Yanıt boyutu izin verilen sınırı aşıyor.');
+      }
+      builder.add(chunk);
+    }
+    return utf8.decode(builder.takeBytes(), allowMalformed: true);
+  }
+
+  Future<String?> _readGithubToken() async {
+    await _migrateLegacyGithubToken();
+    try {
+      final tok = (await _secureVault.read(GoogleSyncService.githubTokenKey))
+          ?.trim();
+      return (tok != null && tok.isNotEmpty) ? tok : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _migrateLegacyGithubToken() async {
+    try {
+      final legacy = (await localStore.getPref('github_token'))?.trim();
+      if (legacy == null || legacy.isEmpty) return;
+      final existing =
+          (await _secureVault.read(GoogleSyncService.githubTokenKey))?.trim();
+      if (existing == null || existing.isEmpty) {
+        await _secureVault.write(GoogleSyncService.githubTokenKey, legacy);
+      }
+      await localStore.deletePref('github_token');
+    } catch (_) {
+      // Best-effort migration; do not block startup if vault channel unavailable.
+    }
+  }
+
+  /// Returns `true` when a GitHub token is saved in the secure vault
+  /// (after migrating any legacy plaintext SQLite entry).
+  Future<bool> hasSavedGithubToken() async {
+    final tok = await _readGithubToken();
+    return tok != null && tok.isNotEmpty;
+  }
+
   Future<String> syncWithPc(String address, String pin) async {
     final trimmed = address.trim();
     if (trimmed.isEmpty) {
       throw ArgumentError('PC adresi boş olamaz');
     }
+    final cleanPin = pin.trim();
+    if (!_lanPinRegex.hasMatch(cleanPin)) {
+      throw ArgumentError('PIN 4-8 haneli rakam olmalıdır');
+    }
+
     final normalized = (trimmed.startsWith('http://') ||
                 trimmed.startsWith('https://')
             ? trimmed
             : 'http://$trimmed')
         .replaceAll(RegExp(r'/+$'), '');
-    final uri = Uri.parse('$normalized/sync');
+    final uri = Uri.tryParse('$normalized/sync');
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      throw ArgumentError('Geçersiz PC adresi');
+    }
+    if (uri.userInfo.isNotEmpty) {
+      throw ArgumentError('PC adresinde kullanıcı bilgisi kullanılamaz');
+    }
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') {
+      throw ArgumentError('Yalnızca http:// veya https:// desteklenir');
+    }
+    if (scheme == 'http' && !UpdateService.isLocalLanHost(uri.host)) {
+      throw ArgumentError(
+        'Şifresiz HTTP eşitleme yalnızca yerel ağ (LAN) adresleri için izin verilir.',
+      );
+    }
 
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 8);
     try {
       final snapshot = await localStore.exportSyncSnapshot();
       final req = await client.postUrl(uri);
+      req.followRedirects = false;
       req.headers.set('Content-Type', 'application/json; charset=utf-8');
-      req.headers.set('X-Sync-Pin', pin.trim());
+      req.headers.set('X-Sync-Pin', cleanPin);
       req.add(utf8.encode(jsonEncode(snapshot)));
 
       final resp = await req.close().timeout(const Duration(seconds: 12));
-      final body = await utf8.decodeStream(resp);
+      final body = await _readUtf8Limited(resp, LocalStore.maxSyncJsonBytes);
       if (resp.statusCode == 403) {
         throw StateError('PIN hatalı');
+      }
+      if (resp.statusCode >= 300 && resp.statusCode < 400) {
+        throw StateError('Beklenmeyen yönlendirme reddedildi');
       }
       if (resp.statusCode != 200) {
         throw StateError('Sunucu hatası (${resp.statusCode})');
       }
       final merged = jsonDecode(body);
-      if (merged is Map<String, dynamic>) {
-        await localStore.mergeSyncSnapshot(merged);
+      if (merged is Map) {
+        await localStore.mergeSyncSnapshot(Map<String, dynamic>.from(merged));
         await refreshLibrary();
       }
       return 'Senkronizasyon tamamlandı';
@@ -708,26 +859,41 @@ class PlayerController extends ChangeNotifier {
   }
 
   Future<void> importSyncJson(String rawJson) async {
-    final decoded = jsonDecode(rawJson);
-    if (decoded is! Map<String, dynamic>) {
-      throw ArgumentError('Geçersiz JSON formatı');
-    }
-    await localStore.mergeSyncSnapshot(decoded);
+    await localStore.importSyncJson(rawJson);
     await refreshLibrary();
   }
 
   /// Cross-network bidirectional sync via a private GitHub Gist (`ytm_terminal_sync.json`).
+  /// Persists [token] in the secure vault ONLY after a 2xx GitHub API response.
   Future<String> syncWithGithubGist(String token) async {
-    final tok = token.trim();
+    var tok = token.trim();
+    if (tok.isEmpty) {
+      tok = await _readGithubToken() ?? '';
+    }
     if (tok.isEmpty) {
       throw ArgumentError('GitHub Token boş olamaz');
     }
-    await localStore.setPref('github_token', tok);
-    String? gistId = await localStore.getPref('github_gist_id');
+    if (_tokenWhitespaceRegex.hasMatch(tok)) {
+      throw ArgumentError('Geçersiz GitHub Token formatı');
+    }
+
+    String? gistId = (await localStore.getPref('github_gist_id'))?.trim();
+    if (gistId != null && gistId.isNotEmpty && !_gistIdRegex.hasMatch(gistId)) {
+      await localStore.deletePref('github_gist_id');
+      gistId = null;
+    }
 
     const syncFileName = 'ytm_terminal_sync.json';
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10);
+    var tokenVerified = false;
+
+    Future<void> persistVerifiedToken() async {
+      if (tokenVerified) return;
+      tokenVerified = true;
+      await _secureVault.write(GoogleSyncService.githubTokenKey, tok);
+      await localStore.deletePref('github_token');
+    }
 
     Future<Map<String, dynamic>> ghReq(
       String method,
@@ -736,6 +902,7 @@ class PlayerController extends ChangeNotifier {
     }) async {
       final req =
           await client.openUrl(method, Uri.parse('https://api.github.com$path'));
+      req.followRedirects = false;
       req.headers.set('Accept', 'application/vnd.github+json');
       req.headers.set('Authorization', 'Bearer $tok');
       req.headers.set('User-Agent', 'YTM-Terminal-App');
@@ -744,13 +911,20 @@ class PlayerController extends ChangeNotifier {
         req.add(utf8.encode(jsonEncode(body)));
       }
       final resp = await req.close().timeout(const Duration(seconds: 15));
-      final text = await utf8.decodeStream(resp);
+      final text = await _readUtf8Limited(resp, LocalStore.maxSyncJsonBytes);
       if (resp.statusCode == 401 || resp.statusCode == 403) {
-        throw StateError('GitHub Token geçersiz veya "gist" yetkisi eksik');
+        throw const _GithubHttpException(
+          401,
+          'GitHub Token geçersiz veya "gist" yetkisi eksik',
+        );
       }
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        throw StateError('GitHub hatası (${resp.statusCode})');
+        throw _GithubHttpException(
+          resp.statusCode,
+          'GitHub hatası (${resp.statusCode})',
+        );
       }
+      await persistVerifiedToken();
       final parsed = jsonDecode(text);
       return parsed is Map<String, dynamic> ? parsed : <String, dynamic>{};
     }
@@ -762,20 +936,30 @@ class PlayerController extends ChangeNotifier {
           'GET',
           Uri.parse('https://api.github.com/gists?per_page=30'),
         );
+        req.followRedirects = false;
         req.headers.set('Accept', 'application/vnd.github+json');
         req.headers.set('Authorization', 'Bearer $tok');
         req.headers.set('User-Agent', 'YTM-Terminal-App');
         final resp = await req.close().timeout(const Duration(seconds: 15));
-        final text = await utf8.decodeStream(resp);
+        final text = await _readUtf8Limited(resp, LocalStore.maxSyncJsonBytes);
+        if (resp.statusCode == 401 || resp.statusCode == 403) {
+          throw StateError('GitHub Token geçersiz veya "gist" yetkisi eksik');
+        }
         if (resp.statusCode == 200) {
+          await persistVerifiedToken();
           final list = jsonDecode(text);
           if (list is List) {
             for (final g in list) {
               if (g is Map &&
                   g['files'] is Map &&
                   (g['files'] as Map).containsKey(syncFileName)) {
-                gistId = g['id'] as String?;
-                break;
+                final candidateId = (g['id'] is String)
+                    ? (g['id'] as String).trim()
+                    : null;
+                if (candidateId != null && _gistIdRegex.hasMatch(candidateId)) {
+                  gistId = candidateId;
+                  break;
+                }
               }
             }
           }
@@ -788,17 +972,28 @@ class PlayerController extends ChangeNotifier {
           final gistData = await ghReq('GET', '/gists/$gistId');
           final files = gistData['files'];
           if (files is Map && files[syncFileName] is Map) {
-            final content = files[syncFileName]['content'] as String?;
-            if (content != null && content.trim().isNotEmpty) {
+            final content = files[syncFileName]['content'];
+            if (content is String && content.trim().isNotEmpty) {
+              if (content.length > LocalStore.maxSyncJsonBytes ||
+                  utf8.encode(content).length > LocalStore.maxSyncJsonBytes) {
+                throw StateError('Gist içeriği izin verilen boyut sınırını aşıyor');
+              }
               final remote = jsonDecode(content);
-              if (remote is Map<String, dynamic>) {
-                await localStore.mergeSyncSnapshot(remote);
+              if (remote is Map) {
+                await localStore.mergeSyncSnapshot(
+                  Map<String, dynamic>.from(remote),
+                );
                 await refreshLibrary();
               }
             }
           }
-        } catch (_) {
-          gistId = null;
+        } on _GithubHttpException catch (e) {
+          if (e.statusCode == 404) {
+            gistId = null;
+            await localStore.deletePref('github_gist_id');
+          } else {
+            throw StateError(e.message);
+          }
         }
       }
 
@@ -815,15 +1010,30 @@ class PlayerController extends ChangeNotifier {
       };
 
       if (gistId != null && gistId.isNotEmpty) {
-        await ghReq('PATCH', '/gists/$gistId', body: payload);
+        try {
+          await ghReq('PATCH', '/gists/$gistId', body: payload);
+        } on _GithubHttpException catch (e) {
+          throw StateError(e.message);
+        }
       } else {
-        final created = await ghReq('POST', '/gists', body: payload);
-        gistId = created['id'] as String?;
+        try {
+          final created = await ghReq('POST', '/gists', body: payload);
+          final createdId = created['id'] is String
+              ? (created['id'] as String).trim()
+              : null;
+          gistId = (createdId != null && _gistIdRegex.hasMatch(createdId))
+              ? createdId
+              : null;
+        } on _GithubHttpException catch (e) {
+          throw StateError(e.message);
+        }
       }
       if (gistId != null && gistId.isNotEmpty) {
         await localStore.setPref('github_gist_id', gistId);
       }
       return 'Bulut senkronizasyonu tamamlandı';
+    } on _GithubHttpException catch (e) {
+      throw StateError(e.message);
     } finally {
       client.close(force: true);
     }
@@ -926,7 +1136,8 @@ class PlayerController extends ChangeNotifier {
       _statusMessage =
           combined.isEmpty ? 'ready — search to play' : 'recommendations ready';
     } catch (e) {
-      _statusMessage = 'offline or api error: $e';
+      _statusMessage =
+          'offline or api error: ${sanitizeErrorMessage(e, fallback: 'Bağlantı hatası')}';
     } finally {
       _isLoadingList = false;
       notifyListeners();
@@ -948,7 +1159,8 @@ class PlayerController extends ChangeNotifier {
       _searchArtists = (await artistsFuture).take(5).toList();
       _statusMessage = '${_searchResults.length} results for "$q"';
     } catch (e) {
-      _statusMessage = 'search failed: $e';
+      _statusMessage =
+          'search failed: ${sanitizeErrorMessage(e, fallback: 'Arama başarısız')}';
     } finally {
       _isLoadingList = false;
       notifyListeners();
@@ -1037,7 +1249,8 @@ class PlayerController extends ChangeNotifier {
       _statusMessage = 'playing: ${track.title}';
     } catch (e) {
       if (gen != _playGeneration || _disposed) return;
-      _statusMessage = 'playback error: $e';
+      _statusMessage =
+          'playback error: ${sanitizeErrorMessage(e, fallback: 'Ses kaynağı yüklenemedi')}';
       _isBuffering = false;
     } finally {
       if (gen == _playGeneration) {
@@ -1093,7 +1306,8 @@ class PlayerController extends ChangeNotifier {
       return;
     }
     _isBuffering = false;
-    _statusMessage = 'playback error: $err';
+    _statusMessage =
+        'playback error: ${sanitizeErrorMessage(err, fallback: 'Ses akışı kesildi')}';
     notifyListeners();
   }
 
@@ -1115,7 +1329,8 @@ class PlayerController extends ChangeNotifier {
     } catch (e) {
       if (gen != _playGeneration || _disposed) return;
       _isBuffering = false;
-      _statusMessage = 'playback error: $e';
+      _statusMessage =
+          'playback error: ${sanitizeErrorMessage(e, fallback: 'Ses kaynağı yüklenemedi')}';
     } finally {
       if (gen == _playGeneration) {
         _isLoadingSource = false;

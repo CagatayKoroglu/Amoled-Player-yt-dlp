@@ -182,6 +182,10 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   Future<String> exportSyncJson() async => '{}';
   @override
   Future<void> importSyncJson(String rawJson) async {}
+  bool savedGithubToken = false;
+
+  @override
+  Future<bool> hasSavedGithubToken() async => savedGithubToken;
   @override
   Future<String> syncWithGithubGist(String token) async =>
       'Bulut senkronizasyonu tamamlandı';
@@ -491,6 +495,100 @@ void main() {
 
       await store.unblockArtist(artistKey: blocked.artistKey);
       expect(await store.getBlockedArtists(), isEmpty);
+    });
+
+    test('mergeSyncSnapshot validates types, videoId format, and importSyncJson enforces size cap', () async {
+      await store.mergeSyncSnapshot({
+        'favorites': [
+          'not-a-map',
+          {'videoId': 'bad?id=1', 'title': 'Bad', 'artist': 'X'},
+          {
+            'videoId': 'dQw4w9WgXcQ',
+            'title': 'Valid Track',
+            'artist': 'Valid Artist',
+            'durationSeconds': 'not-an-int',
+            'sourceType': 'SONG',
+          },
+        ],
+        'followedArtists': 'not-a-list',
+        'playlists': [
+          {
+            'name': 'Safe Mix',
+            'tracks': [
+              {'videoId': '../evil', 'title': 'Nope', 'artist': 'Nope'},
+              {'videoId': 'abc123XYZ', 'title': 'OK', 'artist': 'Artist'},
+            ],
+          },
+        ],
+      });
+
+      final favs = await store.getFavorites();
+      expect(favs.length, 1);
+      expect(favs.first.videoId, 'dQw4w9WgXcQ');
+      expect(favs.first.durationSeconds, isNull);
+
+      final pls = await store.getPlaylists();
+      expect(pls.length, 1);
+      expect(pls.first.trackCount, 1);
+
+      expect(
+        () => store.importSyncJson('x' * (LocalStore.maxSyncJsonBytes + 1)),
+        throwsArgumentError,
+      );
+    });
+
+    test('deletePref removes stored preference key', () async {
+      await store.setPref('legacy_key', 'secret');
+      expect(await store.getPref('legacy_key'), 'secret');
+      await store.deletePref('legacy_key');
+      expect(await store.getPref('legacy_key'), isNull);
+    });
+  });
+
+  group('PlayerController security helpers', () {
+    test('syncWithPc rejects public http host, userInfo, and invalid PIN', () async {
+      final ctrl = PlayerController(
+        localStore: LocalStore(dbPath: inMemoryDatabasePath),
+      );
+      addTearDown(ctrl.dispose);
+
+      await expectLater(
+        () => ctrl.syncWithPc('http://evil.example:8765', '1234'),
+        throwsArgumentError,
+      );
+      await expectLater(
+        () => ctrl.syncWithPc('http://user:pass@192.168.1.10:8765', '1234'),
+        throwsArgumentError,
+      );
+      await expectLater(
+        () => ctrl.syncWithPc('http://192.168.1.10:8765', 'ab12'),
+        throwsArgumentError,
+      );
+    });
+
+    test('sanitizeErrorMessage redacts signed URLs, tokens, and local paths', () {
+      final msg = PlayerController.sanitizeErrorMessage(
+        StateError(
+          'Failed https://rr1.googlevideo.com/videoplayback?sig=secret '
+          'Bearer eyJhbGciOiJIUzI1NiJ9 ghp_supersecret123 /data/user/0/app/cache/x.apk',
+        ),
+      );
+      expect(msg, isNot(contains('googlevideo.com')));
+      expect(msg, isNot(contains('eyJhbGci')));
+      expect(msg, isNot(contains('ghp_supersecret123')));
+      expect(msg, isNot(contains('/data/user/0')));
+    });
+
+    test('migrates legacy app_prefs github_token into secure vault and deletes SQLite row', () async {
+      final store = LocalStore(dbPath: inMemoryDatabasePath);
+      final vault = InMemorySecureVault();
+      await store.setPref('github_token', 'ghp_legacytoken123');
+      final ctrl = PlayerController(localStore: store, secureVault: vault);
+      addTearDown(ctrl.dispose);
+
+      expect(await ctrl.hasSavedGithubToken(), isTrue);
+      expect(await vault.read(GoogleSyncService.githubTokenKey), 'ghp_legacytoken123');
+      expect(await store.getPref('github_token'), isNull);
     });
   });
 

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
@@ -20,8 +21,14 @@ class ProxyStreamSource {
     this.userAgent,
   });
 
+  static final RegExp _safeMimeRegex =
+      RegExp(r'^(audio|video)/[a-zA-Z0-9][a-zA-Z0-9.+-]{0,63}$');
+
   /// Returns [mimeType] without codec parameters (e.g. `audio/mp4`).
-  String get cleanMimeType => mimeType.split(';').first.trim();
+  String get cleanMimeType {
+    final base = mimeType.split(';').first.trim().toLowerCase();
+    return _safeMimeRegex.hasMatch(base) ? base : 'audio/mp4';
+  }
 
   /// Returns the User-Agent bound to this stream, falling back to client query param.
   String get effectiveUserAgent =>
@@ -48,6 +55,7 @@ typedef StreamSourceResolver = Future<ProxyStreamSource> Function(
 /// into bounded 512 KB upstream requests with the appropriate YouTube User-Agent.
 class LocalStreamProxy {
   static const int chunkSizeBytes = 512 * 1024;
+  static const int _maxRedirects = 3;
   static const String androidUserAgent =
       'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip';
   static const String webUserAgent =
@@ -81,6 +89,8 @@ class LocalStreamProxy {
   };
 
   final StreamSourceResolver _resolveSource;
+  final bool _allowInsecureLoopbackUpstream;
+  final String _sessionToken = _generateSessionToken();
   final HttpClient _httpClient = HttpClient()
     ..connectionTimeout = const Duration(seconds: 15);
 
@@ -88,7 +98,64 @@ class LocalStreamProxy {
   Future<HttpServer>? _starting;
   bool _closed = false;
 
-  LocalStreamProxy(this._resolveSource);
+  LocalStreamProxy(
+    this._resolveSource, {
+    @visibleForTesting bool allowInsecureLoopbackUpstream = false,
+  }) : _allowInsecureLoopbackUpstream = allowInsecureLoopbackUpstream;
+
+  static String _generateSessionToken() {
+    final rng = Random.secure();
+    final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
+    return base64UrlEncode(bytes).replaceAll('=', '');
+  }
+
+  static bool _constantTimeEquals(String a, String b) {
+    final aBytes = utf8.encode(a);
+    final bBytes = utf8.encode(b);
+    if (aBytes.length != bBytes.length) return false;
+    var diff = 0;
+    for (var i = 0; i < aBytes.length; i++) {
+      diff |= aBytes[i] ^ bBytes[i];
+    }
+    return diff == 0;
+  }
+
+  /// Validates that an upstream audio stream URI uses HTTPS, carries no
+  /// `userInfo`, is not a private/loopback/IP-literal host, and targets
+  /// `googlevideo.com` or `youtube.com`.
+  static bool isAllowedUpstreamUrl(Uri uri) {
+    if (uri.scheme.toLowerCase() != 'https') return false;
+    if (uri.host.isEmpty || uri.userInfo.isNotEmpty) return false;
+    final host = uri.host.toLowerCase().replaceAll(RegExp(r'\.+$'), '');
+    if (host.isEmpty || host == 'localhost' || host.endsWith('.local')) {
+      return false;
+    }
+    final bareHost = (host.startsWith('[') && host.endsWith(']'))
+        ? host.substring(1, host.length - 1)
+        : host;
+    if (InternetAddress.tryParse(bareHost) != null) return false;
+    return host == 'googlevideo.com' ||
+        host.endsWith('.googlevideo.com') ||
+        host == 'youtube.com' ||
+        host.endsWith('.youtube.com');
+  }
+
+  bool _isAllowedForProxy(Uri uri) {
+    if (isAllowedUpstreamUrl(uri)) return true;
+    if (_allowInsecureLoopbackUpstream &&
+        uri.scheme.toLowerCase() == 'http' &&
+        uri.userInfo.isEmpty &&
+        (uri.host == '127.0.0.1' || uri.host == 'localhost')) {
+      return true;
+    }
+    return false;
+  }
+
+  bool _isAllowedHostHeader(String? hostHeader, int port) {
+    if (hostHeader == null) return false;
+    final normalized = hostHeader.trim().toLowerCase();
+    return normalized == '127.0.0.1:$port' || normalized == 'localhost:$port';
+  }
 
   /// Returns the User-Agent header matching [uri]'s YouTube client type.
   static String userAgentForUri(Uri uri) {
@@ -153,6 +220,9 @@ class LocalStreamProxy {
 
   /// Builds the local proxy URL for [videoId].
   Future<Uri> uriFor(String videoId, {bool lowDataMode = false}) async {
+    if (!StreamService.isValidVideoId(videoId)) {
+      throw ArgumentError('Invalid videoId format');
+    }
     final port = await ensureStarted();
     return Uri(
       scheme: 'http',
@@ -162,13 +232,26 @@ class LocalStreamProxy {
       queryParameters: <String, String>{
         'id': videoId,
         'low': lowDataMode ? '1' : '0',
+        't': _sessionToken,
       },
     );
   }
 
   Future<void> _handleRequest(HttpRequest request) async {
     final response = request.response;
+    response.headers.set('X-Content-Type-Options', 'nosniff');
     try {
+      final serverPort = _server?.port;
+      if (serverPort == null ||
+          !_isAllowedHostHeader(
+            request.headers.value(HttpHeaders.hostHeader),
+            serverPort,
+          )) {
+        response.statusCode = HttpStatus.forbidden;
+        await response.close();
+        return;
+      }
+
       if (request.method != 'GET' && request.method != 'HEAD') {
         response.statusCode = HttpStatus.methodNotAllowed;
         await response.close();
@@ -181,16 +264,24 @@ class LocalStreamProxy {
         return;
       }
 
-      final videoId = request.uri.queryParameters['id'];
-      if (videoId == null || videoId.isEmpty) {
-        response.statusCode = HttpStatus.badRequest;
+      final token = request.uri.queryParameters['t'] ?? '';
+      if (token.isEmpty || !_constantTimeEquals(token, _sessionToken)) {
+        response.statusCode = HttpStatus.forbidden;
         await response.close();
         return;
       }
 
+      final videoId = request.uri.queryParameters['id'];
+      if (!StreamService.isValidVideoId(videoId)) {
+        response.statusCode = HttpStatus.badRequest;
+        await response.close();
+        return;
+      }
+      final validVideoId = videoId!;
+
       final lowDataMode = request.uri.queryParameters['low'] == '1';
       var source = await _resolveSource(
-        videoId,
+        validVideoId,
         lowDataMode: lowDataMode,
         forceRefresh: false,
       );
@@ -239,7 +330,7 @@ class LocalStreamProxy {
         refreshed = true;
         await firstChunk.drainQuietly();
         source = await _resolveSource(
-          videoId,
+          validVideoId,
           lowDataMode: lowDataMode,
           forceRefresh: true,
         );
@@ -304,7 +395,7 @@ class LocalStreamProxy {
           refreshed = true;
           await chunkResult.drainQuietly();
           source = await _resolveSource(
-            videoId,
+            validVideoId,
             lowDataMode: lowDataMode,
             forceRefresh: true,
           );
@@ -344,23 +435,46 @@ class LocalStreamProxy {
     int end,
   ) async {
     final url = source.url;
-    final useRangeHdr = usesRangeHeader(url);
-    final Uri requestUri;
-    if (useRangeHdr) {
-      requestUri = url;
-    } else {
-      final qp = Map<String, String>.from(url.queryParameters)
-        ..['range'] = '$start-$end';
-      requestUri = url.replace(queryParameters: qp);
+    if (!_isAllowedForProxy(url)) {
+      throw StateError('Upstream stream URL rejected by security policy');
     }
 
-    final req = await _httpClient.getUrl(requestUri);
-    req.headers.set(HttpHeaders.userAgentHeader, source.effectiveUserAgent);
-    if (useRangeHdr) {
-      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
+    final useRangeHdr = usesRangeHeader(url);
+    var currentUri = useRangeHdr
+        ? url
+        : url.replace(
+            queryParameters: Map<String, String>.from(url.queryParameters)
+              ..['range'] = '$start-$end',
+          );
+
+    for (var redirects = 0; redirects <= _maxRedirects; redirects++) {
+      if (!_isAllowedForProxy(currentUri)) {
+        throw StateError('Upstream redirect URL rejected by security policy');
+      }
+      final req = await _httpClient.getUrl(currentUri);
+      req.followRedirects = false;
+      req.headers.set(HttpHeaders.userAgentHeader, source.effectiveUserAgent);
+      if (useRangeHdr) {
+        req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
+      }
+      final resp = await req.close();
+      final status = resp.statusCode;
+      if (status == HttpStatus.movedPermanently ||
+          status == HttpStatus.found ||
+          status == HttpStatus.seeOther ||
+          status == HttpStatus.temporaryRedirect ||
+          status == HttpStatus.permanentRedirect) {
+        final location = resp.headers.value(HttpHeaders.locationHeader);
+        await resp.drain<void>();
+        if (location == null || location.isEmpty || redirects == _maxRedirects) {
+          throw StateError('Invalid or excessive upstream redirects');
+        }
+        currentUri = currentUri.resolve(location);
+        continue;
+      }
+      return _UpstreamChunk(resp);
     }
-    final resp = await req.close();
-    return _UpstreamChunk(resp);
+    throw StateError('Upstream redirect limit exceeded');
   }
 
   Future<bool> _pipeChunk(
@@ -484,6 +598,12 @@ class _InnerTubeClientProfile {
 /// (`VISIONOS`, `ANDROID_VR`, last-resort `IOS`), and verifies 2-offset stream reachability.
 class InnerTubePlayerExtractor {
   static const Duration _visitorTtl = Duration(minutes: 30);
+  static final RegExp _visitorDataRegex =
+      RegExp(r'^[A-Za-z0-9_\-%+=.]{8,512}$');
+  static final RegExp _audioMimeRegex =
+      RegExp(r'^audio/[a-zA-Z0-9][a-zA-Z0-9.+-]{0,63}$');
+  static final RegExp _mediaMimeRegex =
+      RegExp(r'^(audio|video)/[a-zA-Z0-9][a-zA-Z0-9.+-]{0,63}$');
 
   static const List<_InnerTubeClientProfile> _clients = <_InnerTubeClientProfile>[
     _InnerTubeClientProfile(
@@ -643,13 +763,16 @@ class InnerTubePlayerExtractor {
           ? (decoded[0] as List)[2]
           : decoded;
       final found = _findVisitorString(target);
-      if (found != null && found.isNotEmpty) {
+      if (found != null && _visitorDataRegex.hasMatch(found)) {
         return found;
       }
     } catch (_) {}
 
-    final match = RegExp(r'(Cg[ts][A-Za-z0-9_\-%]+)').firstMatch(raw);
-    return match?.group(1);
+    final match = RegExp(r'(Cg[ts][A-Za-z0-9_\-%+=.]{5,509})').firstMatch(raw);
+    final candidate = match?.group(1);
+    return (candidate != null && _visitorDataRegex.hasMatch(candidate))
+        ? candidate
+        : null;
   }
 
   static String? _findVisitorString(dynamic node) {
@@ -673,10 +796,16 @@ class InnerTubePlayerExtractor {
     required bool lowDataMode,
     bool forceRefreshVisitor = false,
   }) async {
+    if (!StreamService.isValidVideoId(videoId)) {
+      throw ArgumentError('Invalid videoId format');
+    }
     var visitorData = '';
     try {
       visitorData = await fetchVisitorData(forceRefresh: forceRefreshVisitor);
     } catch (_) {}
+    if (!_visitorDataRegex.hasMatch(visitorData)) {
+      visitorData = '';
+    }
 
     var resolved = await _tryClients(
       videoId,
@@ -780,9 +909,19 @@ class InnerTubePlayerExtractor {
       for (final item in adaptive) {
         if (item is Map &&
             item['mimeType'] is String &&
-            (item['mimeType'] as String).startsWith('audio/') &&
             item['url'] is String &&
             (item['url'] as String).isNotEmpty) {
+          final baseMime = (item['mimeType'] as String)
+              .split(';')
+              .first
+              .trim()
+              .toLowerCase();
+          if (!_audioMimeRegex.hasMatch(baseMime)) continue;
+          final parsedUri = Uri.tryParse(item['url'] as String);
+          if (parsedUri == null ||
+              !LocalStreamProxy.isAllowedUpstreamUrl(parsedUri)) {
+            continue;
+          }
           final clen = int.tryParse(item['contentLength']?.toString() ?? '') ?? 0;
           if (clen > 0) {
             rawFormats.add(item);
@@ -796,6 +935,17 @@ class InnerTubePlayerExtractor {
         if (item is Map &&
             item['url'] is String &&
             (item['url'] as String).isNotEmpty) {
+          final baseMime = (item['mimeType'] as String? ?? 'audio/mp4')
+              .split(';')
+              .first
+              .trim()
+              .toLowerCase();
+          if (!_mediaMimeRegex.hasMatch(baseMime)) continue;
+          final parsedUri = Uri.tryParse(item['url'] as String);
+          if (parsedUri == null ||
+              !LocalStreamProxy.isAllowedUpstreamUrl(parsedUri)) {
+            continue;
+          }
           final clen = int.tryParse(item['contentLength']?.toString() ?? '') ?? 0;
           if (clen > 0) {
             rawFormats.add(item);
@@ -829,11 +979,14 @@ class InnerTubePlayerExtractor {
     final ordered = <Map<dynamic, dynamic>>[...mp4, ...other];
     return ordered.map((f) {
       final rawMime = (f['mimeType'] as String? ?? 'audio/mp4');
+      final baseMime = rawMime.split(';').first.trim().toLowerCase();
+      final safeMime =
+          _mediaMimeRegex.hasMatch(baseMime) ? baseMime : 'audio/mp4';
       final clen = int.parse(f['contentLength'].toString());
       return ProxyStreamSource(
         url: Uri.parse(f['url'] as String),
         totalBytes: clen,
-        mimeType: rawMime.split(';').first.trim(),
+        mimeType: safeMime,
         userAgent: userAgent,
       );
     }).toList();
@@ -842,6 +995,9 @@ class InnerTubePlayerExtractor {
   static const int _secondProbeOffset = 524288;
 
   Future<bool> _probeRange(ProxyStreamSource source, int start, int end) async {
+    if (!LocalStreamProxy.isAllowedUpstreamUrl(source.url)) {
+      return false;
+    }
     try {
       final req = http.Request('GET', source.url)
         ..headers[HttpHeaders.userAgentHeader] = source.effectiveUserAgent
@@ -889,7 +1045,15 @@ class StreamService {
   final Map<String, _CachedStream> _cache = {};
   late final LocalStreamProxy _proxy = LocalStreamProxy(_resolveProxySource);
 
+  static final RegExp videoIdRegex = RegExp(r'^[A-Za-z0-9_-]{6,32}$');
+  static const int maxCacheEntries = 50;
   static const Duration _cacheTtl = Duration(minutes: 20);
+
+  static bool isValidVideoId(String? videoId) =>
+      videoId != null && videoIdRegex.hasMatch(videoId);
+
+  @visibleForTesting
+  int get debugCacheSize => _cache.length;
 
   StreamService({InnerTubePlayerExtractor? innerTube})
       : _innerTube = innerTube ?? InnerTubePlayerExtractor();
@@ -933,6 +1097,9 @@ class StreamService {
     required bool lowDataMode,
     bool forceRefresh = false,
   }) async {
+    if (!isValidVideoId(videoId)) {
+      throw ArgumentError('Invalid videoId format');
+    }
     if (forceRefresh) {
       _cache.remove(videoId);
     } else {
@@ -940,6 +1107,9 @@ class StreamService {
       if (cached != null &&
           cached.lowDataMode == lowDataMode &&
           DateTime.now().difference(cached.fetchedAt) < _cacheTtl) {
+        // Refresh insertion order for LRU eviction.
+        _cache.remove(videoId);
+        _cache[videoId] = cached;
         return cached.sources;
       }
     }
@@ -957,11 +1127,15 @@ class StreamService {
       sources = await _extractWithExplode(videoId, lowDataMode: lowDataMode);
     }
 
+    _cache.remove(videoId);
     _cache[videoId] = _CachedStream(
       sources: sources,
       lowDataMode: lowDataMode,
       fetchedAt: DateTime.now(),
     );
+    while (_cache.length > maxCacheEntries) {
+      _cache.remove(_cache.keys.first);
+    }
     return sources;
   }
 
@@ -1015,7 +1189,8 @@ class StreamService {
       ];
     }
 
-    return ordered
+    final results = ordered
+        .where((s) => LocalStreamProxy.isAllowedUpstreamUrl(s.url))
         .map(
           (s) => ProxyStreamSource(
             url: s.url,
@@ -1025,6 +1200,10 @@ class StreamService {
           ),
         )
         .toList();
+    if (results.isEmpty) {
+      throw StateError('No allowed HTTPS stream available for $videoId');
+    }
+    return results;
   }
 
   /// Returns an ordered list of resolved [ProxyStreamSource] candidates for [videoId].
@@ -1102,6 +1281,9 @@ class _StreamCheckHttpClient extends YoutubeHttpClient {
       probeUri = url.replace(queryParameters: qp);
     }
 
+    if (!LocalStreamProxy.isAllowedUpstreamUrl(probeUri)) {
+      return resp;
+    }
     final probeHeaders = <String, String>{
       ...?headers,
       HttpHeaders.userAgentHeader: LocalStreamProxy.userAgentForUri(url),

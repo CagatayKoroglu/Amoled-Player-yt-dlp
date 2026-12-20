@@ -15,6 +15,15 @@ Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouT
 - **Güvenli Google Eşitleme:** Yalnızca `drive.appdata`, OAuth 2.0 PKCE (`S256`), Android Keystore AES-256-GCM / Windows DPAPI ve isteğe bağlı E2E parola şifrelemesi.
 - **Tek Dokunuşla Güncelleme:** Açılışta sessiz kontrol, ABI seçimi, SHA-256 doğrulama ([GUNCELLEME_REHBERI.md](GUNCELLEME_REHBERI.md)).
 
-## Derleme
+## Güvenlik
+Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamalar için [SECURITY.md](SECURITY.md) dosyasına bakın.
+- **OAuth & Kasa:** Yalnızca `drive.appdata` kapsamı, OAuth 2.0 PKCE (`S256`), CSRF `state` doğrulaması, Android Keystore (`AES-256-GCM`, `allowBackup="false"`) ve Windows DPAPI.
+- **Şifreleme & Doğrulama:** İsteğe bağlı E2E şifreleme (`PBKDF2-HMAC-SHA256` + `HMAC-SHA256-CTR` + Encrypt-then-MAC, downgrade korumalı) ve GitHub Releases için fail-closed SHA-256 güncelleme doğrulaması.
+- **Yerel Ağ Uyarısı:** LAN eşitleme ve yerel HTTP APK sunucusu (`python -m http.server`) şifresizdir; yalnızca güvenilir ağlarda kullanıp işlem bitince durdurun.
+
+## Derleme ve Testler
 - **Android:** `flutter build apk --release --split-per-abi`
-- **Windows Taşınabilir:** `cd windows_tui && python build_portable.py`
+- **Windows Taşınabilir:** `cd windows_tui; python build_portable.py` (çıktı: `dist_portable\YTM_Terminal.exe` + `SHA256SUMS.txt`)
+- **Testler & Analiz:**
+  - Flutter: `flutter analyze` ve `flutter test` (`track_test.dart`, `stream_proxy_test.dart`, `google_sync_test.dart`, `update_service_test.dart`, `app_test.dart`)
+  - Windows: `cd windows_tui; python -m unittest test_backend.py -v`

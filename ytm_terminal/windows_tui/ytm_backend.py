@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from contextlib import closing
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,12 +28,45 @@ import requests
 from ytmusicapi import YTMusic
 
 from google_sync import (
+    DpapiSecureVault,
     GoogleSyncResult,
     GoogleSyncService,
     GoogleSyncStatus,
+    InMemorySecureVault,
+    SecureVault,
 )
 
 APP_VERSION = "1.3.1"
+
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_GIST_ID_RE = re.compile(r"^[a-fA-F0-9]+$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_GITHUB_UPDATE_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+_MAX_UPDATE_BYTES = 200 * 1024 * 1024
+_MAX_UPDATE_REDIRECTS = 5
+_MAX_GIST_BYTES = 5 * 1024 * 1024
+_MAX_LAN_BODY_BYTES = 2 * 1024 * 1024
+_LAN_MAX_CONCURRENT = 4
+_LAN_SOCKET_TIMEOUT = 10
+_LAN_MAX_PIN_ATTEMPTS = 5
+_LAN_LOCKOUT_SECONDS = 60.0
+_MAX_SYNC_FAVORITES = 5000
+_MAX_SYNC_ARTISTS = 2000
+_MAX_SYNC_BLOCKED = 2000
+_MAX_SYNC_PLAYLISTS = 500
+_MAX_SYNC_PLAYLIST_TRACKS = 2000
+_K_GITHUB_TOKEN = "github_token"
+
+
+def is_valid_video_id(video_id: object) -> bool:
+    return isinstance(video_id, str) and bool(VIDEO_ID_RE.match(video_id))
 
 DISCOVER_GENRES: tuple[str, ...] = (
     "Tümü",
@@ -243,6 +278,13 @@ class LocalStore:
             conn.execute(
                 "INSERT OR REPLACE INTO app_prefs (key, value) VALUES (?, ?)",
                 (key, value),
+            )
+
+    def delete_pref(self, key: str) -> None:
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                "DELETE FROM app_prefs WHERE key = ?",
+                (key,),
             )
 
     def get_favorites(self) -> list[Track]:
@@ -506,99 +548,147 @@ class LocalStore:
             "playlists": playlists,
         }
 
+    @staticmethod
+    def _clean_sync_str(value: object, max_len: int) -> str | None:
+        if not isinstance(value, str):
+            return None
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > max_len:
+            return None
+        return cleaned
+
+    @staticmethod
+    def _clean_sync_duration(value: object) -> int | None:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int) and 0 <= value <= 604800:
+            return value
+        return None
+
     def merge_sync_snapshot(self, data: dict) -> None:
+        if not isinstance(data, dict):
+            raise ValueError("Geçersiz senkronizasyon verisi.")
         now = int(time.time())
+        raw_favs = data.get("favorites")
+        raw_artists = data.get("followedArtists")
+        raw_blocked = data.get("blockedArtists")
+        raw_playlists = data.get("playlists")
+
         with self._lock, closing(self._connect()) as conn, conn:
-            for item in data.get("favorites") or []:
-                vid = item.get("videoId")
-                title = item.get("title")
-                artist = item.get("artist")
-                if not vid or not title or not artist:
-                    continue
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO favorites
-                    (video_id, title, artist, duration_seconds, source_type, added_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        vid,
-                        title,
-                        artist,
-                        item.get("durationSeconds"),
-                        item.get("sourceType") or "SONG",
-                        now,
-                    ),
-                )
-
-            for art in data.get("followedArtists") or []:
-                aid = art.get("artistId")
-                name = (art.get("name") or "").strip()
-                if not aid or not name:
-                    continue
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO followed_artists (artist_id, name, followed_at)
-                    VALUES (?, ?, ?)
-                    """,
-                    (aid, name, now),
-                )
-
-            for b in data.get("blockedArtists") or []:
-                if not isinstance(b, dict):
-                    continue
-                bname = (b.get("name") or "").strip()
-                if not bname:
-                    continue
-                baid = (b.get("artistId") or "").strip() or None
-                bkey = (b.get("artistKey") or "").strip() or self._blocked_key(baid, bname)
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO blocked_artists (artist_key, artist_id, name, blocked_at)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (bkey, baid, bname, now),
-                )
-
-            for pl in data.get("playlists") or []:
-                pl_name = (pl.get("name") or "").strip()
-                if not pl_name:
-                    continue
-                row = conn.execute(
-                    "SELECT id FROM playlists WHERE LOWER(name) = LOWER(?) LIMIT 1",
-                    (pl_name,),
-                ).fetchone()
-                if row:
-                    pid = int(row[0])
-                else:
-                    cur = conn.execute(
-                        "INSERT INTO playlists (name, created_at) VALUES (?, ?)",
-                        (pl_name, now),
-                    )
-                    pid = int(cur.lastrowid)
-
-                for t in pl.get("tracks") or []:
-                    vid = t.get("videoId")
-                    title = t.get("title")
-                    artist = t.get("artist")
-                    if not vid or not title or not artist:
+            if isinstance(raw_favs, list):
+                for item in raw_favs[:_MAX_SYNC_FAVORITES]:
+                    if not isinstance(item, dict):
                         continue
+                    vid = item.get("videoId")
+                    if not is_valid_video_id(vid):
+                        continue
+                    title = self._clean_sync_str(item.get("title"), 300)
+                    artist = self._clean_sync_str(item.get("artist"), 200)
+                    if not title or not artist:
+                        continue
+                    source_type = self._clean_sync_str(item.get("sourceType"), 32) or "SONG"
                     conn.execute(
                         """
-                        INSERT OR IGNORE INTO playlist_tracks
-                        (playlist_id, video_id, title, artist, duration_seconds, source_type, added_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        INSERT OR IGNORE INTO favorites
+                        (video_id, title, artist, duration_seconds, source_type, added_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            pid,
                             vid,
                             title,
                             artist,
-                            t.get("durationSeconds"),
-                            t.get("sourceType") or "SONG",
+                            self._clean_sync_duration(item.get("durationSeconds")),
+                            source_type,
                             now,
                         ),
                     )
+
+            if isinstance(raw_artists, list):
+                for art in raw_artists[:_MAX_SYNC_ARTISTS]:
+                    if not isinstance(art, dict):
+                        continue
+                    aid = self._clean_sync_str(art.get("artistId"), 128)
+                    name = self._clean_sync_str(art.get("name"), 200)
+                    if not aid or not name:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO followed_artists (artist_id, name, followed_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (aid, name, now),
+                    )
+
+            if isinstance(raw_blocked, list):
+                for b in raw_blocked[:_MAX_SYNC_BLOCKED]:
+                    if not isinstance(b, dict):
+                        continue
+                    bname = self._clean_sync_str(b.get("name"), 200)
+                    if not bname:
+                        continue
+                    baid = self._clean_sync_str(b.get("artistId"), 128)
+                    bkey = (
+                        self._clean_sync_str(b.get("artistKey"), 256)
+                        or self._blocked_key(baid, bname)
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO blocked_artists (artist_key, artist_id, name, blocked_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (bkey, baid, bname, now),
+                    )
+
+            if isinstance(raw_playlists, list):
+                for pl in raw_playlists[:_MAX_SYNC_PLAYLISTS]:
+                    if not isinstance(pl, dict):
+                        continue
+                    pl_name = self._clean_sync_str(pl.get("name"), 200)
+                    if not pl_name:
+                        continue
+                    row = conn.execute(
+                        "SELECT id FROM playlists WHERE LOWER(name) = LOWER(?) LIMIT 1",
+                        (pl_name,),
+                    ).fetchone()
+                    if row:
+                        pid = int(row[0])
+                    else:
+                        cur = conn.execute(
+                            "INSERT INTO playlists (name, created_at) VALUES (?, ?)",
+                            (pl_name, now),
+                        )
+                        pid = int(cur.lastrowid)
+
+                    raw_tracks = pl.get("tracks")
+                    if not isinstance(raw_tracks, list):
+                        continue
+                    for t in raw_tracks[:_MAX_SYNC_PLAYLIST_TRACKS]:
+                        if not isinstance(t, dict):
+                            continue
+                        vid = t.get("videoId")
+                        if not is_valid_video_id(vid):
+                            continue
+                        title = self._clean_sync_str(t.get("title"), 300)
+                        artist = self._clean_sync_str(t.get("artist"), 200)
+                        if not title or not artist:
+                            continue
+                        source_type = self._clean_sync_str(t.get("sourceType"), 32) or "SONG"
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO playlist_tracks
+                            (playlist_id, video_id, title, artist, duration_seconds, source_type, added_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                pid,
+                                vid,
+                                title,
+                                artist,
+                                self._clean_sync_duration(t.get("durationSeconds")),
+                                source_type,
+                                now,
+                            ),
+                        )
 
     def is_favorite(self, video_id: str) -> bool:
         with self._lock, closing(self._connect()) as conn:
@@ -1136,6 +1226,8 @@ class YtmBackend:
         return {"latest": latest, "popular": popular, "all": all_tracks}
 
     def resolve_audio_url(self, video_id: str, low_data: bool = False) -> str:
+        if not is_valid_video_id(video_id):
+            raise ValueError(f"Geçersiz video kimliği: {video_id!r}")
         key = (video_id, low_data)
         with self._cache_lock:
             cached = self._url_cache.get(key)
@@ -1234,6 +1326,11 @@ class AudioPlayerProcess:
             return max(0, int(self._start_offset + (time.monotonic() - self._started_at)))
 
     def play_url(self, url: str, start_seconds: float = 0.0) -> None:
+        parsed = urllib.parse.urlparse(url.strip())
+        if parsed.scheme.lower() not in ("https", "http") or not parsed.netloc:
+            raise ValueError("Yalnızca geçerli http/https ses akışları oynatılabilir.")
+        clean_url = url.strip()
+
         ffplay = find_ffplay()
         if not ffplay:
             raise RuntimeError("ffplay.exe not found in app folder or PATH")
@@ -1242,7 +1339,7 @@ class AudioPlayerProcess:
             self._stop_proc_locked()
             self._generation += 1
             gen = self._generation
-            self._url = url
+            self._url = clean_url
             self._start_offset = max(0.0, start_seconds)
             self._started_at = time.monotonic()
             self._paused = False
@@ -1254,9 +1351,12 @@ class AudioPlayerProcess:
                 "-autoexit",
                 "-loglevel",
                 "quiet",
+                "-protocol_whitelist",
+                "file,http,https,tcp,tls,crypto",
                 "-ss",
                 f"{self._start_offset:.1f}",
-                url,
+                "-i",
+                clean_url,
             ]
             creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             self._proc = subprocess.Popen(
@@ -1336,6 +1436,10 @@ def get_local_lan_ip() -> str:
 class LanSyncServer:
     """Lightweight local-network HTTP server for phone <-> PC library sync."""
 
+    @staticmethod
+    def _generate_pin() -> str:
+        return f"{secrets.randbelow(900000) + 100000}"
+
     def __init__(
         self,
         store: LocalStore,
@@ -1344,50 +1448,129 @@ class LanSyncServer:
     ) -> None:
         self.store = store
         self.on_synced = on_synced
-        self.pin = f"{secrets.randbelow(9000) + 1000}"
+        self.pin = self._generate_pin()
         self.port = port
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._auth_lock = threading.Lock()
+        self._failed_attempts: int = 0
+        self._lockout_until: float = 0.0
+        self._req_sem = threading.Semaphore(_LAN_MAX_CONCURRENT)
+
+    @property
+    def is_running(self) -> bool:
+        return self._server is not None
+
+    def start_lan_server(self) -> None:
+        self.start()
+
+    def stop_lan_server(self) -> None:
+        self.stop()
+
+    def _rotate_pin_locked(self) -> str:
+        self.pin = self._generate_pin()
+        return self.pin
 
     def start(self) -> None:
         if self._server is not None:
             return
+        lan = self
         store = self.store
-        pin = self.pin
         on_synced = self.on_synced
 
         class SyncHandler(BaseHTTPRequestHandler):
+            timeout = _LAN_SOCKET_TIMEOUT
+
             def log_message(self, format: str, *args) -> None:
                 return
 
-            def do_GET(self) -> None:
-                if self.path == "/ping":
-                    body = json.dumps({"ok": True}).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
+            def _send_bytes(
+                self,
+                status: int,
+                body: bytes = b"",
+                content_type: str = "application/json; charset=utf-8",
+                extra_headers: dict[str, str] | None = None,
+            ) -> None:
+                self.send_response(status)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
+                if body:
+                    self.send_header("Content-Type", content_type)
                     self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                self.send_response(404)
+                else:
+                    self.send_header("Content-Length", "0")
                 self.end_headers()
+                if body:
+                    self.wfile.write(body)
 
-            def do_POST(self) -> None:
-                if self.path != "/sync":
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                provided = (self.headers.get("X-Sync-Pin") or "").strip()
-                if not hmac.compare_digest(provided, pin):
-                    self.send_response(403)
-                    self.end_headers()
-                    self.wfile.write(b'{"error":"invalid_pin"}')
+            def do_GET(self) -> None:
+                if not lan._req_sem.acquire(blocking=False):
+                    self._send_bytes(503, b'{"error":"busy"}')
                     return
                 try:
-                    length = int(self.headers.get("Content-Length") or "0")
-                    if length > 10 * 1024 * 1024:
-                        self.send_response(413)
-                        self.end_headers()
+                    if self.path == "/ping":
+                        body = json.dumps({"ok": True}).encode("utf-8")
+                        self._send_bytes(200, body, content_type="application/json")
+                        return
+                    self._send_bytes(404)
+                finally:
+                    lan._req_sem.release()
+
+            def do_POST(self) -> None:
+                if not lan._req_sem.acquire(blocking=False):
+                    self._send_bytes(503, b'{"error":"busy"}')
+                    return
+                try:
+                    if self.path != "/sync":
+                        self._send_bytes(404)
+                        return
+
+                    now = time.monotonic()
+                    with lan._auth_lock:
+                        if now < lan._lockout_until:
+                            retry_after = max(1, int(lan._lockout_until - now))
+                            self._send_bytes(
+                                429,
+                                b'{"error":"too_many_attempts"}',
+                                extra_headers={"Retry-After": str(retry_after)},
+                            )
+                            return
+                        current_pin = lan.pin
+
+                    provided = (self.headers.get("X-Sync-Pin") or "").strip()
+                    if not provided or not hmac.compare_digest(provided, current_pin):
+                        with lan._auth_lock:
+                            lan._failed_attempts += 1
+                            if lan._failed_attempts >= _LAN_MAX_PIN_ATTEMPTS:
+                                lan._failed_attempts = 0
+                                lan._lockout_until = time.monotonic() + _LAN_LOCKOUT_SECONDS
+                                lan._rotate_pin_locked()
+                                self._send_bytes(
+                                    429,
+                                    b'{"error":"too_many_attempts"}',
+                                    extra_headers={"Retry-After": str(int(_LAN_LOCKOUT_SECONDS))},
+                                )
+                                return
+                        self._send_bytes(403, b'{"error":"invalid_pin"}')
+                        return
+
+                    with lan._auth_lock:
+                        lan._failed_attempts = 0
+
+                    raw_cl = self.headers.get("Content-Length")
+                    try:
+                        length = int(raw_cl) if raw_cl is not None else 0
+                    except ValueError:
+                        self._send_bytes(400, b'{"error":"invalid_content_length"}')
+                        return
+                    if length < 0:
+                        self._send_bytes(400, b'{"error":"invalid_content_length"}')
+                        return
+                    if length > _MAX_LAN_BODY_BYTES:
+                        self._send_bytes(413, b'{"error":"payload_too_large"}')
                         return
                     raw = self.rfile.read(length) if length > 0 else b"{}"
                     payload = json.loads(raw.decode("utf-8"))
@@ -1397,19 +1580,18 @@ class LanSyncServer:
                     merged = json.dumps(store.export_sync_snapshot()).encode("utf-8")
                     if on_synced:
                         on_synced()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Content-Length", str(len(merged)))
-                    self.end_headers()
-                    self.wfile.write(merged)
+                    self._send_bytes(200, merged)
                 except Exception:
-                    self.send_response(400)
-                    self.end_headers()
+                    self._send_bytes(400, b'{"error":"bad_request"}')
+                finally:
+                    lan._req_sem.release()
 
         try:
             self._server = ThreadingHTTPServer(("0.0.0.0", self.port), SyncHandler)
         except OSError:
             self._server = ThreadingHTTPServer(("0.0.0.0", 0), SyncHandler)
+        self._server.daemon_threads = True
+        self._server.timeout = _LAN_SOCKET_TIMEOUT
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(
             target=self._server.serve_forever, daemon=True
@@ -1421,16 +1603,98 @@ class LanSyncServer:
             self._server.shutdown()
             self._server.server_close()
             self._server = None
+            self._thread = None
 
 
-def sync_with_github_gist(store: LocalStore, token: str) -> str:
+_DEFAULT_SECRETS_VAULT: SecureVault | None = None
+_SECRETS_VAULT_LOCK = threading.Lock()
+
+
+def _get_secrets_vault(vault: SecureVault | None = None) -> SecureVault:
+    global _DEFAULT_SECRETS_VAULT
+    if vault is not None:
+        return vault
+    with _SECRETS_VAULT_LOCK:
+        if _DEFAULT_SECRETS_VAULT is None:
+            if os.name == "nt":
+                data_dir = _app_base_dir() / "data"
+                data_dir.mkdir(parents=True, exist_ok=True)
+                _DEFAULT_SECRETS_VAULT = DpapiSecureVault(
+                    vault_path=data_dir / "app_secrets.dpapi"
+                )
+            else:
+                _DEFAULT_SECRETS_VAULT = InMemorySecureVault()
+        return _DEFAULT_SECRETS_VAULT
+
+
+def save_github_token(
+    token: str,
+    store: LocalStore | None = None,
+    vault: SecureVault | None = None,
+) -> None:
+    tok = token.strip()
+    if not tok:
+        raise ValueError("GitHub Token boş olamaz")
+    v = _get_secrets_vault(vault)
+    v.write(_K_GITHUB_TOKEN, tok)
+    if store is not None:
+        store.delete_pref(_K_GITHUB_TOKEN)
+
+
+def get_github_token(
+    store: LocalStore | None = None,
+    vault: SecureVault | None = None,
+) -> str | None:
+    v = _get_secrets_vault(vault)
+    tok = v.read(_K_GITHUB_TOKEN)
+    if tok:
+        if store is not None and store.get_pref(_K_GITHUB_TOKEN) is not None:
+            store.delete_pref(_K_GITHUB_TOKEN)
+        return tok
+    if store is not None:
+        legacy = store.get_pref(_K_GITHUB_TOKEN)
+        if legacy and legacy.strip():
+            clean = legacy.strip()
+            v.write(_K_GITHUB_TOKEN, clean)
+            store.delete_pref(_K_GITHUB_TOKEN)
+            return clean
+        if legacy is not None:
+            store.delete_pref(_K_GITHUB_TOKEN)
+    return None
+
+
+def has_github_token(
+    store: LocalStore | None = None,
+    vault: SecureVault | None = None,
+) -> bool:
+    return bool(get_github_token(store=store, vault=vault))
+
+
+def _validate_gist_id(gist_id: object) -> str | None:
+    if not isinstance(gist_id, str):
+        return None
+    cleaned = gist_id.strip()
+    if not cleaned or not _GIST_ID_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+def sync_with_github_gist(
+    store: LocalStore,
+    token: str,
+    vault: SecureVault | None = None,
+) -> str:
     """Bidirectional cross-network sync using a private GitHub Gist."""
     tok = token.strip()
     if not tok:
         raise ValueError("GitHub Token boş olamaz")
 
-    store.set_pref("github_token", tok)
-    gist_id = store.get_pref("github_gist_id")
+    save_github_token(tok, store=store, vault=vault)
+    raw_gist_id = store.get_pref("github_gist_id")
+    gist_id = _validate_gist_id(raw_gist_id)
+    if raw_gist_id and not gist_id:
+        store.delete_pref("github_gist_id")
+
     sync_file = "ytm_terminal_sync.json"
     headers = {
         "Accept": "application/vnd.github+json",
@@ -1447,10 +1711,16 @@ def sync_with_github_gist(store: LocalStore, token: str) -> str:
         if r.status_code in (401, 403):
             raise RuntimeError("GitHub Token geçersiz veya 'gist' yetkisi eksik")
         if r.ok:
-            for g in r.json():
-                if isinstance(g, dict) and sync_file in (g.get("files") or {}):
-                    gist_id = g.get("id")
-                    break
+            if len(r.text.encode("utf-8")) > _MAX_GIST_BYTES:
+                raise RuntimeError("GitHub yanıtı boyut sınırını aşıyor.")
+            gists_data = r.json()
+            if isinstance(gists_data, list):
+                for g in gists_data:
+                    if isinstance(g, dict) and isinstance(g.get("files"), dict) and sync_file in g["files"]:
+                        cand = _validate_gist_id(g.get("id"))
+                        if cand:
+                            gist_id = cand
+                            break
 
     if gist_id:
         r = requests.get(
@@ -1461,12 +1731,21 @@ def sync_with_github_gist(store: LocalStore, token: str) -> str:
         if r.status_code in (401, 403):
             raise RuntimeError("GitHub Token geçersiz veya 'gist' yetkisi eksik")
         if r.ok:
-            files = r.json().get("files") or {}
-            content = (files.get(sync_file) or {}).get("content")
-            if content:
-                remote = json.loads(content)
-                if isinstance(remote, dict):
-                    store.merge_sync_snapshot(remote)
+            if len(r.text.encode("utf-8")) > _MAX_GIST_BYTES:
+                raise RuntimeError("GitHub Gist yanıtı boyut sınırını aşıyor.")
+            gist_obj = r.json()
+            if isinstance(gist_obj, dict):
+                files = gist_obj.get("files")
+                if isinstance(files, dict):
+                    entry = files.get(sync_file)
+                    if isinstance(entry, dict):
+                        content = entry.get("content")
+                        if isinstance(content, str) and content:
+                            if len(content.encode("utf-8")) > _MAX_GIST_BYTES:
+                                raise RuntimeError("GitHub Gist içeriği boyut sınırını aşıyor.")
+                            remote = json.loads(content)
+                            if isinstance(remote, dict):
+                                store.merge_sync_snapshot(remote)
         else:
             gist_id = None
 
@@ -1496,9 +1775,11 @@ def sync_with_github_gist(store: LocalStore, token: str) -> str:
         )
     if not r.ok:
         raise RuntimeError(f"GitHub hatası ({r.status_code})")
-    new_id = r.json().get("id")
-    if new_id:
-        store.set_pref("github_gist_id", str(new_id))
+    resp_obj = r.json()
+    if isinstance(resp_obj, dict):
+        new_id = _validate_gist_id(resp_obj.get("id"))
+        if new_id:
+            store.set_pref("github_gist_id", new_id)
     return "Bulut senkronizasyonu tamamlandı"
 
 
@@ -1668,10 +1949,71 @@ def _normalize_github_repo(repo: str) -> str:
             break
     if cleaned.endswith(".git"):
         cleaned = cleaned[:-4]
-    parts = [p for p in cleaned.split("/") if p]
-    if len(parts) != 2 or any(c.isspace() for c in cleaned):
+    if not _GITHUB_REPO_RE.match(cleaned):
         raise ValueError("Geçerli bir GitHub deposu girin (örn: kullanici/depo)")
-    return f"{parts[0]}/{parts[1]}"
+    owner, name = cleaned.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        raise ValueError("Geçerli bir GitHub deposu girin (örn: kullanici/depo)")
+    return f"{owner}/{name}"
+
+
+def _validate_update_url(url: str) -> str:
+    cleaned = url.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError("Güncelleme indirme bağlantısı HTTPS ve güvenilir GitHub alanı olmalıdır.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Güncelleme bağlantısında kullanıcı bilgisi (userinfo) kullanılamaz.")
+    if parsed.hostname.lower() not in _GITHUB_UPDATE_HOSTS:
+        raise ValueError(f"Güvenilmeyen güncelleme sunucusu: {parsed.hostname}")
+    return cleaned
+
+
+def _get_with_github_redirects(
+    url: str,
+    *,
+    stream: bool = False,
+    timeout: int = 30,
+    headers: dict[str, str] | None = None,
+) -> requests.Response:
+    current = _validate_update_url(url)
+    for _ in range(_MAX_UPDATE_REDIRECTS + 1):
+        resp = requests.get(
+            current,
+            stream=stream,
+            timeout=timeout,
+            headers=headers or {"User-Agent": "YTM-Terminal-App"},
+            allow_redirects=False,
+        )
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = (resp.headers.get("Location") or "").strip()
+            resp.close()
+            if not location:
+                raise RuntimeError("Güncelleme yönlendirme adresi eksik.")
+            current = _validate_update_url(urllib.parse.urljoin(current, location))
+            continue
+        return resp
+    raise RuntimeError("Güncelleme indirme yönlendirme sınırı aşıldı.")
+
+
+def _parse_sha256_for_asset(text: str, asset_name: str, *, allow_bare: bool = False) -> str | None:
+    target = asset_name.strip().lower()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        digest = parts[0].strip()
+        if not _SHA256_RE.match(digest):
+            continue
+        if len(parts) == 1:
+            if allow_bare:
+                return digest.lower()
+            continue
+        fname = parts[1].strip().lstrip("*").strip()
+        if Path(fname).name.lower() == target:
+            return digest.lower()
+    return None
 
 
 def check_latest_github_release(repo: str) -> dict:
@@ -1691,23 +2033,70 @@ def check_latest_github_release(repo: str) -> dict:
         raise RuntimeError(f"GitHub API hatası ({resp.status_code})")
 
     data = resp.json()
+    if not isinstance(data, dict):
+        raise RuntimeError("Geçersiz GitHub sürüm yanıtı.")
     tag_name = str(data.get("tag_name") or "").strip()
     if not tag_name:
         raise RuntimeError("Sürüm etiketi (tag_name) bulunamadı.")
 
     assets = data.get("assets") or []
-    download_url: str | None = None
-    for asset in assets:
-        name = str(asset.get("name") or "").lower()
-        if name == "ytm_terminal.exe":
-            download_url = asset.get("browser_download_url")
-            break
-    if not download_url:
+    selected_asset: dict | None = None
+    if isinstance(assets, list):
         for asset in assets:
-            name = str(asset.get("name") or "").lower()
-            if name.endswith(".exe"):
-                download_url = asset.get("browser_download_url")
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "").strip().lower()
+            if name == "ytm_terminal.exe":
+                selected_asset = asset
                 break
+
+    download_url: str | None = None
+    asset_name: str | None = None
+    expected_sha256: str | None = None
+    if selected_asset is not None:
+        asset_name = str(selected_asset.get("name") or "YTM_Terminal.exe").strip()
+        raw_dl = str(selected_asset.get("browser_download_url") or "").strip()
+        if raw_dl:
+            try:
+                download_url = _validate_update_url(raw_dl)
+            except ValueError:
+                download_url = None
+
+        raw_digest = str(selected_asset.get("digest") or "").strip()
+        if raw_digest.lower().startswith("sha256:"):
+            hex_part = raw_digest[7:].strip()
+            if _SHA256_RE.match(hex_part):
+                expected_sha256 = hex_part.lower()
+
+        if not expected_sha256 and isinstance(assets, list):
+            companion_candidates: list[tuple[dict, bool]] = []
+            exact_sha_name = f"{asset_name.lower()}.sha256"
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                cname = str(asset.get("name") or "").strip().lower()
+                if cname == exact_sha_name:
+                    companion_candidates.insert(0, (asset, True))
+                elif cname in ("sha256sums.txt", "sha256sums"):
+                    companion_candidates.append((asset, False))
+            for c_asset, allow_bare in companion_candidates:
+                c_url = str(c_asset.get("browser_download_url") or "").strip()
+                if not c_url:
+                    continue
+                try:
+                    c_resp = _get_with_github_redirects(c_url, stream=False, timeout=15)
+                    try:
+                        if c_resp.ok and len(c_resp.text) <= 65536:
+                            found = _parse_sha256_for_asset(
+                                c_resp.text, asset_name, allow_bare=allow_bare
+                            )
+                            if found:
+                                expected_sha256 = found
+                                break
+                    finally:
+                        c_resp.close()
+                except Exception:
+                    continue
 
     return {
         "has_update": is_newer_version(tag_name, APP_VERSION),
@@ -1715,6 +2104,8 @@ def check_latest_github_release(repo: str) -> dict:
         "latest_version": tag_name.lstrip("vV"),
         "tag_name": tag_name,
         "download_url": download_url,
+        "asset_name": asset_name,
+        "sha256": expected_sha256,
         "release_notes": str(data.get("body") or "").strip(),
         "html_url": str(data.get("html_url") or ""),
     }
@@ -1724,11 +2115,19 @@ def download_and_apply_windows_update(
     url: str,
     progress_cb: Callable[[float], None] | None = None,
     target_exe: Path | None = None,
+    expected_sha256: str | None = None,
+    allow_unverified: bool = False,
 ) -> Path:
-    """Download the updated Windows executable to temp and spawn a detached updater script."""
-    clean_url = url.strip()
-    if not clean_url.startswith(("https://", "http://")):
-        raise ValueError("Geçersiz indirme bağlantısı")
+    """Download the updated Windows executable to a private temp dir, verify SHA-256 + PE header, and swap safely."""
+    clean_url = _validate_update_url(url)
+    norm_sha: str | None = None
+    if expected_sha256 is not None and expected_sha256.strip():
+        cand = expected_sha256.strip().lower()
+        if not _SHA256_RE.match(cand):
+            raise ValueError("Geçersiz SHA-256 özeti biçimi.")
+        norm_sha = cand
+    if not allow_unverified and not norm_sha:
+        raise ValueError("Güncelleme için doğrulanmış SHA-256 özeti gerekli.")
 
     if target_exe is not None:
         exe_path = Path(target_exe).resolve()
@@ -1739,60 +2138,96 @@ def download_and_apply_windows_update(
             "Otomatik güncelleme yalnızca derlenmiş YTM_Terminal.exe içinde çalışır."
         )
 
-    tmp_dir = Path(tempfile.gettempdir())
-    tmp_exe = tmp_dir / f"ytm_terminal_update_{secrets.token_hex(4)}.exe"
-    ps_script = tmp_dir / f"ytm_terminal_apply_{secrets.token_hex(4)}.ps1"
+    stage_dir = Path(tempfile.mkdtemp(prefix="ytm_upd_"))
+    tmp_exe = stage_dir / f"ytm_terminal_update_{secrets.token_hex(16)}.exe"
 
     try:
-        with requests.get(
+        resp = _get_with_github_redirects(
             clean_url,
             stream=True,
             timeout=30,
             headers={"User-Agent": "YTM-Terminal-App"},
-        ) as resp:
+        )
+        try:
             if not resp.ok:
                 raise RuntimeError(f"İndirme hatası ({resp.status_code})")
-            total = int(resp.headers.get("Content-Length") or "0")
+            cl_header = resp.headers.get("Content-Length")
+            total = 0
+            if cl_header is not None:
+                try:
+                    total = int(cl_header)
+                except ValueError:
+                    total = 0
+                if total < 0 or total > _MAX_UPDATE_BYTES:
+                    raise RuntimeError("Güncelleme dosyası boyut sınırını (200 MiB) aşıyor.")
+
+            hasher = hashlib.sha256()
             downloaded = 0
+            magic = b""
             with open(tmp_exe, "wb") as f:
                 for chunk in resp.iter_content(chunk_size=65536):
                     if not chunk:
                         continue
-                    f.write(chunk)
                     downloaded += len(chunk)
+                    if downloaded > _MAX_UPDATE_BYTES:
+                        raise RuntimeError("Güncelleme dosyası boyut sınırını (200 MiB) aşıyor.")
+                    if len(magic) < 2:
+                        magic += chunk[: 2 - len(magic)]
+                    hasher.update(chunk)
+                    f.write(chunk)
                     if progress_cb and total > 0:
                         progress_cb(min(1.0, downloaded / total))
-        if not tmp_exe.exists() or tmp_exe.stat().st_size == 0:
+        finally:
+            resp.close()
+
+        if downloaded == 0 or not tmp_exe.exists():
             raise RuntimeError("İndirilen güncelleme dosyası boş.")
+        if magic != b"MZ":
+            raise RuntimeError("İndirilen dosya geçerli bir Windows çalıştırılabilir (PE/MZ) dosyası değil.")
+        if norm_sha is not None:
+            actual_sha = hasher.hexdigest().lower()
+            if not hmac.compare_digest(actual_sha, norm_sha):
+                raise RuntimeError("Güncelleme SHA-256 doğrulaması başarısız oldu.")
     except Exception:
-        if tmp_exe.exists():
-            tmp_exe.unlink(missing_ok=True)
+        shutil.rmtree(stage_dir, ignore_errors=True)
         raise
 
-    src_escaped = str(tmp_exe).replace("'", "''")
-    dst_escaped = str(exe_path).replace("'", "''")
-    script_body = (
-        f"$pidToWait = {os.getpid()}\n"
-        f"$src = '{src_escaped}'\n"
-        f"$dst = '{dst_escaped}'\n"
-        f"$self = $MyInvocation.MyCommand.Path\n"
-        "while (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {\n"
-        "    Start-Sleep -Milliseconds 250\n"
-        "}\n"
-        "for ($i = 0; $i -lt 20; $i++) {\n"
-        "    try {\n"
-        "        Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\n"
-        "        break\n"
-        "    } catch {\n"
-        "        Start-Sleep -Milliseconds 300\n"
-        "    }\n"
-        "}\n"
-        "if (Test-Path -LiteralPath $dst) {\n"
-        "    Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)\n"
-        "}\n"
-        "Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue\n"
+    ps_command = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$pidToWait = [int]$env:YTM_PID; "
+        "$src = $env:YTM_NEW_EXE; "
+        "$dst = $env:YTM_OLD_EXE; "
+        "$expected = if ($env:YTM_SHA256) { $env:YTM_SHA256.Trim().ToLowerInvariant() } else { '' }; "
+        "$stage = $env:YTM_STAGE_DIR; "
+        "if (-not $src -or -not $dst -or -not (Test-Path -LiteralPath $src)) { exit 1 } "
+        "while (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 250 } "
+        "if ($expected) { "
+        "  $actual = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant(); "
+        "  if ($actual -ne $expected) { "
+        "    if ($stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue } "
+        "    exit 2 "
+        "  } "
+        "} "
+        "$replaced = $false; "
+        "for ($i = 0; $i -lt 20; $i++) { "
+        "  try { "
+        "    Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; "
+        "    $replaced = $true; "
+        "    break "
+        "  } catch { Start-Sleep -Milliseconds 300 } "
+        "} "
+        "if ($replaced -and (Test-Path -LiteralPath $dst)) { "
+        "  Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst) "
+        "} "
+        "if ($stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }"
     )
-    ps_script.write_text(script_body, encoding="utf-8")
+
+    ps_env = os.environ.copy()
+    ps_env["YTM_OLD_EXE"] = str(exe_path)
+    ps_env["YTM_NEW_EXE"] = str(tmp_exe)
+    ps_env["YTM_PID"] = str(os.getpid())
+    ps_env["YTM_SHA256"] = norm_sha or ""
+    ps_env["YTM_STAGE_DIR"] = str(stage_dir)
 
     creationflags = 0
     if os.name == "nt":
@@ -1805,13 +2240,12 @@ def download_and_apply_windows_update(
         [
             "powershell.exe",
             "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
             "-WindowStyle",
             "Hidden",
-            "-File",
-            str(ps_script),
+            "-Command",
+            ps_command,
         ],
+        env=ps_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

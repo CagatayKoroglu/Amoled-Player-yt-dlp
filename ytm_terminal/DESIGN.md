@@ -1,5 +1,4 @@
 # Design System: AMOLED Music (Terminal YouTube Music Player)
-**Project ID:** `projects/10556425877282516733`
 
 ## 1. Visual Theme & Atmosphere
 An **ultra-clean, battery-conscious AMOLED dark** music streaming experience that balances **modern editorial clarity** with **utilitarian monospace precision**. Pure pitch-black canvases eliminate screen glow and conserve OLED power, while crisp hairline borders and subtle charcoal surface steps create quiet, distraction-free hierarchy. High-energy crimson-rose accents guide primary playback actions without cluttering the listening space.

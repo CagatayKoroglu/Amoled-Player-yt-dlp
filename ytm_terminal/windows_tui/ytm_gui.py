@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from pathlib import Path
 
 from PyQt5.QtCore import QObject, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QPainter
@@ -44,11 +45,36 @@ from ytm_backend import (
     connect_google_sync,
     disconnect_google_sync,
     download_and_apply_windows_update,
+    get_github_token,
     get_google_sync_status,
     get_local_lan_ip,
+    has_github_token,
     sync_with_github_gist,
     sync_with_google,
 )
+
+_MAX_LOCAL_IMPORT_BYTES = 5 * 1024 * 1024
+
+
+def _ask_plain_question(parent: QWidget, title: str, text: str) -> bool:
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Question)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.PlainText)
+    box.setText(text)
+    box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+    box.setDefaultButton(QMessageBox.No)
+    return box.exec_() == QMessageBox.Yes
+
+
+def _show_plain_warning(parent: QWidget, title: str, text: str) -> None:
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Warning)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.PlainText)
+    box.setText(text)
+    box.setStandardButtons(QMessageBox.Ok)
+    box.exec_()
 
 AMOLED_QSS = """
 QMainWindow, QWidget {
@@ -240,6 +266,7 @@ class ElidedLabel(QLabel):
 
     def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
+        self.setTextFormat(Qt.PlainText)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.setMinimumWidth(0)
 
@@ -441,7 +468,6 @@ class YtmDesktopApp(QMainWindow):
             store=self.store,
             on_synced=lambda: self.sync_received.emit(),
         )
-        self.sync_server.start()
 
         self._build_ui()
         self._connect_signals()
@@ -609,6 +635,7 @@ class YtmDesktopApp(QMainWindow):
 
         hdr = QHBoxLayout()
         self.lbl_feed_title = QLabel("KEŞFET • YENİ ÇIKANLAR & TRENDLER")
+        self.lbl_feed_title.setTextFormat(Qt.PlainText)
         self.lbl_feed_title.setStyleSheet(
             "font-family: Consolas; color: #78828A; font-size: 11.5px; font-weight: bold;"
         )
@@ -662,6 +689,7 @@ class YtmDesktopApp(QMainWindow):
         ll = QVBoxLayout(latest_w)
         ll.setContentsMargins(0, 0, 0, 0)
         self.lbl_art_status = QLabel("Takip ettiğiniz sanatçıların en son şarkıları")
+        self.lbl_art_status.setTextFormat(Qt.PlainText)
         self.lbl_art_status.setStyleSheet("color: #78828A; font-size: 11.5px;")
         ll.addWidget(self.lbl_art_status)
         self.art_latest_list = QListWidget()
@@ -729,6 +757,7 @@ class YtmDesktopApp(QMainWindow):
         btn_back = QPushButton("◀ Geri")
         btn_back.clicked.connect(self._back_from_artist_profile)
         self.lbl_art_detail_name = QLabel("Sanatçı")
+        self.lbl_art_detail_name.setTextFormat(Qt.PlainText)
         self.lbl_art_detail_name.setStyleSheet("font-weight: bold; font-size: 15px;")
         btn_play_art = QPushButton("▶ Tümünü Çal")
         btn_play_art.setProperty("active", "true")
@@ -805,6 +834,7 @@ class YtmDesktopApp(QMainWindow):
         btn_back = QPushButton("◀ Geri")
         btn_back.clicked.connect(self._close_playlist_detail)
         self.lbl_pl_name = QLabel("Liste")
+        self.lbl_pl_name.setTextFormat(Qt.PlainText)
         self.lbl_pl_name.setStyleSheet("font-weight: bold; font-size: 15px;")
         btn_play_all = QPushButton("▶ Tümünü Çal")
         btn_play_all.setProperty("active", "true")
@@ -1076,14 +1106,11 @@ class YtmDesktopApp(QMainWindow):
     def _block_artist_and_refresh(
         self, artist_id: str | None, artist_name: str, close_profile: bool = False
     ) -> None:
-        reply = QMessageBox.question(
+        if not _ask_plain_question(
             self,
             "Sanatçıyı Engelle",
             f'"{artist_name}" engellensin mi?\n\nŞarkıları Keşfet, Öneriler, Arama, Radyo ve Sıra listelerinden gizlenecek.',
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if reply != QMessageBox.Yes:
+        ):
             return
         self.store.block_artist(artist_id, artist_name)
         # Drop blocked artist songs from active queue cleanly.
@@ -1308,14 +1335,11 @@ class YtmDesktopApp(QMainWindow):
     def _delete_current_playlist(self) -> None:
         if self.active_playlist_id is None:
             return
-        reply = QMessageBox.question(
+        if not _ask_plain_question(
             self,
             "Listeyi Sil",
             f'"{self.lbl_pl_name.text()}" listesini silmek istediğinize emin misiniz?',
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if reply != QMessageBox.Yes:
+        ):
             return
         self.store.delete_playlist(self.active_playlist_id)
         self.active_playlist_id = None
@@ -1603,9 +1627,15 @@ class YtmDesktopApp(QMainWindow):
         self._render_queue()
 
     def _show_sync_dialog(self) -> None:
+        lan_error: str | None = None
+        try:
+            self.sync_server.start_lan_server()
+        except OSError as exc:
+            lan_error = str(exc)
+
         ip = get_local_lan_ip()
         addr = f"{ip}:{self.sync_server.port}"
-        saved_token = self.store.get_pref("github_token") or ""
+        token_state = {"has_token": has_github_token(self.store)}
         g_status = get_google_sync_status()
 
         dlg = QDialog(self)
@@ -1639,6 +1669,7 @@ class YtmDesktopApp(QMainWindow):
         lay.addWidget(shield_box)
 
         lbl_g_state = QLabel("")
+        lbl_g_state.setTextFormat(Qt.PlainText)
         lbl_g_state.setWordWrap(True)
         lbl_g_state.setStyleSheet("color: #ECEFF1; font-size: 11.5px; font-weight: bold;")
         lay.addWidget(lbl_g_state)
@@ -1669,6 +1700,7 @@ class YtmDesktopApp(QMainWindow):
         lay.addLayout(g_secret_row)
 
         lbl_g_msg = QLabel("")
+        lbl_g_msg.setTextFormat(Qt.PlainText)
         lbl_g_msg.setWordWrap(True)
         lbl_g_msg.setStyleSheet("color: #00FF66; font-size: 11.5px;")
         lay.addWidget(lbl_g_msg)
@@ -1836,12 +1868,18 @@ class YtmDesktopApp(QMainWindow):
         lbl_cloud_desc.setStyleSheet("color: #78828A; font-size: 11.5px;")
         lay.addWidget(lbl_cloud_desc)
 
-        tok_input = QLineEdit(saved_token)
+        tok_input = QLineEdit()
         tok_input.setEchoMode(QLineEdit.Password)
-        tok_input.setPlaceholderText("ghp_... (GitHub Token)")
+        tok_input.setPlaceholderText(
+            "ghp_... (DPAPI kasasında kayıtlı — değiştirmek için girin)"
+            if token_state["has_token"]
+            else "ghp_... (GitHub Token)"
+        )
         lay.addWidget(tok_input)
 
         lbl_cloud_status = QLabel("")
+        lbl_cloud_status.setTextFormat(Qt.PlainText)
+        lbl_cloud_status.setWordWrap(True)
         lbl_cloud_status.setStyleSheet("color: #00FF66; font-size: 11.5px;")
         lay.addWidget(lbl_cloud_status)
 
@@ -1849,6 +1887,8 @@ class YtmDesktopApp(QMainWindow):
 
         def do_cloud_sync() -> None:
             tok = tok_input.text().strip()
+            if not tok and token_state["has_token"]:
+                tok = get_github_token(self.store) or ""
             if not tok:
                 lbl_cloud_status.setText("Lütfen GitHub Token girin.")
                 return
@@ -1857,6 +1897,11 @@ class YtmDesktopApp(QMainWindow):
             QApplication.processEvents()
             try:
                 msg = sync_with_github_gist(self.store, tok)
+                token_state["has_token"] = True
+                tok_input.clear()
+                tok_input.setPlaceholderText(
+                    "ghp_... (DPAPI kasasında kayıtlı — değiştirmek için girin)"
+                )
                 self._on_sync_received()
                 lbl_cloud_status.setText(f"✓ {msg}")
             except Exception as exc:
@@ -1878,10 +1923,25 @@ class YtmDesktopApp(QMainWindow):
         )
         lay.addWidget(lbl_lan)
 
-        lbl_lan_info = QLabel(
-            f"Telefonda SYNC -> Wi-Fi ile Eşitle:\n"
-            f"Adres: {addr}   |   PIN: {self.sync_server.pin}"
+        lbl_lan_warn = QLabel(
+            "⚠ Yalnızca güvendiğiniz özel Wi-Fi ağları içindir (şifresiz HTTP). "
+            "Sunucu yalnızca bu pencere açıkken çalışır ve kapatıldığında durur."
         )
+        lbl_lan_warn.setTextFormat(Qt.PlainText)
+        lbl_lan_warn.setWordWrap(True)
+        lbl_lan_warn.setStyleSheet("color: #F5B041; font-size: 11px;")
+        lay.addWidget(lbl_lan_warn)
+
+        lbl_lan_info = QLabel(
+            f"Yerel ağ sunucusu başlatılamadı: {lan_error}"
+            if lan_error
+            else (
+                f"Telefonda SYNC -> Wi-Fi ile Eşitle:\n"
+                f"Adres: {addr}   |   PIN: {self.sync_server.pin}"
+            )
+        )
+        lbl_lan_info.setTextFormat(Qt.PlainText)
+        lbl_lan_info.setWordWrap(True)
         lbl_lan_info.setStyleSheet("font-family: Consolas; color: #78828A; font-size: 12px;")
         lay.addWidget(lbl_lan_info)
 
@@ -1913,6 +1973,9 @@ class YtmDesktopApp(QMainWindow):
             )
             if path:
                 try:
+                    file_size = Path(path).stat().st_size
+                    if file_size > _MAX_LOCAL_IMPORT_BYTES:
+                        raise ValueError("JSON yedek dosyası çok büyük (maksimum 5 MiB).")
                     with open(path, "r", encoding="utf-8") as f:
                         data = json.load(f)
                     if not isinstance(data, dict):
@@ -1921,12 +1984,15 @@ class YtmDesktopApp(QMainWindow):
                     self._on_sync_received()
                     lbl_cloud_status.setText("✓ JSON içe aktarıldı")
                 except Exception as exc:
-                    QMessageBox.warning(dlg, "İçe Aktarma Hatası", str(exc))
+                    _show_plain_warning(dlg, "İçe Aktarma Hatası", str(exc))
 
         btn_export.clicked.connect(do_export)
         btn_import.clicked.connect(do_import)
         btn_close.clicked.connect(dlg.accept)
-        dlg.exec_()
+        try:
+            dlg.exec_()
+        finally:
+            self.sync_server.stop_lan_server()
 
     def _show_update_dialog(self) -> None:
         saved_repo = self.store.get_pref("github_update_repo") or ""
@@ -1956,6 +2022,7 @@ class YtmDesktopApp(QMainWindow):
         lay.addLayout(repo_row)
 
         lbl_status = QLabel("Depo adını girip güncellemeleri kontrol edin.")
+        lbl_status.setTextFormat(Qt.PlainText)
         lbl_status.setWordWrap(True)
         lbl_status.setStyleSheet("color: #ECEFF1; font-size: 12px;")
         lay.addWidget(lbl_status)
@@ -2012,7 +2079,7 @@ class YtmDesktopApp(QMainWindow):
         lay.addWidget(guide_box)
 
         signals = _UpdateDialogSignals(dlg)
-        state: dict[str, str | None] = {"download_url": None}
+        state: dict[str, str | None] = {"download_url": None, "sha256": None}
 
         def on_check_done(info: dict) -> None:
             btn_check.setEnabled(True)
@@ -2020,16 +2087,23 @@ class YtmDesktopApp(QMainWindow):
             notes = info.get("release_notes") or "Sürüm notu belirtilmemiş."
             notes_box.setPlainText(notes)
             dl_url = info.get("download_url")
+            sha256 = info.get("sha256")
             state["download_url"] = dl_url
+            state["sha256"] = sha256
             if info.get("has_update"):
-                if dl_url:
+                if dl_url and sha256:
                     lbl_status.setText(
-                        f"✓ Yeni sürüm bulundu: v{latest} (İndirmeye hazır)"
+                        f"✓ Yeni sürüm bulundu: v{latest} (SHA-256 doğrulamalı, indirmeye hazır)"
                     )
                     btn_apply.setEnabled(True)
+                elif dl_url and not sha256:
+                    lbl_status.setText(
+                        f"v{latest} bulundu ancak doğrulanmış SHA-256 özeti eksik. Güvenlik nedeniyle güncelleme engellendi."
+                    )
+                    btn_apply.setEnabled(False)
                 else:
                     lbl_status.setText(
-                        f"v{latest} yayınlanmış ancak .exe dosyası (asset) bulunamadı."
+                        f"v{latest} yayınlanmış ancak YTM_Terminal.exe dosyası (asset) bulunamadı."
                     )
                     btn_apply.setEnabled(False)
             else:
@@ -2051,7 +2125,7 @@ class YtmDesktopApp(QMainWindow):
 
         def on_download_error(err: str) -> None:
             btn_check.setEnabled(True)
-            btn_apply.setEnabled(bool(state["download_url"]))
+            btn_apply.setEnabled(bool(state["download_url"] and state["sha256"]))
             progress_bar.hide()
             lbl_status.setText(f"İndirme hatası: {err}")
 
@@ -2082,7 +2156,8 @@ class YtmDesktopApp(QMainWindow):
 
         def do_apply() -> None:
             dl_url = state.get("download_url")
-            if not dl_url:
+            expected_sha = state.get("sha256")
+            if not dl_url or not expected_sha:
                 return
             btn_check.setEnabled(False)
             btn_apply.setEnabled(False)
@@ -2095,6 +2170,7 @@ class YtmDesktopApp(QMainWindow):
                     download_and_apply_windows_update(
                         dl_url,
                         progress_cb=lambda p: signals.download_progress.emit(int(p * 100)),
+                        expected_sha256=expected_sha,
                     )
                     signals.download_done.emit()
                 except Exception as exc:

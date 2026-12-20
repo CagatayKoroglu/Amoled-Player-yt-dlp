@@ -13,8 +13,11 @@ import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.FileInputStream
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
+import java.security.MessageDigest
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -37,12 +40,13 @@ class MainActivity : AudioServiceActivity() {
                 when (call.method) {
                     "installApk" -> {
                         val path = call.argument<String>("path")
+                        val expectedSha256 = call.argument<String>("expectedSha256")
                         if (path.isNullOrBlank()) {
                             result.error("INVALID_ARGS", "Missing APK file path", null)
                             return@setMethodCallHandler
                         }
                         try {
-                            val launched = installApk(path)
+                            val launched = installApk(path, expectedSha256)
                             result.success(launched)
                         } catch (e: Exception) {
                             result.error("INSTALL_ERROR", e.message, null)
@@ -169,7 +173,9 @@ class MainActivity : AudioServiceActivity() {
         val encoded = "${Base64.encodeToString(iv, Base64.NO_WRAP)}:${
             Base64.encodeToString(encrypted, Base64.NO_WRAP)
         }"
-        securePrefs().edit().putString(key, encoded).commit()
+        if (!securePrefs().edit().putString(key, encoded).commit()) {
+            throw IllegalStateException("Failed to persist secret to secure vault")
+        }
     }
 
     private fun readSecret(key: String): String? {
@@ -193,11 +199,21 @@ class MainActivity : AudioServiceActivity() {
     }
 
     private fun deleteSecret(key: String) {
-        securePrefs().edit().remove(key).commit()
+        if (!securePrefs().edit().remove(key).commit()) {
+            throw IllegalStateException("Failed to remove secret from secure vault")
+        }
     }
 
     private fun clearAllSecrets() {
-        securePrefs().edit().clear().commit()
+        if (!securePrefs().edit().clear().commit()) {
+            throw IllegalStateException("Failed to clear secure vault")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val keyStore = KeyStore.getInstance(keystoreProvider).apply { load(null) }
+            if (keyStore.containsAlias(keyAlias)) {
+                keyStore.deleteEntry(keyAlias)
+            }
+        }
     }
 
     private fun openExternalUrl(url: String) {
@@ -212,7 +228,7 @@ class MainActivity : AudioServiceActivity() {
         startActivity(intent)
     }
 
-    private fun installApk(filePath: String): Boolean {
+    private fun installApk(filePath: String, expectedSha256: String? = null): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !packageManager.canRequestPackageInstalls()
         ) {
@@ -226,9 +242,45 @@ class MainActivity : AudioServiceActivity() {
             return false
         }
 
-        val apkFile = File(filePath)
-        if (!apkFile.exists()) {
-            throw IllegalArgumentException("APK file not found: $filePath")
+        val updatesDir = File(cacheDir, "updates").canonicalFile
+        val updatesDirPrefix = if (updatesDir.path.endsWith(File.separator)) {
+            updatesDir.path
+        } else {
+            updatesDir.path + File.separator
+        }
+        val apkFile = File(filePath).canonicalFile
+        if (!apkFile.path.startsWith(updatesDirPrefix)) {
+            throw SecurityException("APK path must reside inside the private updates cache directory")
+        }
+        if (!apkFile.exists() || !apkFile.isFile) {
+            throw IllegalArgumentException("APK file not found or not a regular file")
+        }
+        if (!apkFile.name.lowercase(Locale.ROOT).endsWith(".apk")) {
+            throw IllegalArgumentException("Only .apk files may be installed")
+        }
+
+        if (!expectedSha256.isNullOrBlank()) {
+            val normalizedExpected = expectedSha256
+                .trim()
+                .lowercase(Locale.ROOT)
+                .removePrefix("sha256:")
+                .trim()
+            if (!Regex("^[0-9a-f]{64}$").matches(normalizedExpected)) {
+                throw IllegalArgumentException("Invalid expected SHA-256 format")
+            }
+            val expectedBytes = hexToBytes(normalizedExpected)
+            val actualBytes = computeSha256(apkFile)
+            if (!MessageDigest.isEqual(actualBytes, expectedBytes)) {
+                throw SecurityException("APK SHA-256 verification failed before install")
+            }
+        }
+
+        val archiveInfo = packageManager.getPackageArchiveInfo(apkFile.path, 0)
+            ?: throw SecurityException("Unable to parse APK archive metadata")
+        if (archiveInfo.packageName != packageName) {
+            throw SecurityException(
+                "APK package name mismatch: expected $packageName, got ${archiveInfo.packageName}"
+            )
         }
 
         val apkUri = FileProvider.getUriForFile(
@@ -241,7 +293,33 @@ class MainActivity : AudioServiceActivity() {
             setDataAndType(apkUri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        if (installIntent.resolveActivity(packageManager) == null) {
+            throw IllegalStateException("No Android package installer activity available")
+        }
         startActivity(installIntent)
         return true
+    }
+
+    private fun computeSha256(file: File): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(8192)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest()
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val result = ByteArray(hex.length / 2)
+        var i = 0
+        while (i < hex.length) {
+            result[i / 2] = hex.substring(i, i + 2).toInt(16).toByte()
+            i += 2
+        }
+        return result
     }
 }

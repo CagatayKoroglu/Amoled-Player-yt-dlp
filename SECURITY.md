@@ -1,133 +1,72 @@
-# Security Policy
+# Güvenlik Politikası / Security Policy
 
-## Reporting a Vulnerability
+## Desteklenen Sürümler / Supported Versions
 
-Please make sure you've **read this document in full before submitting a report.**
+| Sürüm | Durum |
+| --- | --- |
+| `v1.3.1+6` | Destekleniyor (güncel) / Supported |
+| `< v1.3.1` | Desteklenmiyor — lütfen güncelleyin / Unsupported |
 
-**Do not open a public issue for a security vulnerability.**
-Likewise, do not open a public pull request for a security-related patch.
+---
 
-We encourage you to use
-[GitHub's private vulnerability reporting](https://github.com/yt-dlp/yt-dlp/security/advisories/new).
-Or, if you don't have a GitHub account, you can email the report to `maintainers@yt-dlp.org`.
+## Güvenlik Açığı Bildirimi (Türkçe)
 
-## AI / LLM Policy
+Bir güvenlik açığı tespit ettiğinizde **lütfen herkese açık GitHub Issue açmayın**.
 
-The yt-dlp project has a strict
-["No AI / No LLM" policy](https://github.com/yt-dlp/yt-dlp/blob/master/CONTRIBUTING.md#no-ai--no-llm-policy)
-for its contributors. However, an exception is made for the discovery of security vulnerabilities
-aided by LLMs or other AI tools. If you've found a security issue in yt-dlp,
-we'd like you to tell us about it, regardless of how you found it.
+1. Depoda **Security → Advisories → Report a vulnerability** (GitHub Private Vulnerability Reporting) üzerinden özel olarak bildirin.
+2. Özel bildirim kanalı aktif değilse, depo sahibiyle GitHub profili üzerinden doğrudan iletişime geçerek şifreli/özel bir kanal talep edin.
+3. Raporunuzda şunları eklemeye çalışın:
+   - Etkilenen platform (Android Flutter / Windows `YTM_Terminal.exe` / CI iş akışı) ve sürüm (`v1.3.1+6`)
+   - Yeniden üretim adımları veya minimal PoC
+   - Beklenen risk / etki
 
-We do **not** want reports coming directly from an LLM agent.
-An acceptable security report has been validated and proofread by a human.
-You, the human, must understand the vulnerability well enough to explain it in your own words.
-(Ideally, the report would be fully written by a human.)
-If the human responsible for the report can't answer questions about it, we may have to reject it.
+---
 
-## Supported Versions
+## Uygulanan Güvenlik Kontrolleri
 
-yt-dlp uses calendar versioning, and every release is cut from the latest commit on the `master`
-branch. Confirm the security problem reproduces on the latest commit before reporting.
+- **OAuth 2.0 & En Az Yetki (Least Privilege):**
+  - Google Eşitleme yalnızca `https://www.googleapis.com/auth/drive.appdata` kapsamını (gizli uygulama klasörü) ister; genel Drive, Gmail veya YouTube erişimi istenmez.
+  - RFC 7636 PKCE (`S256`) ve sabit zamanlı (constant-time) `state` CSRF doğrulaması kullanılır.
+  - Yerel geri çağırım (`127.0.0.1`) yalnızca sistem tarayıcısı akışında geçici olarak açılır, HTML çıktısı kaçışlanır (escape) ve `Content-Security-Policy` başlığı gönderilir.
+  - Bağlantı kesildiğinde `https://oauth2.googleapis.com/revoke` uç noktası çağrılır ve yerel kasa temizlenir.
+- **Güvenli Anahtar ve Belirteç (Token) Saklama:**
+  - **Android:** `ytm_secure_vault` içinde **Android Keystore AES-256-GCM** (rastgele IV, 128-bit doğrulama etiketi) ile şifrelenir; `android:allowBackup="false"` ve yedekleme hariç tutma kuralları uygulanır.
+  - **Windows:** Taşınabilir `./data/google_sync.dpapi` dosyasında geçerli kullanıcı kapsamlı **Windows DPAPI** (`CryptProtectData` / `CryptUnprotectData`) ile atomik olarak saklanır.
+  - OAuth belirteçleri düz metin olarak SQLite veritabanına yazılmaz.
+- **İsteğe Bağlı Uçtan Uca (E2E) Şifreleme:**
+  - Kullanıcı parola tanımladığında bulut verisi istemci tarafında `PBKDF2-HMAC-SHA256` (100.000 iterasyon), ayrılmış şifreleme/MAC alt anahtarları, `HMAC-SHA256-CTR` ve çözme öncesi sabit zamanlı **Encrypt-then-MAC** (`HMAC-SHA256`) ile korunur.
+  - Her şifrelemede rastgele 16 baytlık salt ve nonce kullanılır; parola ayarlıyken düz metin/şifresiz paket (downgrade) reddedilir.
+- **Güncelleme ve Bütünlük Doğrulama (SHA-256):**
+  - Android güncelleyici ABI'ye uygun APK seçer, HTTPS zorunlu kılar (yönlendirmelerde `https -> http` düşüşünü engeller), ZIP/APK (`PK`) başlığını ve **SHA-256** özetini doğrular.
+  - GitHub Releases güncellemelerinde SHA-256 doğrulaması fail-closed (özet yoksa/uyuşmuyorsa kurulum durdurulur) olarak çalışır; bozuk dosyalar silinir.
+  - Android `FileProvider` yalnızca uygulama önbelleğindeki `updates/` alt klasörüyle sınırlandırılır ve kurulumdan önce paket adı doğrulanır.
+  - Windows taşınabilir derlemelerinde `SHA256SUMS.txt` üretilir.
+- **Ağ, Depolama ve Girdi Sertleştirme:**
+  - Tüm SQLite sorguları parametrelidir (SQL enjeksiyonuna karşı korumalı).
+  - Tüm harici API çağrılarında TLS sertifika doğrulaması etkindir.
+  - `LocalStreamProxy` yalnızca `127.0.0.1` loopback arayüzüne bağlanır.
+  - GitHub Actions iş akışı en az yetki (`contents: read` varsayılan, ayrı yayınlama işi için `contents: write`), `persist-credentials: false`, `timeout-minutes` ve tag doğrulaması içerir; tüm üçüncü parti action'lar commit SHA ile sabitlenmiştir.
 
-## Scope & Threat Model
+---
 
-While this project's code is public domain and has no restrictions on how it may be used,
-only personal/private use of yt-dlp is supported.
+## Bilinen Sınırlamalar / Known Limitations
 
-Usage of yt-dlp in commercial applications or production environments is not supported.
+1. **Yalnızca Güvenilir LAN'da HTTP Eşitleme (Trusted-LAN-Only):**
+   - Yerel Wi-Fi eşitlemesi ve `python -m http.server` ile APK paylaşımı **şifresiz HTTP** kullanır. Yalnızca güvendiğiniz ev/özel ağlarda kullanın, işlem bitince sunucuyu hemen kapatın ve mümkünse HTTPS veya SHA-256 doğrulaması kullanın.
+2. **Android Release Keystore İmzalama (CI):**
+   - Yerel geliştirici derlemeleri özel keystore yoksa Android debug anahtarına düşebilir. Üretim sürümleri için GitHub Secrets üzerinde `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` ve `ANDROID_KEY_PASSWORD` tanımlanmalıdır (bkz. [GUNCELLEME_REHBERI.md](ytm_terminal/GUNCELLEME_REHBERI.md)).
+3. **Windows İkili İmzalama (Authenticode):**
+   - Taşınabilir `YTM_Terminal.exe` dosyaları henüz Authenticode kod imzalama sertifikasıyla imzalanmamaktadır; indirdiğiniz dosyanın bütünlüğünü `SHA256SUMS.txt` ile doğrulayın.
+4. **İsteğe Bağlı E2E Parolası:**
+   - Google Eşitleme'de E2E parolası boş bırakılırsa veri `drive.appdata` içinde TLS + Google hesap erişim kontrolü ve SHA-256 bütünlük özetiyle korunur, ancak istemci taraflı şifrelenmez. Tam gizlilik için güçlü bir E2E parolası belirleyin.
+5. **Android Şifresiz Trafik Kısıtı:**
+   - `network_security_config.xml` genel şifresiz HTTP trafiğini kapatır (yalnızca loopback varsayılan olarak açıktır). Doğrudan LAN üzerinden `http://` APK denemeleri güvenlik nedeniyle engellenebilir; HTTPS kullanılması önerilir.
 
-Therefore, certain classes of weaknesses are **out of scope**:
+---
 
-- **Availability issues** (e.g. denial of service via resource exhaustion) are not
-  considered security vulnerabilities. They may be reported via public bug reports.
-- **Local credential exposure** (i.e. credential/cookie exposure in debug or user-requested output)
-  is not considered a security vulnerability. It is known that sensitive information may be printed
-  in the output provided by the `--verbose` or `--print-traffic` options.
-  Likewise, it is by design that cookies, auth tokens, or other sensitive information
-  may be included in the output from the `--write-info-json` option or any of the
-  `--dump*` / `--print*` options.
-- **Uncaught exceptions** are not considered security vulnerabilities, since availability issues
-  are out of scope and local credential exposure is out of scope.
-- **Documented behavior that carries security risk** is not considered a security vulnerability.
-  For example: yt-dlp can load configuration files and plugins from the current working directory.
-  While there is risk inherent to this behavior, the burden is on the user to mitigate that risk,
-  since the behavior is documented. If the documentation does not clearly communicate the risk,
-  then that is considered a *documentation bug* and can be reported publicly.
+## English Summary
 
-Classes of weaknesses that are **in scope** include (but are not limited to):
-
-- **Remote code execution** / arbitrary command injection
-- **Arbitrary file writes** / arbitrary file system modification
-- Exposure of sensitive information to an unauthorized **remote** party
-
-Some additional considerations:
-
-- yt-dlp's `--add-headers` option allows the user to pass arbitrary HTTP headers to be included
-  with HTTP requests made during the extraction and download stages. yt-dlp typically makes
-  several requests during the extraction stage, and the option is designed and documented to
-  add the user-provided headers to every one of those requests. The program warns against passing
-  a `Cookie` header and will scope cookie headers to the domain(s) of the input URL(s), but other
-  headers will be deliberately sent with requests to all domains. Any extractor designed to work
-  with a user-provided `Authorization` header or OAuth token will do so by accepting it as an
-  `--extractor-arg` or a `--password` argument. Because of this, passing an `Authorization` header
-  or any other sensitive header as an `--add-headers` argument is always considered user error.
-
-- yt-dlp's `--exec` option allows the user to run shell commands while yt-dlp is mid-operation.
-  If the reproducer for your issue involves a user-provided shell command that would also be
-  dangerous/harmful if used directly in the user's shell, then it's not a security vulnerability.
-
-- Any input given to yt-dlp's `--load-info-json` option is expected to have been generated by using
-  the `--write-info-json` option, and thus it's expected to have been validated and sanitized by
-  yt-dlp during generation. Manually crafted `--load-info-json` input is **out of scope**.
-  If your issue cannot be demonstrated without using manually crafted `--load-info-json` input,
-  then it is in violation of our threat model. Furthermore,
-  **any issue unrelated to `--load-info-json` must be reproducible without using that option.**
-
-## Triage
-
-We will try to triage all security vulnerability reports within 90 days.
-The maintainers of this project are unpaid volunteers who do this work as a hobby,
-so in some cases triaging may take longer. Your patience is appreciated!
-
-If the reported issue is out of scope for our threat model,
-then we will reject the report by replying with a link to the
-["Scope & Threat Model"](https://github.com/yt-dlp/yt-dlp/blob/master/SECURITY.md#scope--threat-model)
-section of this security policy document.
-
-If the report appears to have been fully written by an LLM but is reporting a valid
-vulnerability, we may ask the reporter to rewrite some or all of it in their own words.
-If the reporter refuses or is unable to comply, then we may reject the report.
-
-If a reporter submits an overabundance of bogus reports that violate our threat model
-or otherwise cannot be validated, then we may block said reporter from the yt-dlp organization.
-
-Sometimes we receive duplicate vulnerability reports. Duplicate reports that appear to be
-fully written by an LLM may be ignored until the original security advisory is published.
-If evidence of human effort can be seen in your duplicate report, we may credit you as a reporter
-on the original security advisory. If a duplicate report is written more clearly and accurately
-than the original we received, we may choose instead to publish the report received later.
-
-After accepting the report as a GitHub security advisory (or converting an email to one),
-we may adjust the CVSS score and edit the details of the advisory as necessary.
-
-## Remediation
-
-As a reporter, you are not responsible for developing any patches for remediation of the
-vulnerability; this is the maintainers' responsibility. You are welcome to suggest a fix
-or submit a patch, but the maintainers may opt to remediate the problem another way.
-**Please do not start a temporary private fork for the GitHub security advisory.**
-If a temporary private fork is needed for some reason, please ask us and we will start one.
-
-## Publishing
-
-For all valid and accurate vulnerability reports, we will publish a security advisory
-to the GitHub Advisory Database and we will credit the reporter in the advisory.
-**We will publish the security advisory after a patched version of yt-dlp has been released.**
-Please refrain from public discussion of the vulnerability until this happens so that
-our users have a chance to update.
-
-We may or may not request a CVE to be assigned to the security advisory, depending on
-the severity and impact of the reported vulnerability. If we do request a CVE, we may do so
-*after* the advisory is published. This is because the current average wait time for
-GitHub to assign a CVE to an advisory is approximately 90 days.
+- **Supported Version:** `v1.3.1+6` (older releases are unsupported).
+- **Reporting:** Do not open public issues for security vulnerabilities. Please report privately via GitHub **Security Advisories (Report a vulnerability)**.
+- **Implemented Controls:** Least-privilege Google OAuth (`drive.appdata` only) with RFC 7636 PKCE (`S256`), constant-time CSRF `state`, revocation on disconnect; Android Keystore `AES-256-GCM` (`allowBackup="false"`) and Windows DPAPI storage; optional cross-platform E2E encryption (`PBKDF2-HMAC-SHA256` + `HMAC-SHA256-CTR` + Encrypt-then-MAC with downgrade protection); fail-closed SHA-256 update verification and confined `FileProvider`; parameterized SQLite queries, strict TLS verification, and least-privilege SHA-pinned CI workflow.
+- **Known Limitations:** LAN sync and `python -m http.server` use plaintext HTTP (trusted LAN only, stop immediately after use); production Android signing requires configuring `ANDROID_KEYSTORE_*` CI secrets; portable Windows `.exe` builds are not yet Authenticode-signed (verify via `SHA256SUMS.txt`); omitting the optional E2E passphrase stores JSON in `drive.appdata` without client-side encryption.

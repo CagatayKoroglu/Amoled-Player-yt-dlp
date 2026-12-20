@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
@@ -49,6 +51,17 @@ class UpdateService {
   static const String appVersion = '1.3.1';
   static const MethodChannel _channel = MethodChannel('com.ytmterminal/updater');
   static const int _maxRedirects = 5;
+  static const int maxApkBytes = 250 * 1024 * 1024; // 250 MB
+  static const int maxChecksumBytes = 64 * 1024; // 64 KB
+  static const int _maxReleaseJsonBytes = 2 * 1024 * 1024; // 2 MB
+  static final RegExp _githubRepoPattern = RegExp(
+    r'^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$',
+  );
+  static final RegExp _numericSegmentPattern = RegExp(r'^\d+$');
+  static final RegExp _manifestLinePattern = RegExp(
+    r'^([0-9a-fA-F]{64})[ \t]+\*?(.+)$',
+  );
+  static final RegExp _bareHashPattern = RegExp(r'^[0-9a-fA-F]{64}$');
 
   final Uri Function(String repo)? _releaseApiUriBuilder;
   final Future<Directory> Function()? _tempDirProvider;
@@ -99,13 +112,16 @@ class UpdateService {
   }) async {
     final repo = githubRepo.trim().replaceAll(RegExp(r'^/+|/+$'), '');
     final segments = repo.split('/');
-    if (segments.length != 2 ||
-        segments[0].isEmpty ||
-        segments[1].isEmpty) {
+    if (!_githubRepoPattern.hasMatch(repo) ||
+        segments.length != 2 ||
+        segments[0] == '.' ||
+        segments[0] == '..' ||
+        segments[1] == '.' ||
+        segments[1] == '..') {
       throw ArgumentError.value(
         githubRepo,
         'githubRepo',
-        'Expected "<owner>/<repo>" format.',
+        'Expected "<owner>/<repo>" format with [A-Za-z0-9._-] characters only.',
       );
     }
 
@@ -129,13 +145,21 @@ class UpdateService {
       request.headers.set(HttpHeaders.userAgentHeader, 'ytm-terminal-updater');
 
       final response = await request.close();
-      final body = await response.transform(utf8.decoder).join();
       if (response.statusCode != HttpStatus.ok) {
+        await response.drain<void>();
         throw HttpException(
           'GitHub API returned HTTP ${response.statusCode}',
           uri: uri,
         );
       }
+      final bodyBytes = await _readResponseBytesWithCap(
+        response,
+        _maxReleaseJsonBytes,
+      );
+      if (bodyBytes == null) {
+        throw StateError('GitHub release metadata exceeded size limit.');
+      }
+      final body = utf8.decode(bodyBytes);
 
       final data = jsonDecode(body) as Map<String, dynamic>;
       final rawTag = (data['tag_name'] as String? ?? '').trim();
@@ -164,8 +188,14 @@ class UpdateService {
         );
       }
 
-      final hasUpdate =
-          latestVersion.isNotEmpty && isNewerVersion(latestVersion, appVersion);
+      bool hasUpdate = false;
+      if (latestVersion.isNotEmpty) {
+        try {
+          hasUpdate = isNewerVersion(latestVersion, appVersion);
+        } on FormatException {
+          hasUpdate = false;
+        }
+      }
 
       return UpdateInfo(
         hasUpdate: hasUpdate,
@@ -198,20 +228,30 @@ class UpdateService {
     }
   }
 
-  /// Downloads an APK from [url] into a temporary file, reporting progress in
-  /// `[0.0, 1.0]`, verifying APK/ZIP (`PK`) magic bytes and optional
-  /// [expectedSha256], and returning the local file path.
+  /// Downloads an APK from [url] into `<temp/cacheDir>/updates/<unique>.apk`,
+  /// reporting progress in `[0.0, 1.0]`, verifying APK/ZIP (`PK`) magic bytes,
+  /// enforcing a 250 MB size cap, and verifying [expectedSha256].
+  ///
+  /// Fails closed with a [StateError] when [expectedSha256] is omitted unless
+  /// [allowUnverified] is explicitly set to `true`.
   Future<String> downloadApk(
     String url, {
     void Function(double progress)? onProgress,
     String? expectedSha256,
     String? fileName,
+    bool allowUnverified = false,
   }) async {
     final initialUri = validateDownloadUrl(url);
     final normalizedExpected =
         (expectedSha256 != null && expectedSha256.trim().isNotEmpty)
             ? _normalizeExpectedSha256(expectedSha256)
             : null;
+    if (normalizedExpected == null && !allowUnverified) {
+      throw StateError(
+        'SHA-256 checksum is required to verify this APK download. '
+        'Refusing to proceed without verification unless allowUnverified is enabled.',
+      );
+    }
 
     final client = HttpClient()
       ..autoUncompress = false
@@ -220,36 +260,55 @@ class UpdateService {
     try {
       final response = await _getWithValidatedRedirects(client, initialUri);
       if (response.statusCode != HttpStatus.ok) {
+        await response.drain<void>();
         throw HttpException(
           'APK download failed with HTTP ${response.statusCode}',
           uri: initialUri,
         );
       }
 
+      final totalBytes = response.contentLength;
+      if (totalBytes > maxApkBytes) {
+        throw StateError(
+          'APK download exceeds maximum allowed size (${maxApkBytes ~/ (1024 * 1024)} MB).',
+        );
+      }
+
       final tempDir = _tempDirProvider != null
           ? await _tempDirProvider()
           : await getTemporaryDirectory();
+      final updatesDir = Directory(p.join(tempDir.path, 'updates'));
+      await updatesDir.create(recursive: true);
       final safeName = _sanitizeFileName(fileName ?? 'ytm_terminal_update.apk');
-      final filePath = p.join(tempDir.path, safeName);
+      final nonce = Random.secure()
+          .nextInt(0x1000000)
+          .toRadixString(16)
+          .padLeft(6, '0');
+      final uniqueName = '${DateTime.now().microsecondsSinceEpoch}_${nonce}_$safeName';
+      final filePath = p.join(updatesDir.path, uniqueName);
       downloadedFile = File(filePath);
       final sink = downloadedFile.openWrite();
 
       final digestSink = _DigestSink();
       final hashInput = sha256.startChunkedConversion(digestSink);
       final headerBytes = <int>[];
-      final totalBytes = response.contentLength;
       var receivedBytes = 0;
 
       try {
         await for (final chunk in response) {
           if (chunk.isEmpty) continue;
+          receivedBytes += chunk.length;
+          if (receivedBytes > maxApkBytes) {
+            throw StateError(
+              'APK download exceeded maximum allowed size (${maxApkBytes ~/ (1024 * 1024)} MB).',
+            );
+          }
           sink.add(chunk);
           hashInput.add(chunk);
           if (headerBytes.length < 2) {
             final need = 2 - headerBytes.length;
             headerBytes.addAll(chunk.take(need));
           }
-          receivedBytes += chunk.length;
           if (totalBytes > 0) {
             onProgress?.call((receivedBytes / totalBytes).clamp(0.0, 1.0));
           } else {
@@ -273,7 +332,8 @@ class UpdateService {
       }
 
       final actualSha256 = digestSink.value?.toString().toLowerCase() ?? '';
-      if (normalizedExpected != null && actualSha256 != normalizedExpected) {
+      if (normalizedExpected != null &&
+          !_constantTimeEquals(actualSha256, normalizedExpected)) {
         await _deleteQuietly(downloadedFile);
         throw StateError(
           'APK SHA-256 verification failed: expected $normalizedExpected, '
@@ -294,22 +354,36 @@ class UpdateService {
   }
 
   /// Downloads an APK directly from an HTTPS or local LAN HTTP URL, verifying
-  /// APK header magic bytes and optional [expectedSha256].
+  /// APK header magic bytes and [expectedSha256] (unless [allowUnverified] is
+  /// explicitly set to `true`).
+  ///
+  /// Note: Android's `networkSecurityConfig` permits OS-level cleartext HTTP
+  /// only for `127.0.0.1` / `localhost`. Plain HTTP to RFC1918 LAN addresses
+  /// is unencrypted and should only be used on trusted networks with SHA-256
+  /// verification.
   Future<String> downloadFromDirectUrl(
     String apkUrl, {
     void Function(double progress)? onProgress,
     String? expectedSha256,
+    bool allowUnverified = false,
   }) {
     validateDownloadUrl(apkUrl);
     return downloadApk(
       apkUrl,
       onProgress: onProgress,
       expectedSha256: expectedSha256,
+      allowUnverified: allowUnverified,
     );
   }
 
   /// Triggers the native Android installer for an already-downloaded APK file.
-  Future<void> installApk(String filePath) async {
+  /// When [expectedSha256] is provided, it is forwarded to the native Android
+  /// layer for pre-install verification.
+  Future<void> installApk(String filePath, {String? expectedSha256}) async {
+    final normalizedExpected =
+        (expectedSha256 != null && expectedSha256.trim().isNotEmpty)
+            ? _normalizeExpectedSha256(expectedSha256)
+            : null;
     final file = File(filePath);
     if (!await file.exists()) {
       throw StateError('APK file does not exist: $filePath');
@@ -323,7 +397,10 @@ class UpdateService {
       await _apkInstaller(filePath);
       return;
     }
-    await _channel.invokeMethod('installApk', {'path': filePath});
+    await _channel.invokeMethod('installApk', {
+      'path': filePath,
+      if (normalizedExpected != null) 'expectedSha256': normalizedExpected,
+    });
   }
 
   /// Backwards-compatible helper that downloads the APK from [url], reports
@@ -333,13 +410,15 @@ class UpdateService {
     String url,
     void Function(double progress) onProgress, {
     String? expectedSha256,
+    bool allowUnverified = false,
   }) async {
     final filePath = await downloadApk(
       url,
       onProgress: onProgress,
       expectedSha256: expectedSha256,
+      allowUnverified: allowUnverified,
     );
-    await installApk(filePath);
+    await installApk(filePath, expectedSha256: expectedSha256);
   }
 
   /// Validates that [rawUrl] uses `https://`, or `http://` restricted strictly
@@ -527,25 +606,55 @@ class UpdateService {
   }
 
   /// Parses a SHA-256 hex string from a `.sha256` / `sha256sum` text file.
+  ///
+  /// When [assetName] is provided, only lines matching `<64-hex> [* ]<basename>`
+  /// (exact basename match) are accepted — there is no fallback to arbitrary
+  /// 64-hex tokens elsewhere in the manifest.
+  /// When [assetName] is omitted, only a single bare 64-hex line is accepted.
   static String? extractSha256FromText(String text, {String? assetName}) {
     final lines = const LineSplitter().convert(text);
-    final hexPattern = RegExp(r'\b([0-9a-fA-F]{64})\b');
-    final target = assetName?.toLowerCase();
+    final targetBase = assetName?.trim().isNotEmpty == true
+        ? assetName!.trim().split(RegExp(r'[\\/]')).last.toLowerCase()
+        : null;
 
-    if (target != null && target.isNotEmpty) {
-      for (final line in lines) {
-        if (line.toLowerCase().contains(target)) {
-          final match = hexPattern.firstMatch(line);
-          if (match != null) return match.group(1)!.toLowerCase();
+    if (targetBase != null && targetBase.isNotEmpty) {
+      for (final rawLine in lines) {
+        final line = rawLine.trim();
+        if (line.isEmpty || line.startsWith('#')) continue;
+        final match = _manifestLinePattern.firstMatch(line);
+        if (match == null) continue;
+        final hash = match.group(1)!.toLowerCase();
+        final entryPath = match.group(2)!.trim();
+        final entryBase = entryPath.split(RegExp(r'[\\/]')).last.toLowerCase();
+        if (entryBase == targetBase) {
+          return hash;
         }
       }
+      return null;
     }
 
-    for (final line in lines) {
-      final match = hexPattern.firstMatch(line.trim());
-      if (match != null) return match.group(1)!.toLowerCase();
+    final nonCommentLines = lines
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty && !l.startsWith('#'))
+        .toList();
+    if (nonCommentLines.length == 1 &&
+        _bareHashPattern.hasMatch(nonCommentLines.first)) {
+      return nonCommentLines.first.toLowerCase();
     }
     return null;
+  }
+
+  /// Validates a redirect target, forbidding `https -> http` downgrades and
+  /// enforcing [validateDownloadUrl] on the target.
+  static Uri validateRedirectTarget(Uri currentUri, Uri nextUri) {
+    if (currentUri.scheme.toLowerCase() == 'https' &&
+        nextUri.scheme.toLowerCase() == 'http') {
+      throw HttpException(
+        'Refusing insecure HTTPS-to-HTTP redirect downgrade',
+        uri: nextUri,
+      );
+    }
+    return validateDownloadUrl(nextUri.toString());
   }
 
   Future<HttpClientResponse> _getWithValidatedRedirects(
@@ -574,7 +683,7 @@ class UpdateService {
           );
         }
         final nextUri = currentUri.resolve(location);
-        currentUri = validateDownloadUrl(nextUri.toString());
+        currentUri = validateRedirectTarget(currentUri, nextUri);
         continue;
       }
       return response;
@@ -625,10 +734,12 @@ class UpdateService {
         await response.drain<void>();
         return null;
       }
-      final body = await response
-          .transform(utf8.decoder)
-          .join()
-          .timeout(const Duration(seconds: 5));
+      final bodyBytes = await _readResponseBytesWithCap(
+        response,
+        maxChecksumBytes,
+      ).timeout(const Duration(seconds: 5));
+      if (bodyBytes == null) return null;
+      final body = utf8.decode(bodyBytes);
       return extractSha256FromText(body, assetName: apkName);
     } catch (_) {
       return null;
@@ -663,10 +774,18 @@ class UpdateService {
     final coreStr = dashIndex == -1 ? stripped : stripped.substring(0, dashIndex);
     final preStr = dashIndex == -1 ? '' : stripped.substring(dashIndex + 1);
 
-    final core = coreStr
-        .split('.')
-        .map((part) => int.tryParse(part.trim()) ?? 0)
-        .toList();
+    if (coreStr.trim().isEmpty) {
+      throw FormatException('Invalid version string: "$raw"');
+    }
+    final core = coreStr.split('.').map((part) {
+      final cleaned = part.trim();
+      if (!_numericSegmentPattern.hasMatch(cleaned)) {
+        throw FormatException(
+          'Invalid numeric version segment "$cleaned" in "$raw"',
+        );
+      }
+      return int.parse(cleaned);
+    }).toList();
     final preRelease = preStr.isEmpty
         ? const <String>[]
         : preStr
@@ -676,6 +795,34 @@ class UpdateService {
               .toList();
 
     return (core: core, preRelease: preRelease);
+  }
+
+  static Future<List<int>?> _readResponseBytesWithCap(
+    HttpClientResponse response,
+    int maxBytes,
+  ) async {
+    if (response.contentLength > maxBytes) {
+      return null;
+    }
+    final builder = BytesBuilder(copy: false);
+    var total = 0;
+    await for (final chunk in response) {
+      total += chunk.length;
+      if (total > maxBytes) {
+        return null;
+      }
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  }
+
+  static bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
   }
 
   static bool _matchesAbi(String fileNameLower, String abiLower) {

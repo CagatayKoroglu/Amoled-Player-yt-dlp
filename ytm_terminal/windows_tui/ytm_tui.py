@@ -32,7 +32,7 @@ class TrackRow(ListItem):
             f" {prefix}  {track.title} — {track.artist} "
             f"[{track.source_type}]   {dur}  {fav}"
         )
-        super().__init__(Label(text))
+        super().__init__(Label(text, markup=False))
         self.track = track
         if is_current:
             self.add_class("current-track")
@@ -162,21 +162,22 @@ class YtmTerminalApp(App[None]):
         return None
 
     def compose(self) -> ComposeResult:
-        yield Static("", id="header")
+        yield Static("", id="header", markup=False)
         with Horizontal(id="search-bar"):
             yield Input(
                 placeholder="> ara: sarki, sanatci, youtube... (kisayol: /)",
                 id="search-input",
             )
-        yield Static("", id="tabs")
-        yield Static("# ready", id="status")
+        yield Static("", id="tabs", markup=False)
+        yield Static("# ready", id="status", markup=False)
         yield ListView(id="track-list")
         with Vertical(id="footer-player"):
-            yield Static("[IDLE] sarki secilmedi", id="now-playing")
-            yield Static("[----------------------] 00:00/00:00", id="progress-line")
+            yield Static("[IDLE] sarki secilmedi", id="now-playing", markup=False)
+            yield Static("[----------------------] 00:00/00:00", id="progress-line", markup=False)
             yield Static(
                 "[Space:Oynat] [n:Sonraki] [p:Onceki] [f:Favori] [a:Kuyruk] [r:Radyo] [l:Kalite] [q:Cikis]",
                 id="controls-hint",
+                markup=False,
             )
 
     def on_mount(self) -> None:

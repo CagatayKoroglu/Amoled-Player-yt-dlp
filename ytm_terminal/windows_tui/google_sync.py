@@ -7,8 +7,10 @@ import base64
 import ctypes
 import hashlib
 import hmac
+import html as html_lib
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -18,7 +20,7 @@ import webbrowser
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
@@ -49,6 +51,19 @@ _K_LAST_SYNCED_MS = "google_last_synced_ms"
 
 _DPAPI_ENTROPY = b"ytm_terminal_google_sync_dpapi_v1"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
+_MAX_ENVELOPE_BYTES = 10 * 1024 * 1024
+_DRIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _validate_drive_file_id(file_id: str | None) -> str | None:
+    if not file_id:
+        return None
+    cleaned = file_id.strip()
+    if not cleaned:
+        return None
+    if not _DRIVE_FILE_ID_RE.match(cleaned):
+        return None
+    return cleaned
 
 
 def _app_base_dir() -> Path:
@@ -211,20 +226,36 @@ class DpapiSecureVault(SecureVault):
         self.vault_path = Path(vault_path)
         self._lock = threading.Lock()
 
+    def _backup_corrupt_locked(self) -> Path | None:
+        if not self.vault_path.exists():
+            return None
+        backup_path = self.vault_path.with_name(
+            f"{self.vault_path.name}.corrupt.{int(time.time())}"
+        )
+        try:
+            os.replace(self.vault_path, backup_path)
+            return backup_path
+        except OSError:
+            return None
+
     def _load_locked(self) -> dict[str, str]:
         if not self.vault_path.exists():
             return {}
         try:
             encrypted = self.vault_path.read_bytes()
             if not encrypted:
-                return {}
+                raise ValueError("Vault file is empty")
             plaintext = dpapi_unprotect(encrypted)
             parsed = json.loads(plaintext.decode("utf-8"))
-            if isinstance(parsed, dict):
-                return {str(k): str(v) for k, v in parsed.items() if v is not None}
-        except Exception:
-            return {}
-        return {}
+            if not isinstance(parsed, dict):
+                raise ValueError("Vault JSON root is not an object")
+            return {str(k): str(v) for k, v in parsed.items() if v is not None}
+        except Exception as exc:
+            backup = self._backup_corrupt_locked()
+            detail = f" (yedek: {backup.name})" if backup else ""
+            raise RuntimeError(
+                f"Şifreli DPAPI kasası okunamadı ve veri kaybını önlemek için korundu{detail}."
+            ) from exc
 
     def _save_locked(self, data: dict[str, str]) -> None:
         self.vault_path.parent.mkdir(parents=True, exist_ok=True)
@@ -420,6 +451,11 @@ def unwrap_payload(
 
     is_encrypted = envelope.get("encrypted") is True
     if not is_encrypted:
+        if passphrase:
+            raise RuntimeError(
+                "Güvenlik uyarısı: Yerel uçtan uca şifreleme parolası ayarlı, "
+                "ancak uzak senkronizasyon dosyası şifresiz (downgrade reddedildi)."
+            )
         payload = envelope.get("payload")
         expected_sha = envelope.get("sha256")
         if not isinstance(payload, dict) or not isinstance(expected_sha, str) or not expected_sha:
@@ -444,13 +480,20 @@ def unwrap_payload(
     if not isinstance(iterations, int) or isinstance(iterations, bool) or not (1000 <= iterations <= 1000000):
         raise ValueError("Geçersiz şifreleme iterasyon değeri.")
 
+    ct_b64 = envelope.get("ciphertext")
+    if not isinstance(ct_b64, str) or len(ct_b64) > _MAX_ENVELOPE_BYTES:
+        raise ValueError("Şifreli senkronizasyon paketi geçersiz veya boyut sınırını aşıyor.")
+
     try:
         salt = base64.b64decode(envelope["salt"], validate=True)
         nonce = base64.b64decode(envelope["nonce"], validate=True)
-        ciphertext = base64.b64decode(envelope["ciphertext"], validate=True)
+        ciphertext = base64.b64decode(ct_b64, validate=True)
         provided_mac = base64.b64decode(envelope["mac"], validate=True)
     except Exception as exc:
         raise ValueError("Şifreli senkronizasyon paketi eksik veya bozuk.") from exc
+
+    if len(ciphertext) > _MAX_ENVELOPE_BYTES:
+        raise ValueError("Şifreli senkronizasyon verisi boyut sınırını aşıyor.")
 
     if len(salt) != 16 or len(nonce) != 16 or len(provided_mac) != 32:
         raise ValueError("Şifreli paket parametre boyutları geçersiz.")
@@ -492,12 +535,14 @@ def _extract_google_error(resp: requests.Response) -> str:
 
 
 def _render_callback_html(title: str, message: str) -> bytes:
+    safe_title = html_lib.escape(title, quote=True)
+    safe_message = html_lib.escape(message, quote=True)
     html = f"""<!DOCTYPE html>
 <html lang="tr">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>YTM Terminal — {title}</title>
+  <title>YTM Terminal — {safe_title}</title>
   <style>
     body {{
       background: #000000;
@@ -525,8 +570,8 @@ def _render_callback_html(title: str, message: str) -> bytes:
 </head>
 <body>
   <div class="card">
-    <h1>{title}</h1>
-    <p>{message}</p>
+    <h1>{safe_title}</h1>
+    <p>{safe_message}</p>
   </div>
 </body>
 </html>"""
@@ -636,6 +681,8 @@ class GoogleSyncService:
         result_box: dict[str, Any] = {"code": None, "error": None}
 
         class CallbackHandler(BaseHTTPRequestHandler):
+            timeout = 10
+
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
@@ -643,25 +690,25 @@ class GoogleSyncService:
                 parsed = urllib.parse.urlparse(self.path)
                 if parsed.path != "/oauth2callback":
                     self.send_response(404)
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     return
                 if done_event.is_set():
                     self.send_response(410)
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     return
 
                 params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
                 returned_state = (params.get("state") or [""])[0]
-                if not hmac.compare_digest(returned_state, expected_state):
+                if not returned_state or not hmac.compare_digest(returned_state, expected_state):
                     body = _render_callback_html(
                         "Güvenlik Doğrulaması Başarısız",
-                        "OAuth güvenlik anahtarı (state) eşleşmedi. Bu pencereyi kapatıp tekrar deneyin.",
+                        "OAuth güvenlik anahtarı (state) eşleşmedi. Geçerli giriş oturumu devam ediyor.",
                     )
                     self._send_html(400, body)
-                    result_box["error"] = RuntimeError(
-                        "OAuth güvenlik doğrulaması (state) başarısız oldu."
-                    )
-                    done_event.set()
                     return
 
                 oauth_err = (params.get("error") or [""])[0]
@@ -700,13 +747,19 @@ class GoogleSyncService:
             def _send_html(self, status: int, body: bytes) -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; style-src 'unsafe-inline'",
+                )
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
-        server = HTTPServer(("127.0.0.1", 0), CallbackHandler)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), CallbackHandler)
+        server.daemon_threads = True
+        server.timeout = 10
         port = int(server.server_address[1])
         redirect_uri = f"http://127.0.0.1:{port}/oauth2callback"
         auth_url = build_authorization_uri(
@@ -762,7 +815,7 @@ class GoogleSyncService:
 
         if not access_token:
             raise RuntimeError("Google erişim anahtarı (access_token) döndürmedi.")
-        if granted_scope and SCOPE_APP_DATA not in granted_scope.split():
+        if not granted_scope or SCOPE_APP_DATA not in granted_scope.split():
             raise RuntimeError(
                 f"Gerekli minimum izin ({SCOPE_APP_DATA}) verilmedi. Bağlantı reddedildi."
             )
@@ -798,7 +851,10 @@ class GoogleSyncService:
                 resp = fn(access_token)
             return resp
 
-        file_id = self._vault.read(_K_DRIVE_FILE_ID)
+        stored_file_id = self._vault.read(_K_DRIVE_FILE_ID)
+        file_id = _validate_drive_file_id(stored_file_id)
+        if stored_file_id and not file_id:
+            self._vault.delete(_K_DRIVE_FILE_ID)
         if not file_id:
             file_id = self._find_sync_file_id(authorized_request)
 
@@ -829,7 +885,19 @@ class GoogleSyncService:
                     raise RuntimeError(
                         f"Google Drive senkronizasyon dosyası okunamadı ({dl_resp.status_code})."
                     )
-                text = dl_resp.text.strip()
+                dl_headers = getattr(dl_resp, "headers", None) or {}
+                cl_raw = dl_headers.get("Content-Length") if hasattr(dl_headers, "get") else None
+                if cl_raw is not None:
+                    try:
+                        if int(cl_raw) > _MAX_ENVELOPE_BYTES:
+                            raise ValueError("Google Drive senkronizasyon dosyası boyut sınırını aşıyor.")
+                    except ValueError as exc:
+                        if "boyut sınırını" in str(exc):
+                            raise
+                raw_text = dl_resp.text
+                if len(raw_text.encode("utf-8")) > _MAX_ENVELOPE_BYTES:
+                    raise ValueError("Google Drive senkronizasyon dosyası boyut sınırını aşıyor.")
+                text = raw_text.strip()
                 if text:
                     remote_envelope = json.loads(text)
                     if not isinstance(remote_envelope, dict):
@@ -901,8 +969,11 @@ class GoogleSyncService:
                     f"{_extract_google_error(create_resp)}"
                 )
             created = create_resp.json()
-            new_id = str(created.get("id") or "").strip()
-            if new_id:
+            new_id_raw = str(created.get("id") or "").strip()
+            if new_id_raw:
+                new_id = _validate_drive_file_id(new_id_raw)
+                if not new_id:
+                    raise ValueError("Google Drive geçersiz dosya kimliği döndürdü.")
                 file_id = new_id
                 self._vault.write(_K_DRIVE_FILE_ID, new_id)
 
@@ -1042,8 +1113,11 @@ class GoogleSyncService:
             )
         files = (resp.json() or {}).get("files") or []
         if files and isinstance(files[0], dict):
-            fid = str(files[0].get("id") or "").strip()
-            if fid:
+            fid_raw = str(files[0].get("id") or "").strip()
+            if fid_raw:
+                fid = _validate_drive_file_id(fid_raw)
+                if not fid:
+                    raise ValueError("Google Drive geçersiz dosya kimliği döndürdü.")
                 self._vault.write(_K_DRIVE_FILE_ID, fid)
                 return fid
         return None

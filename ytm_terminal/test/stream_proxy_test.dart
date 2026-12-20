@@ -77,7 +77,7 @@ void main() {
           totalBytes: payload.length,
           mimeType: 'audio/mp4',
         );
-      });
+      }, allowInsecureLoopbackUpstream: true);
 
       final client = HttpClient();
       try {
@@ -114,7 +114,7 @@ void main() {
           totalBytes: payload.length,
           mimeType: 'audio/webm',
         );
-      });
+      }, allowInsecureLoopbackUpstream: true);
 
       final client = HttpClient();
       try {
@@ -143,7 +143,7 @@ void main() {
           totalBytes: payload.length,
           mimeType: 'audio/mp4',
         );
-      });
+      }, allowInsecureLoopbackUpstream: true);
 
       final client = HttpClient();
       try {
@@ -183,7 +183,7 @@ void main() {
           totalBytes: payload.length,
           mimeType: 'audio/mp4',
         );
-      });
+      }, allowInsecureLoopbackUpstream: true);
 
       final client = HttpClient();
       try {
@@ -233,7 +233,7 @@ void main() {
           totalBytes: payload.length,
           mimeType: 'audio/mp4',
         );
-      });
+      }, allowInsecureLoopbackUpstream: true);
 
       final client = HttpClient();
       try {
@@ -269,7 +269,7 @@ void main() {
           mimeType: 'audio/mp4; codecs="mp4a.40.2"',
           userAgent: LocalStreamProxy.iosUserAgent,
         );
-      });
+      }, allowInsecureLoopbackUpstream: true);
 
       final client = HttpClient();
       try {
@@ -307,7 +307,7 @@ void main() {
           totalBytes: payload.length,
           mimeType: 'audio/mp4',
         );
-      });
+      }, allowInsecureLoopbackUpstream: true);
 
       final client = HttpClient();
       try {
@@ -343,7 +343,7 @@ void main() {
           totalBytes: payload.length,
           mimeType: 'audio/mp4',
         );
-      });
+      }, allowInsecureLoopbackUpstream: true);
 
       final client = HttpClient();
       try {
@@ -360,6 +360,74 @@ void main() {
           'bytes 100-1023/1024',
         );
         expect(body, payload.sublist(100));
+      } finally {
+        client.close(force: true);
+        await proxy.close();
+      }
+    });
+
+    test('enforces session token, Host header, videoId format, and HTTPS upstream policy', () async {
+      final proxy = LocalStreamProxy((videoId,
+          {required lowDataMode, bool forceRefresh = false}) async {
+        return ProxyStreamSource(
+          url: Uri.parse('http://127.0.0.1:$upstreamPort/videoplayback?c=ANDROID'),
+          totalBytes: payload.length,
+          mimeType: 'audio/mp4',
+        );
+      });
+
+      final client = HttpClient();
+      try {
+        expect(
+          () => proxy.uriFor('../bad'),
+          throwsArgumentError,
+        );
+        expect(
+          LocalStreamProxy.isAllowedUpstreamUrl(
+            Uri.parse('http://rr1.googlevideo.com/videoplayback'),
+          ),
+          isFalse,
+        );
+        expect(
+          LocalStreamProxy.isAllowedUpstreamUrl(
+            Uri.parse('https://127.0.0.1/videoplayback'),
+          ),
+          isFalse,
+        );
+        expect(
+          LocalStreamProxy.isAllowedUpstreamUrl(
+            Uri.parse('https://evil.example/videoplayback'),
+          ),
+          isFalse,
+        );
+        expect(
+          LocalStreamProxy.isAllowedUpstreamUrl(
+            Uri.parse('https://rr1---sn-abc.googlevideo.com/videoplayback'),
+          ),
+          isTrue,
+        );
+
+        final proxyUri = await proxy.uriFor('sec12345');
+
+        // Missing token -> 403
+        final noTokUri = proxyUri.replace(queryParameters: {'id': 'sec12345'});
+        final noTokReq = await client.getUrl(noTokUri);
+        final noTokResp = await noTokReq.close();
+        await noTokResp.drain<void>();
+        expect(noTokResp.statusCode, HttpStatus.forbidden);
+
+        // Wrong Host header -> 403
+        final badHostReq = await client.getUrl(proxyUri);
+        badHostReq.headers.set(HttpHeaders.hostHeader, 'evil.example');
+        final badHostResp = await badHostReq.close();
+        await badHostResp.drain<void>();
+        expect(badHostResp.statusCode, HttpStatus.forbidden);
+
+        // Valid token & Host, but default proxy rejects http://127.0.0.1 upstream -> 502
+        final req = await client.getUrl(proxyUri);
+        final resp = await req.close();
+        await resp.drain<void>();
+        expect(resp.statusCode, HttpStatus.badGateway);
       } finally {
         client.close(force: true);
         await proxy.close();

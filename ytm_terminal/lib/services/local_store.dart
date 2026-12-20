@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -70,6 +71,23 @@ class BlockedArtist {
 
 /// Portable SQLite storage for favorites, history, and custom playlists.
 class LocalStore {
+  static const int maxSyncJsonBytes = 5 * 1024 * 1024;
+  static const int maxSyncFavorites = 10000;
+  static const int maxSyncArtists = 5000;
+  static const int maxSyncBlockedArtists = 5000;
+  static const int maxSyncPlaylists = 500;
+  static const int maxSyncTracksPerPlaylist = 10000;
+  static const int maxSyncTotalTracks = 10000;
+  static const int maxShortTextLength = 200;
+  static const int maxIdLength = 128;
+  static const int maxArtistKeyLength = 256;
+  static const int maxDurationSeconds = 864000;
+
+  static final RegExp validVideoIdRegex = RegExp(r'^[A-Za-z0-9_-]{6,32}$');
+  static final RegExp _validSourceTypeRegex = RegExp(r'^[A-Z0-9_-]{1,24}$');
+  static final RegExp _controlCharsRegex =
+      RegExp(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]');
+
   final String? _customDbPath;
   Database? _db;
 
@@ -206,6 +224,15 @@ class LocalStore {
       'app_prefs',
       {'key': key, 'value': value},
       conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> deletePref(String key) async {
+    final db = await _database();
+    await db.delete(
+      'app_prefs',
+      where: 'key = ?',
+      whereArgs: [key],
     );
   }
 
@@ -523,116 +550,198 @@ class LocalStore {
     };
   }
 
+  static String? _safeId(Object? value, {int maxLen = maxIdLength}) {
+    if (value is! String) return null;
+    final clean = value.trim();
+    if (clean.isEmpty ||
+        clean.length > maxLen ||
+        RegExp(r'\s').hasMatch(clean) ||
+        _controlCharsRegex.hasMatch(clean)) {
+      return null;
+    }
+    return clean;
+  }
+
+  static String? _safeVideoId(Object? value) {
+    if (value is! String) return null;
+    final clean = value.trim();
+    return validVideoIdRegex.hasMatch(clean) ? clean : null;
+  }
+
+  static String? _safeText(
+    Object? value, {
+    int maxLen = maxShortTextLength,
+  }) {
+    if (value is! String) return null;
+    final clean = value.trim();
+    if (clean.isEmpty || _controlCharsRegex.hasMatch(clean)) return null;
+    return clean.length > maxLen ? clean.substring(0, maxLen) : clean;
+  }
+
+  static int? _safeDuration(Object? value) {
+    if (value is! int) return null;
+    if (value < 0 || value > maxDurationSeconds) return null;
+    return value;
+  }
+
+  static String _safeSourceType(Object? value) {
+    if (value is! String) return 'SONG';
+    final clean = value.trim().toUpperCase();
+    return _validSourceTypeRegex.hasMatch(clean) ? clean : 'SONG';
+  }
+
+  Future<void> importSyncJson(String rawJson) async {
+    if (rawJson.length > maxSyncJsonBytes ||
+        utf8.encode(rawJson).length > maxSyncJsonBytes) {
+      throw ArgumentError('JSON verisi izin verilen boyut sınırını (5 MiB) aşıyor.');
+    }
+    final decoded = jsonDecode(rawJson);
+    if (decoded is! Map) {
+      throw ArgumentError('Geçersiz JSON formatı');
+    }
+    await mergeSyncSnapshot(Map<String, dynamic>.from(decoded));
+  }
+
   Future<void> mergeSyncSnapshot(Map<String, dynamic> data) async {
     final db = await _database();
     final now = DateTime.now().millisecondsSinceEpoch;
 
     await db.transaction((txn) async {
-      final favs = (data['favorites'] as List?) ?? const [];
-      for (final raw in favs) {
-        if (raw is! Map) continue;
-        final map = Map<String, dynamic>.from(raw);
-        final vid = map['videoId'] as String?;
-        final title = map['title'] as String?;
-        final artist = map['artist'] as String?;
-        if (vid == null || title == null || artist == null) continue;
-        await txn.insert(
-          'favorites',
-          {
-            'videoId': vid,
-            'title': title,
-            'artist': artist,
-            'durationSeconds': map['durationSeconds'] as int?,
-            'sourceType': (map['sourceType'] as String?) ?? 'SONG',
-            'addedAt': now,
-          },
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
-      }
-
-      final artists = (data['followedArtists'] as List?) ?? const [];
-      for (final raw in artists) {
-        if (raw is! Map) continue;
-        final aid = raw['artistId'] as String?;
-        final name = raw['name'] as String?;
-        if (aid == null || name == null || name.trim().isEmpty) continue;
-        await txn.insert(
-          'followed_artists',
-          {
-            'artistId': aid,
-            'name': name.trim(),
-            'followedAt': now,
-          },
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
-      }
-
-      final blockedList = (data['blockedArtists'] as List?) ?? const [];
-      for (final raw in blockedList) {
-        if (raw is! Map) continue;
-        final name = (raw['name'] as String?)?.trim();
-        if (name == null || name.isEmpty) continue;
-        final aid = (raw['artistId'] as String?)?.trim();
-        final key = (raw['artistKey'] as String?)?.trim();
-        final finalKey = (key != null && key.isNotEmpty)
-            ? key
-            : BlockedArtist.buildKey(artistId: aid, name: name);
-        await txn.insert(
-          'blocked_artists',
-          {
-            'artistKey': finalKey,
-            'artistId': (aid != null && aid.isNotEmpty) ? aid : null,
-            'name': name,
-            'blockedAt': now,
-          },
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
-      }
-
-      final playlists = (data['playlists'] as List?) ?? const [];
-      for (final raw in playlists) {
-        if (raw is! Map) continue;
-        final plName = (raw['name'] as String?)?.trim();
-        if (plName == null || plName.isEmpty) continue;
-
-        final existing = await txn.query(
-          'playlists',
-          columns: ['id'],
-          where: 'LOWER(name) = LOWER(?)',
-          whereArgs: [plName],
-          limit: 1,
-        );
-        final int plId;
-        if (existing.isNotEmpty) {
-          plId = existing.first['id'] as int;
-        } else {
-          plId = await txn.insert('playlists', {
-            'name': plName,
-            'createdAt': now,
-          });
-        }
-
-        final tracks = (raw['tracks'] as List?) ?? const [];
-        for (final tRaw in tracks) {
-          if (tRaw is! Map) continue;
-          final tMap = Map<String, dynamic>.from(tRaw);
-          final vid = tMap['videoId'] as String?;
-          final title = tMap['title'] as String?;
-          final artist = tMap['artist'] as String?;
+      final rawFavs = data['favorites'];
+      if (rawFavs is List) {
+        var favCount = 0;
+        for (final raw in rawFavs) {
+          if (favCount >= maxSyncFavorites) break;
+          if (raw is! Map) continue;
+          final vid = _safeVideoId(raw['videoId']);
+          final title = _safeText(raw['title']);
+          final artist = _safeText(raw['artist']);
           if (vid == null || title == null || artist == null) continue;
+          favCount++;
           await txn.insert(
-            'playlist_tracks',
+            'favorites',
             {
-              'playlistId': plId,
               'videoId': vid,
               'title': title,
               'artist': artist,
-              'durationSeconds': tMap['durationSeconds'] as int?,
-              'sourceType': (tMap['sourceType'] as String?) ?? 'SONG',
+              'durationSeconds': _safeDuration(raw['durationSeconds']),
+              'sourceType': _safeSourceType(raw['sourceType']),
               'addedAt': now,
             },
             conflictAlgorithm: ConflictAlgorithm.ignore,
           );
+        }
+      }
+
+      final rawArtists = data['followedArtists'];
+      if (rawArtists is List) {
+        var artistCount = 0;
+        for (final raw in rawArtists) {
+          if (artistCount >= maxSyncArtists) break;
+          if (raw is! Map) continue;
+          final aid = _safeId(raw['artistId']);
+          final name = _safeText(raw['name']);
+          if (aid == null || name == null) continue;
+          artistCount++;
+          await txn.insert(
+            'followed_artists',
+            {
+              'artistId': aid,
+              'name': name,
+              'followedAt': now,
+            },
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        }
+      }
+
+      final rawBlocked = data['blockedArtists'];
+      if (rawBlocked is List) {
+        var blockedCount = 0;
+        for (final raw in rawBlocked) {
+          if (blockedCount >= maxSyncBlockedArtists) break;
+          if (raw is! Map) continue;
+          final name = _safeText(raw['name']);
+          if (name == null) continue;
+          final aid = _safeId(raw['artistId']);
+          final keyRaw = _safeText(raw['artistKey'], maxLen: maxArtistKeyLength);
+          final finalKey = (keyRaw != null && keyRaw.isNotEmpty)
+              ? keyRaw
+              : BlockedArtist.buildKey(artistId: aid, name: name);
+          blockedCount++;
+          await txn.insert(
+            'blocked_artists',
+            {
+              'artistKey': finalKey,
+              'artistId': aid,
+              'name': name,
+              'blockedAt': now,
+            },
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        }
+      }
+
+      final rawPlaylists = data['playlists'];
+      if (rawPlaylists is List) {
+        var playlistCount = 0;
+        var totalTracks = 0;
+        for (final raw in rawPlaylists) {
+          if (playlistCount >= maxSyncPlaylists ||
+              totalTracks >= maxSyncTotalTracks) {
+            break;
+          }
+          if (raw is! Map) continue;
+          final plName = _safeText(raw['name']);
+          if (plName == null) continue;
+          playlistCount++;
+
+          final existing = await txn.query(
+            'playlists',
+            columns: ['id'],
+            where: 'LOWER(name) = LOWER(?)',
+            whereArgs: [plName],
+            limit: 1,
+          );
+          final int plId;
+          if (existing.isNotEmpty) {
+            plId = existing.first['id'] as int;
+          } else {
+            plId = await txn.insert('playlists', {
+              'name': plName,
+              'createdAt': now,
+            });
+          }
+
+          final tracks = raw['tracks'];
+          if (tracks is! List) continue;
+          var plTrackCount = 0;
+          for (final tRaw in tracks) {
+            if (plTrackCount >= maxSyncTracksPerPlaylist ||
+                totalTracks >= maxSyncTotalTracks) {
+              break;
+            }
+            if (tRaw is! Map) continue;
+            final vid = _safeVideoId(tRaw['videoId']);
+            final title = _safeText(tRaw['title']);
+            final artist = _safeText(tRaw['artist']);
+            if (vid == null || title == null || artist == null) continue;
+            plTrackCount++;
+            totalTracks++;
+            await txn.insert(
+              'playlist_tracks',
+              {
+                'playlistId': plId,
+                'videoId': vid,
+                'title': title,
+                'artist': artist,
+                'durationSeconds': _safeDuration(tRaw['durationSeconds']),
+                'sourceType': _safeSourceType(tRaw['sourceType']),
+                'addedAt': now,
+              },
+              conflictAlgorithm: ConflictAlgorithm.ignore,
+            );
+          }
         }
       }
     });

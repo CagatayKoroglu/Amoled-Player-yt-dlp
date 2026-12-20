@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
@@ -113,6 +114,16 @@ class GoogleSyncService {
   static const String cipherAlgorithm =
       'PBKDF2-HMAC-SHA256+HMAC-SHA256-CTR+HMAC-SHA256';
   static const int defaultPbkdf2Iterations = 100000;
+  static const int maxEnvelopeBytes = 10 * 1024 * 1024;
+  static const int maxApiResponseBytes = 2 * 1024 * 1024;
+  static const int maxCiphertextBase64Length = (maxEnvelopeBytes * 4) ~/ 3 + 1024;
+  static const String githubTokenKey = 'github_token';
+
+  static final RegExp _driveFileIdRegex = RegExp(r'^[A-Za-z0-9_-]{1,256}$');
+  static final RegExp _unsafeBrowserUrlChars =
+      RegExp(r'''[\s"'<>\\`|\x00-\x1f\x7f]''');
+  static final RegExp _oauthErrorCodeRegex = RegExp(r'^[A-Za-z0-9_.-]{1,64}$');
+  static const HtmlEscape _htmlEscape = HtmlEscape();
 
   static const String _authEndpoint =
       'https://accounts.google.com/o/oauth2/v2/auth';
@@ -155,6 +166,8 @@ class GoogleSyncService {
         _launchBrowser = launchBrowser ?? _defaultLaunchBrowser,
         _oauthTimeout = oauthTimeout;
 
+  SecureVault get vault => _vault;
+
   static SecureVault _defaultVault() {
     if (Platform.isAndroid) {
       return const AndroidSecureVault();
@@ -163,27 +176,31 @@ class GoogleSyncService {
   }
 
   static Future<void> _defaultLaunchBrowser(Uri url) async {
-    if (url.scheme.toLowerCase() != 'https' || url.host.isEmpty) {
-      throw ArgumentError('Yalnızca geçerli https:// adresleri açılabilir.');
+    final rawUrl = url.toString();
+    if (url.scheme.toLowerCase() != 'https' ||
+        url.host.isEmpty ||
+        url.userInfo.isNotEmpty ||
+        _unsafeBrowserUrlChars.hasMatch(rawUrl)) {
+      throw ArgumentError('Yalnızca geçerli ve güvenli https:// adresleri açılabilir.');
     }
     if (Platform.isAndroid) {
       await _securityChannel.invokeMethod<bool>('openExternalUrl', {
-        'url': url.toString(),
+        'url': rawUrl,
       });
       return;
     }
     if (Platform.isWindows) {
       await Process.run(
         'rundll32',
-        ['url.dll,FileProtocolHandler', url.toString()],
+        ['url.dll,FileProtocolHandler', rawUrl],
       );
       return;
     }
     if (Platform.isMacOS) {
-      await Process.run('open', [url.toString()]);
+      await Process.run('open', [rawUrl]);
       return;
     }
-    await Process.run('xdg-open', [url.toString()]);
+    await Process.run('xdg-open', [rawUrl]);
   }
 
   void dispose() {
@@ -282,6 +299,14 @@ class GoogleSyncService {
 
     final sub = server.listen((HttpRequest request) async {
       try {
+        if (request.method != 'GET') {
+          request.response.statusCode = HttpStatus.methodNotAllowed;
+          request.response.headers.set('Allow', 'GET');
+          request.response.headers.set('Cache-Control', 'no-store');
+          request.response.headers.set('X-Content-Type-Options', 'nosniff');
+          await request.response.close();
+          return;
+        }
         if (request.uri.path != '/oauth2callback') {
           request.response.statusCode = HttpStatus.notFound;
           await request.response.close();
@@ -295,7 +320,8 @@ class GoogleSyncService {
 
         final params = request.uri.queryParameters;
         final returnedState = params['state'] ?? '';
-        if (!_constantTimeEquals(utf8.encode(returnedState), utf8.encode(state))) {
+        if (returnedState.isEmpty ||
+            !_constantTimeEquals(utf8.encode(returnedState), utf8.encode(state))) {
           _writeHtmlResponse(
             request.response,
             HttpStatus.badRequest,
@@ -303,23 +329,24 @@ class GoogleSyncService {
             'OAuth güvenlik anahtarı (state) eşleşmedi. Bu pencereyi kapatıp tekrar deneyin.',
           );
           await request.response.close();
-          codeCompleter.completeError(
-            StateError('OAuth güvenlik doğrulaması (state) başarısız oldu.'),
-          );
+          // Keep listening so a stray/local probe cannot abort an in-flight OAuth login.
           return;
         }
 
-        final error = params['error'];
-        if (error != null && error.isNotEmpty) {
+        final rawError = params['error'];
+        if (rawError != null && rawError.isNotEmpty) {
+          final safeError = _oauthErrorCodeRegex.hasMatch(rawError)
+              ? rawError
+              : 'access_denied';
           _writeHtmlResponse(
             request.response,
             HttpStatus.ok,
             'Bağlantı İptal Edildi',
-            'Google yetkilendirmesi iptal edildi ($error). Uygulamaya dönebilirsiniz.',
+            'Google yetkilendirmesi iptal edildi ($safeError). Uygulamaya dönebilirsiniz.',
           );
           await request.response.close();
           codeCompleter.completeError(
-            StateError('Google yetkilendirmesi iptal edildi: $error'),
+            StateError('Google yetkilendirmesi iptal edildi: $safeError'),
           );
           return;
         }
@@ -409,8 +436,8 @@ class GoogleSyncService {
     if (accessToken.isEmpty) {
       throw StateError('Google erişim anahtarı (access_token) döndürmedi.');
     }
-    if (grantedScope != null &&
-        grantedScope.isNotEmpty &&
+    if (grantedScope == null ||
+        grantedScope.isEmpty ||
         !grantedScope.split(RegExp(r'\s+')).contains(scopeAppData)) {
       throw StateError(
         'Gerekli minimum izin ($scopeAppData) verilmedi. Bağlantı reddedildi.',
@@ -459,6 +486,10 @@ class GoogleSyncService {
 
     // 1. Locate existing sync file in hidden appDataFolder.
     var fileId = await _vault.read(_kDriveFileId);
+    if (fileId != null && fileId.isNotEmpty && !_isValidDriveFileId(fileId)) {
+      await _vault.delete(_kDriveFileId);
+      fileId = null;
+    }
     if (fileId == null || fileId.isEmpty) {
       fileId = await _findSyncFileId(authorizedRequest);
     }
@@ -466,26 +497,26 @@ class GoogleSyncService {
     // 2. Download and decrypt/verify remote payload if file exists.
     Map<String, dynamic>? remotePayload;
     if (fileId != null && fileId.isNotEmpty) {
+      var safeId = _validateDriveFileId(fileId);
       var dlResp = await authorizedRequest(
-        (tok) => _httpClient
-            .get(
-              Uri.parse('$_driveFilesEndpoint/$fileId?alt=media'),
-              headers: {'Authorization': 'Bearer $tok'},
-            )
-            .timeout(const Duration(seconds: 25)),
+        (tok) => _getWithSizeLimit(
+          Uri.parse('$_driveFilesEndpoint/${Uri.encodeComponent(safeId)}?alt=media'),
+          headers: {'Authorization': 'Bearer $tok'},
+          maxBytes: maxEnvelopeBytes,
+        ).timeout(const Duration(seconds: 25)),
       );
 
       if (dlResp.statusCode == 404) {
         await _vault.delete(_kDriveFileId);
         fileId = await _findSyncFileId(authorizedRequest);
         if (fileId != null && fileId.isNotEmpty) {
+          safeId = _validateDriveFileId(fileId);
           dlResp = await authorizedRequest(
-            (tok) => _httpClient
-                .get(
-                  Uri.parse('$_driveFilesEndpoint/$fileId?alt=media'),
-                  headers: {'Authorization': 'Bearer $tok'},
-                )
-                .timeout(const Duration(seconds: 25)),
+            (tok) => _getWithSizeLimit(
+              Uri.parse('$_driveFilesEndpoint/${Uri.encodeComponent(safeId)}?alt=media'),
+              headers: {'Authorization': 'Bearer $tok'},
+              maxBytes: maxEnvelopeBytes,
+            ).timeout(const Duration(seconds: 25)),
           );
         }
       }
@@ -496,7 +527,7 @@ class GoogleSyncService {
             'Google Drive senkronizasyon dosyası okunamadı (${dlResp.statusCode}).',
           );
         }
-        final rawBody = _decodeUtf8(dlResp).trim();
+        final rawBody = _decodeUtf8(dlResp, maxBytes: maxEnvelopeBytes).trim();
         if (rawBody.isNotEmpty) {
           final remoteEnvelope = _parseJsonMap(rawBody);
           remotePayload = unwrapPayload(
@@ -517,10 +548,13 @@ class GoogleSyncService {
     final envelopeJson = jsonEncode(envelope);
 
     if (fileId != null && fileId.isNotEmpty) {
+      final safeId = _validateDriveFileId(fileId);
       final patchResp = await authorizedRequest(
         (tok) => _httpClient
             .patch(
-              Uri.parse('$_driveUploadEndpoint/$fileId?uploadType=media'),
+              Uri.parse(
+                '$_driveUploadEndpoint/${Uri.encodeComponent(safeId)}?uploadType=media',
+              ),
               headers: {
                 'Authorization': 'Bearer $tok',
                 'Content-Type': 'application/json; charset=utf-8',
@@ -571,8 +605,9 @@ class GoogleSyncService {
       final created = _parseJsonMap(_decodeUtf8(createResp));
       final newId = (created['id'] as String?)?.trim();
       if (newId != null && newId.isNotEmpty) {
-        fileId = newId;
-        await _vault.write(_kDriveFileId, newId);
+        final validatedNewId = _validateDriveFileId(newId);
+        fileId = validatedNewId;
+        await _vault.write(_kDriveFileId, validatedNewId);
       }
     }
 
@@ -622,7 +657,11 @@ class GoogleSyncService {
     } catch (_) {
       // Best-effort remote revoke; always wipe local vault in finally.
     } finally {
+      final savedGithubToken = await _vault.read(githubTokenKey);
       await _vault.clearAll();
+      if (savedGithubToken != null && savedGithubToken.isNotEmpty) {
+        await _vault.write(githubTokenKey, savedGithubToken);
+      }
     }
   }
 
@@ -757,8 +796,9 @@ class GoogleSyncService {
       if (first is Map && first['id'] is String) {
         final id = (first['id'] as String).trim();
         if (id.isNotEmpty) {
-          await _vault.write(_kDriveFileId, id);
-          return id;
+          final validatedId = _validateDriveFileId(id);
+          await _vault.write(_kDriveFileId, validatedId);
+          return validatedId;
         }
       }
     }
@@ -878,6 +918,12 @@ class GoogleSyncService {
 
     final isEncrypted = envelope['encrypted'] == true;
     if (!isEncrypted) {
+      if (passphrase != null && passphrase.isNotEmpty) {
+        throw StateError(
+          'Güvenlik nedeniyle şifresiz senkronizasyon verisi reddedildi: '
+          'bu cihazda uçtan uca şifreleme parolası aktif.',
+        );
+      }
       final payload = envelope['payload'];
       final expectedSha = envelope['sha256'];
       if (payload is! Map || expectedSha is! String || expectedSha.isEmpty) {
@@ -922,13 +968,22 @@ class GoogleSyncService {
         macB64 is! String) {
       throw const FormatException('Şifreli senkronizasyon paketi eksik alan içeriyor.');
     }
+    if (saltB64.length > 64 ||
+        nonceB64.length > 64 ||
+        macB64.length > 128 ||
+        ciphertextB64.length > maxCiphertextBase64Length) {
+      throw const FormatException('Şifreli senkronizasyon paketi boyut sınırını aşıyor.');
+    }
 
     final salt = Uint8List.fromList(base64Decode(saltB64));
     final nonce = Uint8List.fromList(base64Decode(nonceB64));
     final ciphertext = Uint8List.fromList(base64Decode(ciphertextB64));
     final providedMac = Uint8List.fromList(base64Decode(macB64));
 
-    if (salt.length != 16 || nonce.length != 16 || providedMac.length != 32) {
+    if (salt.length != 16 ||
+        nonce.length != 16 ||
+        providedMac.length != 32 ||
+        ciphertext.length > maxEnvelopeBytes) {
       throw const FormatException('Şifreli paket parametre boyutları geçersiz.');
     }
 
@@ -1120,7 +1175,56 @@ class GoogleSyncService {
     return diff == 0;
   }
 
-  static String _decodeUtf8(http.Response resp) {
+  static bool _isValidDriveFileId(String value) {
+    return _driveFileIdRegex.hasMatch(value.trim());
+  }
+
+  static String _validateDriveFileId(String rawId) {
+    final clean = rawId.trim();
+    if (!_driveFileIdRegex.hasMatch(clean)) {
+      throw const FormatException('Geçersiz Google Drive dosya kimliği.');
+    }
+    return clean;
+  }
+
+  Future<http.Response> _getWithSizeLimit(
+    Uri uri, {
+    Map<String, String>? headers,
+    required int maxBytes,
+  }) async {
+    final req = http.Request('GET', uri);
+    if (headers != null) {
+      req.headers.addAll(headers);
+    }
+    final streamed = await _httpClient.send(req);
+    final declaredLength = streamed.contentLength;
+    if (declaredLength != null && declaredLength > maxBytes) {
+      throw StateError('Google Drive dosyası izin verilen boyut sınırını aşıyor.');
+    }
+    final builder = BytesBuilder(copy: false);
+    var total = 0;
+    await for (final chunk in streamed.stream) {
+      total += chunk.length;
+      if (total > maxBytes) {
+        throw StateError('Google Drive dosyası izin verilen boyut sınırını aşıyor.');
+      }
+      builder.add(chunk);
+    }
+    return http.Response.bytes(
+      builder.takeBytes(),
+      streamed.statusCode,
+      headers: streamed.headers,
+      request: streamed.request,
+    );
+  }
+
+  static String _decodeUtf8(
+    http.Response resp, {
+    int maxBytes = maxApiResponseBytes,
+  }) {
+    if (resp.bodyBytes.length > maxBytes) {
+      throw StateError('Google API yanıtı izin verilen boyut sınırını aşıyor.');
+    }
     return utf8.decode(resp.bodyBytes, allowMalformed: true);
   }
 
@@ -1156,16 +1260,22 @@ class GoogleSyncService {
     String title,
     String message,
   ) {
+    final safeTitle = _htmlEscape.convert(title);
+    final safeMessage = _htmlEscape.convert(message);
     response.statusCode = statusCode;
     response.headers.contentType = ContentType.html;
     response.headers.set('Cache-Control', 'no-store');
     response.headers.set('X-Content-Type-Options', 'nosniff');
+    response.headers.set(
+      'Content-Security-Policy',
+      "default-src 'none'; style-src 'unsafe-inline'",
+    );
     response.write('''<!DOCTYPE html>
 <html lang="tr">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>YTM Terminal — $title</title>
+  <title>YTM Terminal — $safeTitle</title>
   <style>
     body {
       background: #000000;
@@ -1193,8 +1303,8 @@ class GoogleSyncService {
 </head>
 <body>
   <div class="card">
-    <h1>$title</h1>
-    <p>$message</p>
+    <h1>$safeTitle</h1>
+    <p>$safeMessage</p>
   </div>
 </body>
 </html>''');

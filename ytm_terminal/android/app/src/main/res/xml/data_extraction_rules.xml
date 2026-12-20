@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="ytm_secure_vault.xml" />
+        <exclude domain="database" path="ytm_terminal.db" />
+        <exclude domain="database" path="ytm_terminal.db-wal" />
+        <exclude domain="database" path="ytm_terminal.db-shm" />
+        <exclude domain="database" path="ytm_terminal.db-journal" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="ytm_secure_vault.xml" />
+        <exclude domain="database" path="ytm_terminal.db" />
+        <exclude domain="database" path="ytm_terminal.db-wal" />
+        <exclude domain="database" path="ytm_terminal.db-shm" />
+        <exclude domain="database" path="ytm_terminal.db-journal" />
+    </device-transfer>
+</data-extraction-rules>

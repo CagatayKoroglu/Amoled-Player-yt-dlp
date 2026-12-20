@@ -1,12 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:ytm_terminal/services/update_service.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   group('Version comparison', () {
     test('compares semver strings with optional v prefix', () {
       expect(UpdateService.compareVersions('v1.2.0', '1.1.0'), greaterThan(0));
@@ -38,6 +40,21 @@ void main() {
       expect(
         UpdateService.isNewerVersion('1.2.0-alpha.1', '1.2.0-beta.1'),
         isFalse,
+      );
+    });
+
+    test('rejects non-numeric core semver segments instead of coercing to 0', () {
+      expect(
+        () => UpdateService.compareVersions('1.x.0', '1.0.0'),
+        throwsFormatException,
+      );
+      expect(
+        () => UpdateService.compareVersions('1..2', '1.0.2'),
+        throwsFormatException,
+      );
+      expect(
+        () => UpdateService.compareVersions('nightly', '1.0.0'),
+        throwsFormatException,
       );
     });
   });
@@ -228,11 +245,104 @@ void main() {
         throwsArgumentError,
       );
     });
+
+    test('forbids HTTPS to HTTP redirect downgrades even for loopback hosts', () {
+      expect(
+        () => UpdateService.validateRedirectTarget(
+          Uri.parse('https://github.com/owner/repo/releases/download/v2/app.apk'),
+          Uri.parse('http://127.0.0.1:8080/app.apk'),
+        ),
+        throwsA(isA<HttpException>()),
+      );
+      expect(
+        () => UpdateService.validateRedirectTarget(
+          Uri.parse('https://github.com/owner/repo/releases/download/v2/app.apk'),
+          Uri.parse('http://192.168.1.10/app.apk'),
+        ),
+        throwsA(isA<HttpException>()),
+      );
+      expect(
+        UpdateService.validateRedirectTarget(
+          Uri.parse('https://github.com/owner/repo/releases/download/v2/app.apk'),
+          Uri.parse('https://objects.githubusercontent.com/app.apk'),
+        ),
+        equals(Uri.parse('https://objects.githubusercontent.com/app.apk')),
+      );
+    });
+  });
+
+  group('Strict SHA-256 manifest parsing', () {
+    final hashA = 'a' * 64;
+    final hashB = 'b' * 64;
+
+    test('matches exact basename with optional binary star and path prefix', () {
+      final manifest = [
+        '# SHA256 checksums',
+        '$hashA  app-armeabi-v7a-release.apk',
+        '$hashB *dist/app-arm64-v8a-release.apk',
+      ].join('\n');
+
+      expect(
+        UpdateService.extractSha256FromText(
+          manifest,
+          assetName: 'app-armeabi-v7a-release.apk',
+        ),
+        equals(hashA),
+      );
+      expect(
+        UpdateService.extractSha256FromText(
+          manifest,
+          assetName: 'app-arm64-v8a-release.apk',
+        ),
+        equals(hashB),
+      );
+    });
+
+    test('rejects substring traps and does not fall back to first 64-hex token', () {
+      final manifest = [
+        '$hashA  app-arm64-v8a-release.apk.sha256',
+        '$hashB  other-app.apk',
+      ].join('\n');
+
+      expect(
+        UpdateService.extractSha256FromText(
+          manifest,
+          assetName: 'app-arm64-v8a-release.apk',
+        ),
+        isNull,
+      );
+      expect(
+        UpdateService.extractSha256FromText(
+          manifest,
+          assetName: 'missing.apk',
+        ),
+        isNull,
+      );
+      expect(
+        UpdateService.extractSha256FromText(
+          hashA,
+          assetName: 'app-arm64-v8a-release.apk',
+        ),
+        isNull,
+      );
+    });
+
+    test('accepts a single bare 64-hex line only when assetName is omitted', () {
+      expect(
+        UpdateService.extractSha256FromText('  ${hashA.toUpperCase()}  \n'),
+        equals(hashA),
+      );
+      expect(
+        UpdateService.extractSha256FromText('$hashA\n$hashB\n'),
+        isNull,
+      );
+    });
   });
 
   group('APK download, header validation, SHA-256, and release checks', () {
     late HttpServer server;
     late Directory tempDir;
+    HttpOverrides? previousOverrides;
 
     final validApkBytes = Uint8List.fromList(<int>[
       0x50,
@@ -244,6 +354,8 @@ void main() {
     late String validApkSha256;
 
     setUp(() async {
+      previousOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
       validApkSha256 = sha256.convert(validApkBytes).toString();
       tempDir = await Directory.systemTemp.createTemp('ytm_updater_test_');
       server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -260,6 +372,49 @@ void main() {
         if (path == '/valid.apk.sha256') {
           request.response.statusCode = HttpStatus.ok;
           request.response.write('$validApkSha256  app-arm64-v8a-release.apk\n');
+          await request.response.close();
+          return;
+        }
+        if (path == '/oversized.apk') {
+          final socket = await request.response.detachSocket(
+            writeHeaders: false,
+          );
+          socket.write(
+            'HTTP/1.1 200 OK\r\n'
+            'Content-Length: ${UpdateService.maxApkBytes + 1}\r\n'
+            'Connection: close\r\n\r\n',
+          );
+          await socket.flush();
+          await socket.close();
+          return;
+        }
+        if (path == '/oversized.sha256') {
+          request.response.statusCode = HttpStatus.ok;
+          final padding = '0' * (UpdateService.maxChecksumBytes + 1024);
+          request.response.write('$padding\n$validApkSha256  app-arm64-v8a-release.apk\n');
+          await request.response.close();
+          return;
+        }
+        if (path == '/release-oversized-sidecar') {
+          final base = 'http://127.0.0.1:${server.port}';
+          final payload = jsonEncode({
+            'tag_name': 'v2.2.0',
+            'body': 'Oversized checksum asset',
+            'assets': [
+              {
+                'name': 'app-arm64-v8a-release.apk',
+                'browser_download_url': '$base/valid.apk',
+                'size': validApkBytes.length,
+              },
+              {
+                'name': 'app-arm64-v8a-release.apk.sha256',
+                'browser_download_url': '$base/oversized.sha256',
+                'size': UpdateService.maxChecksumBytes + 2048,
+              },
+            ],
+          });
+          request.response.statusCode = HttpStatus.ok;
+          request.response.write(payload);
           await request.response.close();
           return;
         }
@@ -341,6 +496,7 @@ void main() {
     });
 
     tearDown(() async {
+      HttpOverrides.global = previousOverrides;
       await server.close(force: true);
       if (await tempDir.exists()) {
         await tempDir.delete(recursive: true);
@@ -362,11 +518,51 @@ void main() {
       );
 
       expect(File(savedPath).existsSync(), isTrue);
+      expect(
+        p.basename(p.dirname(savedPath)),
+        equals('updates'),
+      );
+      expect(
+        p.isWithin(p.join(tempDir.path, 'updates'), savedPath),
+        isTrue,
+      );
       expect(await File(savedPath).readAsBytes(), equals(validApkBytes));
       expect(progressEvents.last, equals(1.0));
 
-      await service.installApk(savedPath);
+      await service.installApk(savedPath, expectedSha256: validApkSha256);
       expect(installedPaths, equals([savedPath]));
+    });
+
+    test('fails closed when SHA-256 is missing unless allowUnverified is true', () async {
+      final service = UpdateService(tempDirProvider: () async => tempDir);
+
+      await expectLater(
+        service.downloadApk('http://127.0.0.1:${server.port}/valid.apk'),
+        throwsA(isA<StateError>()),
+      );
+      await expectLater(
+        service.downloadFromDirectUrl('http://127.0.0.1:${server.port}/valid.apk'),
+        throwsA(isA<StateError>()),
+      );
+
+      final savedPath = await service.downloadFromDirectUrl(
+        'http://127.0.0.1:${server.port}/valid.apk',
+        allowUnverified: true,
+      );
+      expect(File(savedPath).existsSync(), isTrue);
+    });
+
+    test('rejects APK exceeding 250 MB cap', () async {
+      final service = UpdateService(tempDirProvider: () async => tempDir);
+
+      await expectLater(
+        service.downloadApk(
+          'http://127.0.0.1:${server.port}/oversized.apk',
+          expectedSha256: validApkSha256,
+        ),
+        throwsA(isA<StateError>()),
+      );
+      expect(tempDir.listSync(recursive: true).whereType<File>(), isEmpty);
     });
 
     test('rejects SHA-256 mismatch and deletes corrupt file', () async {
@@ -381,18 +577,21 @@ void main() {
         throwsA(isA<StateError>()),
       );
 
-      expect(tempDir.listSync(), isEmpty);
+      expect(tempDir.listSync(recursive: true).whereType<File>(), isEmpty);
     });
 
     test('rejects non-APK HTML page (missing PK header) and deletes file', () async {
       final service = UpdateService(tempDirProvider: () async => tempDir);
 
       await expectLater(
-        service.downloadApk('http://127.0.0.1:${server.port}/html-error.apk'),
+        service.downloadApk(
+          'http://127.0.0.1:${server.port}/html-error.apk',
+          allowUnverified: true,
+        ),
         throwsA(isA<StateError>()),
       );
 
-      expect(tempDir.listSync(), isEmpty);
+      expect(tempDir.listSync(recursive: true).whereType<File>(), isEmpty);
     });
 
     test('rejects redirect downgrade to public plain HTTP URL', () async {
@@ -401,8 +600,80 @@ void main() {
       await expectLater(
         service.downloadFromDirectUrl(
           'http://127.0.0.1:${server.port}/redirect-to-public-http',
+          allowUnverified: true,
         ),
         throwsArgumentError,
+      );
+    });
+
+    test('checkLatestRelease enforces strict owner/repo regex', () async {
+      final service = UpdateService(
+        releaseApiUriBuilder: (_) =>
+            Uri.parse('http://127.0.0.1:${server.port}/release-digest'),
+      );
+
+      for (final badRepo in [
+        'owner/repo?x=1',
+        'owner/repo#frag',
+        'owner/repo/extra',
+        '../repo',
+        'owner/..',
+        'owner/repo with space',
+        'only-one-segment',
+      ]) {
+        await expectLater(
+          service.checkLatestRelease(badRepo),
+          throwsArgumentError,
+          reason: 'Should reject repo "$badRepo"',
+        );
+      }
+
+      final info = await service.checkLatestRelease('my.owner_1/my-repo.2');
+      expect(info.hasUpdate, isTrue);
+    });
+
+    test('checkLatestRelease ignores companion checksum exceeding 64 KB', () async {
+      final service = UpdateService(
+        releaseApiUriBuilder: (_) =>
+            Uri.parse('http://127.0.0.1:${server.port}/release-oversized-sidecar'),
+        abiProvider: () async => 'arm64-v8a',
+      );
+
+      final info = await service.checkLatestRelease('owner/repo');
+      expect(info.hasUpdate, isTrue);
+      expect(info.expectedSha256, isNull);
+    });
+
+    test('installApk forwards expectedSha256 to native method channel', () async {
+      const channel = MethodChannel('com.ytmterminal/updater');
+      MethodCall? capturedCall;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        capturedCall = call;
+        return true;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      final apkFile = File(p.join(tempDir.path, 'updates', 'test.apk'));
+      await apkFile.create(recursive: true);
+      await apkFile.writeAsBytes(validApkBytes);
+
+      const service = UpdateService();
+      await service.installApk(
+        apkFile.path,
+        expectedSha256: 'SHA256:${validApkSha256.toUpperCase()}',
+      );
+
+      expect(capturedCall?.method, equals('installApk'));
+      expect(
+        capturedCall?.arguments,
+        equals({
+          'path': apkFile.path,
+          'expectedSha256': validApkSha256,
+        }),
       );
     });
 

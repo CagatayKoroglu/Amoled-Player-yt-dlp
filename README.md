@@ -22,9 +22,9 @@ Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouT
 - **Sanatçı Engelleme (Düet Destekli):** İstemediğiniz sanatçıları şarkı menüsünden veya sanatçı profilinden engelleyebilirsiniz (`feat.`, `ft.`, `&`, `,`, `ve`, `x` iş birlikleri dahil). Keşfet, Öneriler, Arama, Radyo ve Sıra listelerinden otomatik gizlenir; `Sanatçılar → Engelli` sekmesinden yönetilebilir.
 - **Güvenli Çapraz Platform Eşitleme (Telefon ↔ PC):**
   - **Google Hesabı (`drive.appdata`):** Yalnızca yalıtılmış uygulama klasörü izni istenir (Drive dosyalarınıza, Gmail'inize veya YouTube geçmişinize **erişilmez**). OAuth 2.0 **PKCE (`S256`)** + `state` CSRF koruması, Android'de **Keystore AES-256-GCM**, Windows'ta **DPAPI**, isteğe bağlı uçtan uca (E2E) parola şifreleme ve tek dokunuşla yetki iptali (`revoke`).
-  - Ayrıca Wi-Fi (LAN) PIN, GitHub Private Gist ve JSON yedekleme/içe aktarma desteği.
+  - Ayrıca isteğe bağlı Wi-Fi (LAN) 6 haneli PIN, GitHub Private Gist ve JSON yedekleme/içe aktarma desteği.
 - **Kesintisiz Android Ses Motoru:** `InnerTubePlayerExtractor` (`VISIONOS` → `ANDROID_VR` öncelikli, çift noktalı doğrulama) ve `512 KB` parçalı yerel `LocalStreamProxy` ile `Source error` / `403` sorunları giderildi. Arka plan oynatma, bildirim kontrolleri ve otomatik radyo (`Up Next`) desteklenir.
-- **Kolay Güncelleme (`v1.3.1+6`):** Açılışta sessiz sürüm kontrolü, cihaza uygun ABI APK seçimi, **SHA-256** ve ZIP/APK başlık doğrulaması, doğrudan APK/LAN bağlantısı kurulumu ve GitHub Actions otomatik sürüm iş akışı ([GUNCELLEME_REHBERI.md](ytm_terminal/GUNCELLEME_REHBERI.md)).
+- **Kolay Güncelleme (`v1.3.1+6`):** Açılışta sessiz sürüm kontrolü, cihaza uygun ABI APK seçimi, **fail-closed SHA-256** ve ZIP/APK başlık doğrulaması, doğrudan HTTPS APK bağlantısı kurulumu ve SHA-sabitlenmiş GitHub Actions sürüm iş akışı ([GUNCELLEME_REHBERI.md](ytm_terminal/GUNCELLEME_REHBERI.md)).
 
 ---
 
@@ -45,20 +45,26 @@ cd ytm_terminal/windows_tui
 python -m unittest test_backend.py -v
 python build_portable.py
 ```
-Taşınabilir paket (`YTM_Terminal.exe` + `ffplay.exe`) `ytm_terminal/windows_tui/dist_portable/` altında oluşturulur. Veriler `./data/ytm_terminal.db` ve DPAPI korumalı `./data/google_sync.dpapi` içinde tutulur.
+Taşınabilir paket (`YTM_Terminal.exe` + `ffplay.exe` + `SHA256SUMS.txt`) `ytm_terminal/windows_tui/dist_portable/` altında oluşturulur. Veriler `./data/ytm_terminal.db` ve DPAPI korumalı `./data/google_sync.dpapi` / `./data/app_secrets.dpapi` içinde tutulur.
 
 ---
 
 ## Güvenlik Özeti
 
+Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamalar için [SECURITY.md](SECURITY.md) dosyasına bakın.
+
 | Katman | Uygulama |
 | :--- | :--- |
 | Google OAuth Kapsamı | Yalnızca `https://www.googleapis.com/auth/drive.appdata` |
-| OAuth Akışı | Sistem tarayıcısı + Authorization Code + PKCE (`S256`) + `state` CSRF |
-| Token Saklama | Android Keystore AES-256-GCM / Windows DPAPI |
-| İsteğe Bağlı E2E | PBKDF2-HMAC-SHA256 + HMAC-SHA256-CTR (Encrypt-then-MAC) |
-| Bağlantı Kesme | `oauth2.googleapis.com/revoke` + yerel kasa temizleme |
-| APK Güncelleme | HTTPS (veya yerel LAN) + ZIP/PK kontrolü + SHA-256 doğrulama |
+| OAuth Akışı | Sistem tarayıcısı + Authorization Code + PKCE (`S256`) + sabit zamanlı `state` CSRF + CSP kaçışlı geri çağırım |
+| Token & Gizli Anahtar Saklama | OAuth belirteçleri ve `github_token` SQLite yerine Android Keystore AES-256-GCM / Windows DPAPI (`google_sync.dpapi`, `app_secrets.dpapi`) kasasında tutulur |
+| Android Platform Sertleştirme | `android:allowBackup="false"`, hassas dosyaları hariç tutan yedekleme kuralları, genel şifresiz HTTP'yi kapatan `network_security_config.xml` (yalnızca loopback açık), `updates/` klasörüyle sınırlı `FileProvider` |
+| İsteğe Bağlı E2E | `PBKDF2-HMAC-SHA256` + `HMAC-SHA256-CTR` (Encrypt-then-MAC) ve parola ayarlıyken düz metne düşmeyi (downgrade) reddetme |
+| Bağlantı Kesme | `oauth2.googleapis.com/revoke` + yerel kasa ve Keystore temizleme |
+| LAN Eşitleme (İsteğe Bağlı) | Varsayılan olarak kapalı (opt-in); 6 haneli CSPRNG PIN, başarısız denemelerde `429` kilitleme, boyut/eşzamanlılık sınırı (yalnızca güvenilir yerel ağlar için) |
+| Akış & Medya Güvenliği | `LocalStreamProxy` oturum belirteci, `Host` doğrulaması ve yalnızca HTTPS allowlist upstream; `ffplay` `-protocol_whitelist` kısıtı |
+| Güncelleme Bütünlüğü | Android ve Windows güncelleyicilerde HTTPS/allowlist zorunluluğu ve fail-closed **SHA-256** doğrulaması (Android'de ZIP/PK + paket adı kontrolü; Windows'ta PE `MZ` + `SHA256SUMS.txt`) |
+| CI/CD İş Akışı | En az yetkili GitHub Actions (`contents: read`, ayrı yayınlama işi için `contents: write`), `persist-credentials: false`, `timeout-minutes` ve commit SHA ile sabitlenmiş action'lar |
 
 ---
 
@@ -66,14 +72,16 @@ Taşınabilir paket (`YTM_Terminal.exe` + `ffplay.exe`) `ytm_terminal/windows_tu
 
 ```text
 ├── docs/screenshots/               # Uygulama ekran görüntüleri
+├── SECURITY.md                     # Güvenlik politikası ve uygulanan kontroller
 ├── ytm_terminal/
 │   ├── lib/                        # Flutter Android uygulaması
 │   ├── android/                    # Android native (Keystore & APK yükleyici)
-│   ├── test/                       # 51 Flutter birim & widget testi
-│   ├── windows_tui/                # Taşınabilir Windows (PyQt5 + PyInstaller)
+│   ├── test/                       # 72 Flutter birim & widget testi
+│   ├── windows_tui/                # Taşınabilir Windows (PyQt5 + PyInstaller, 19 Windows birim testi)
 │   ├── .github/workflows/release.yml
 │   ├── DESIGN.md
-│   └── GUNCELLEME_REHBERI.md
+│   ├── GUNCELLEME_REHBERI.md
+│   └── SECURITY.md
 ├── yt_dlp/                         # Orijinal yt-dlp fork dosyaları
 └── README_YTDLP.md                 # Orijinal yt-dlp README
 ```

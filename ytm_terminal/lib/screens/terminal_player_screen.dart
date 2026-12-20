@@ -299,7 +299,7 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
 
   Future<void> _showSyncSheet() async {
     HapticFeedback.selectionClick();
-    final savedToken = await _c.getSavedPref('github_token') ?? '';
+    final hasSavedToken = await _c.hasSavedGithubToken();
     final savedAddr =
         await _c.getSavedPref('lan_sync_addr') ?? _lastSyncAddress;
     if (!mounted) return;
@@ -314,7 +314,7 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
       ),
       builder: (_) => _SyncSheet(
         controller: _c,
-        initialGithubToken: savedToken,
+        hasSavedGithubToken: hasSavedToken,
         initialLanAddr: savedAddr,
         onLanAddrSaved: (addr) {
           _lastSyncAddress = addr;
@@ -544,7 +544,9 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
                               : '${track.artist} takipten çıkarıldı',
                         );
                       } catch (e) {
-                        _showSnack('İşlem başarısız: $e');
+                        _showSnack(
+                          'İşlem başarısız: ${PlayerController.sanitizeErrorMessage(e)}',
+                        );
                       }
                     },
                   ),
@@ -4138,14 +4140,14 @@ InputDecoration _inputDecoration(String hint, {Widget? suffixIcon}) {
 
 class _SyncSheet extends StatefulWidget {
   final PlayerController controller;
-  final String initialGithubToken;
+  final bool hasSavedGithubToken;
   final String initialLanAddr;
   final void Function(String addr) onLanAddrSaved;
   final void Function(String msg) onMessage;
 
   const _SyncSheet({
     required this.controller,
-    required this.initialGithubToken,
+    required this.hasSavedGithubToken,
     required this.initialLanAddr,
     required this.onLanAddrSaved,
     required this.onMessage,
@@ -4159,13 +4161,14 @@ class _SyncSheetState extends State<_SyncSheet> {
   final TextEditingController _clientIdCtrl = TextEditingController();
   final TextEditingController _clientSecretCtrl = TextEditingController();
   final TextEditingController _passphraseCtrl = TextEditingController();
-  late final TextEditingController _gistTokenCtrl;
+  final TextEditingController _gistTokenCtrl = TextEditingController();
   late final TextEditingController _lanAddrCtrl;
   final TextEditingController _lanPinCtrl = TextEditingController();
 
   GoogleSyncStatus? _status;
   bool _loadingStatus = true;
   bool _busy = false;
+  late bool _hasSavedGithubToken;
   bool _obscureSecret = true;
   bool _obscurePassphrase = true;
   bool _showSetupGuide = false;
@@ -4179,7 +4182,7 @@ class _SyncSheetState extends State<_SyncSheet> {
   @override
   void initState() {
     super.initState();
-    _gistTokenCtrl = TextEditingController(text: widget.initialGithubToken);
+    _hasSavedGithubToken = widget.hasSavedGithubToken;
     _lanAddrCtrl = TextEditingController(text: widget.initialLanAddr);
     _loadStatus();
   }
@@ -4248,7 +4251,8 @@ class _SyncSheetState extends State<_SyncSheet> {
       if (!mounted) return;
       setState(() {
         _busy = false;
-        _feedback = 'Bağlantı hatası: $e';
+        _feedback =
+            'Bağlantı hatası: ${PlayerController.sanitizeErrorMessage(e)}';
         _isError = true;
       });
     }
@@ -4275,7 +4279,8 @@ class _SyncSheetState extends State<_SyncSheet> {
       if (!mounted) return;
       setState(() {
         _busy = false;
-        _feedback = 'Eşitleme hatası: $e';
+        _feedback =
+            'Eşitleme hatası: ${PlayerController.sanitizeErrorMessage(e)}';
         _isError = true;
       });
     }
@@ -4301,7 +4306,7 @@ class _SyncSheetState extends State<_SyncSheet> {
       if (!mounted) return;
       setState(() {
         _busy = false;
-        _feedback = 'İptal hatası: $e';
+        _feedback = 'İptal hatası: ${PlayerController.sanitizeErrorMessage(e)}';
         _isError = true;
       });
     }
@@ -4312,7 +4317,7 @@ class _SyncSheetState extends State<_SyncSheet> {
     final pin = _lanPinCtrl.text.trim();
     if (addr.isEmpty || pin.isEmpty) {
       setState(() {
-        _feedback = 'PC adresi ve 4 haneli PIN gerekli.';
+        _feedback = 'PC adresi ve 4-8 haneli PIN gerekli.';
         _isError = true;
       });
       return;
@@ -4336,7 +4341,8 @@ class _SyncSheetState extends State<_SyncSheet> {
       if (!mounted) return;
       setState(() {
         _busy = false;
-        _feedback = 'Wi-Fi sync hatası: $e';
+        _feedback =
+            'Wi-Fi sync hatası: ${PlayerController.sanitizeErrorMessage(e)}';
         _isError = true;
       });
     }
@@ -4344,7 +4350,7 @@ class _SyncSheetState extends State<_SyncSheet> {
 
   Future<void> _runGistSync() async {
     final tok = _gistTokenCtrl.text.trim();
-    if (tok.isEmpty) {
+    if (tok.isEmpty && !_hasSavedGithubToken) {
       setState(() {
         _feedback = 'GitHub Token gerekli.';
         _isError = true;
@@ -4359,8 +4365,10 @@ class _SyncSheetState extends State<_SyncSheet> {
     try {
       final msg = await _c.syncWithGithubGist(tok);
       if (!mounted) return;
+      _gistTokenCtrl.clear();
       setState(() {
         _busy = false;
+        _hasSavedGithubToken = true;
         _feedback = msg;
         _isError = false;
       });
@@ -4369,7 +4377,8 @@ class _SyncSheetState extends State<_SyncSheet> {
       if (!mounted) return;
       setState(() {
         _busy = false;
-        _feedback = 'Gist sync hatası: $e';
+        _feedback =
+            'Gist sync hatası: ${PlayerController.sanitizeErrorMessage(e)}';
         _isError = true;
       });
     }
@@ -4877,7 +4886,11 @@ class _SyncSheetState extends State<_SyncSheet> {
                       obscureText: true,
                       style: const TextStyle(color: TerminalTheme.textPrimary),
                       cursorColor: TerminalTheme.accent,
-                      decoration: _inputDecoration('ghp_... (Sadece gist yetkili)'),
+                      decoration: _inputDecoration(
+                        _hasSavedGithubToken
+                            ? 'Kaydedildi (••••••••) — değiştirmek için girin'
+                            : 'ghp_... (Sadece gist yetkili)',
+                      ),
                     ),
                     const SizedBox(height: 8),
                     OutlinedButton(
@@ -4932,7 +4945,9 @@ class _SyncSheetState extends State<_SyncSheet> {
                                       await _c.importSyncJson(text);
                                       widget.onMessage('Panodan içe aktarıldı');
                                     } catch (e) {
-                                      widget.onMessage('İçe aktarma hatası: $e');
+                                      widget.onMessage(
+                                        'İçe aktarma hatası: ${PlayerController.sanitizeErrorMessage(e)}',
+                                      );
                                     }
                                   },
                             icon: const Icon(Icons.paste_rounded, size: 16),
@@ -5090,7 +5105,10 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _errorText = 'Kontrol hatası: $e');
+      setState(
+        () => _errorText =
+            'Kontrol hatası: ${PlayerController.sanitizeErrorMessage(e)}',
+      );
     } finally {
       if (mounted) {
         setState(() => _checking = false);
@@ -5098,18 +5116,101 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     }
   }
 
+  Future<bool> _confirmUnverifiedInstall({
+    required String url,
+    required bool isGithubRelease,
+  }) async {
+    final isPlainHttp = url.trim().toLowerCase().startsWith('http://');
+    final bodyText = isGithubRelease
+        ? 'Bu GitHub sürümü için SHA-256 doğrulama özeti bulunamadı. '
+            'Doğrulanmamış APK yüklemek güvenlik riski taşır.'
+        : isPlainHttp
+            ? 'Şifresiz HTTP bağlantısı üzerinden ve SHA-256 özeti olmadan APK yüklemek üzeresiniz. '
+                'Dosyanın değiştirilmediği doğrulanamaz.'
+            : 'Bu APK bağlantısı için SHA-256 doğrulama özeti girilmedi. '
+                'Dosya bütünlüğü doğrulanmadan yükleme yapmak güvenlik riski taşır.';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: TerminalTheme.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusLg),
+          side: const BorderSide(color: TerminalTheme.danger),
+        ),
+        title: const Row(
+          children: [
+            Icon(
+              Icons.warning_amber_rounded,
+              color: TerminalTheme.danger,
+              size: 20,
+            ),
+            SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Doğrulanmamış APK Uyarısı',
+                style: TextStyle(
+                  color: TerminalTheme.textPrimary,
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          '$bodyText\n\nDevam etmek istiyor musunuz?',
+          style: const TextStyle(
+            color: TerminalTheme.textSecondary,
+            fontSize: 12.5,
+            height: 1.4,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text(
+              'İptal',
+              style: TextStyle(color: TerminalTheme.textSecondary),
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text(
+              'Riski Kabul Et ve Yükle',
+              style: TextStyle(
+                color: TerminalTheme.danger,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true;
+  }
+
   Future<void> _installFromGithub() async {
     final info = _updateInfo;
     final url = info?.downloadUrl;
     if (url == null || url.isEmpty) return;
 
+    final hasSha =
+        info?.expectedSha256 != null && info!.expectedSha256!.trim().isNotEmpty;
+    if (!hasSha) {
+      final confirmed = await _confirmUnverifiedInstall(
+        url: url,
+        isGithubRelease: true,
+      );
+      if (!confirmed || !mounted) return;
+    }
+
     setState(() {
       _downloading = true;
       _progress = 0.0;
       _errorText = null;
-      _statusText = info?.expectedSha256 != null
+      _statusText = hasSha
           ? 'APK indiriliyor ve SHA-256 doğrulanacak...'
-          : 'APK indiriliyor...';
+          : 'Doğrulanmamış APK indiriliyor...';
     });
     try {
       final path = await widget.updateService.downloadApk(
@@ -5120,14 +5221,18 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           }
         },
         expectedSha256: info?.expectedSha256,
+        allowUnverified: !hasSha,
       );
       if (!mounted) return;
       setState(() {
-        _statusText = info?.expectedSha256 != null
+        _statusText = hasSha
             ? 'SHA-256 doğrulandı • Yükleyici başlatılıyor...'
             : 'Yükleyici başlatılıyor...';
       });
-      await widget.updateService.installApk(path);
+      await widget.updateService.installApk(
+        path,
+        expectedSha256: info?.expectedSha256,
+      );
       if (!mounted) return;
       setState(() {
         _downloading = false;
@@ -5137,7 +5242,8 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       if (!mounted) return;
       setState(() {
         _downloading = false;
-        _errorText = 'İndirme/kurulum hatası: $e';
+        _errorText =
+            'İndirme/kurulum hatası: ${PlayerController.sanitizeErrorMessage(e)}';
       });
     }
   }
@@ -5149,12 +5255,22 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       return;
     }
     final expectedHash = _sha256Ctrl.text.trim();
+    final isUnverified = expectedHash.isEmpty;
+    if (isUnverified) {
+      final confirmed = await _confirmUnverifiedInstall(
+        url: url,
+        isGithubRelease: false,
+      );
+      if (!confirmed || !mounted) return;
+    }
 
     setState(() {
       _downloading = true;
       _progress = 0.0;
       _errorText = null;
-      _statusText = 'Doğrudan APK indiriliyor...';
+      _statusText = isUnverified
+          ? 'Doğrulanmamış APK indiriliyor...'
+          : 'Doğrudan APK indiriliyor ve SHA-256 doğrulanacak...';
     });
     try {
       await widget.onSaveDirectUrl(url);
@@ -5165,15 +5281,19 @@ class _UpdateDialogState extends State<_UpdateDialog> {
             setState(() => _progress = p.clamp(0.0, 1.0));
           }
         },
-        expectedSha256: expectedHash.isEmpty ? null : expectedHash,
+        expectedSha256: isUnverified ? null : expectedHash,
+        allowUnverified: isUnverified,
       );
       if (!mounted) return;
       setState(() {
-        _statusText = expectedHash.isNotEmpty
-            ? 'SHA-256 doğrulandı • Yükleyici başlatılıyor...'
-            : 'APK doğrulandı • Yükleyici başlatılıyor...';
+        _statusText = isUnverified
+            ? 'Yükleyici başlatılıyor...'
+            : 'SHA-256 doğrulandı • Yükleyici başlatılıyor...';
       });
-      await widget.updateService.installApk(path);
+      await widget.updateService.installApk(
+        path,
+        expectedSha256: isUnverified ? null : expectedHash,
+      );
       if (!mounted) return;
       setState(() {
         _downloading = false;
@@ -5183,7 +5303,8 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       if (!mounted) return;
       setState(() {
         _downloading = false;
-        _errorText = 'Doğrudan APK hatası: $e';
+        _errorText =
+            'Doğrudan APK hatası: ${PlayerController.sanitizeErrorMessage(e)}';
       });
     }
   }
@@ -5419,7 +5540,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                 ),
               ),
               const SizedBox(height: 8),
-              const _FieldLabel('SHA-256 ÖZETİ (İSTEĞE BAĞLI)'),
+              const _FieldLabel('SHA-256 ÖZETİ (ÖNERİLİR)'),
               const SizedBox(height: 6),
               TextField(
                 controller: _sha256Ctrl,
@@ -5538,8 +5659,8 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                     if (_showGuide) ...[
                       const SizedBox(height: 8),
                       const Text(
-                        '• GitHub Releases: Deponuzu bir kez kaydedin; her açılışta yeni sürüm otomatik kontrol edilir ve cihaz mimarinize uygun APK tek dokunuşla SHA-256 doğrulamasıyla kurulur.\n'
-                        '• Doğrudan APK: Herhangi bir HTTPS veya yerel Wi-Fi (PC) APK bağlantısını yapıştırıp hemen yükleyebilirsiniz.\n'
+                        '• GitHub Releases: SHA-256 bütünlük doğrulaması varsayılan olarak zorunludur; özet eksikse indirme engellenir (fail-closed) ve açık onay gerekir.\n'
+                        '• Doğrudan APK: HTTPS veya yerel Wi-Fi bağlantısından yükler; SHA-256 boş bırakılırsa yükleme öncesi güvenlik uyarısı gösterilir.\n'
                         '• Favori ve listeleriniz güncelleme sırasında korunur.',
                         style: TextStyle(
                           color: TerminalTheme.textSecondary,

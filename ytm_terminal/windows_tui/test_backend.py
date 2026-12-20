@@ -1,14 +1,18 @@
+import hashlib
 import json
 import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from build_portable import _sha256_file, _verify_pe_header
 from google_sync import (
     SCOPE_APP_DATA,
     SCHEMA_VERSION,
@@ -16,6 +20,9 @@ from google_sync import (
     DpapiSecureVault,
     GoogleSyncService,
     InMemorySecureVault,
+    _MAX_ENVELOPE_BYTES,
+    _render_callback_html,
+    _validate_drive_file_id,
     build_authorization_uri,
     canonical_json,
     derive_code_challenge,
@@ -25,13 +32,25 @@ from google_sync import (
 )
 from ytm_backend import (
     APP_VERSION,
+    AudioPlayerProcess,
+    LanSyncServer,
     LocalStore,
     Track,
+    YtmBackend,
+    _get_with_github_redirects,
     _merge_sync_payload,
     _normalize_github_repo,
     _parse_duration_text,
+    _parse_sha256_for_asset,
+    _validate_gist_id,
+    _validate_update_url,
     compare_versions,
+    download_and_apply_windows_update,
+    get_github_token,
+    has_github_token,
     is_newer_version,
+    is_valid_video_id,
+    sync_with_github_gist,
     sync_with_google,
 )
 
@@ -101,7 +120,7 @@ class BackendTests(unittest.TestCase):
                 {
                     "favorites": [
                         {
-                            "videoId": "sync1",
+                            "videoId": "sync100",
                             "title": "Sync Song",
                             "artist": "Sync Artist",
                             "durationSeconds": 200,
@@ -114,7 +133,7 @@ class BackendTests(unittest.TestCase):
                             "name": "Gece",
                             "tracks": [
                                 {
-                                    "videoId": "sync1",
+                                    "videoId": "sync100",
                                     "title": "Sync Song",
                                     "artist": "Sync Artist",
                                     "durationSeconds": 200,
@@ -283,7 +302,7 @@ class GoogleSyncTests(unittest.TestCase):
         remote_payload = {
             "favorites": [
                 {
-                    "videoId": "rem1",
+                    "videoId": "rem100",
                     "title": "Remote Song",
                     "artist": "Remote Artist",
                     "durationSeconds": 190,
@@ -370,7 +389,7 @@ class GoogleSyncTests(unittest.TestCase):
             store = LocalStore(db_path=Path(tmp) / "sync_test.db")
             store.toggle_favorite(
                 Track(
-                    video_id="loc1",
+                    video_id="loc100",
                     title="Local Song",
                     artist="Local Artist",
                     duration_seconds=150,
@@ -526,6 +545,357 @@ class GoogleSyncTests(unittest.TestCase):
 
             store.unblock_artist(artist_id="UCbad", name="Bad Artist")
             self.assertEqual(store.get_blocked_artists(), [])
+
+
+class SecurityRemediationTests(unittest.TestCase):
+    def test_e2e_downgrade_rejected_when_passphrase_set(self) -> None:
+        payload = {"favorites": [], "followedArtists": [], "playlists": []}
+        plain_env = wrap_payload(payload)
+        self.assertFalse(plain_env["encrypted"])
+        with self.assertRaises(RuntimeError):
+            unwrap_payload(plain_env, passphrase="my-strong-passphrase")
+
+        # Oversized base64 ciphertext rejected
+        huge_env = wrap_payload(payload, passphrase="p", iterations=2000)
+        huge_env["ciphertext"] = "A" * (_MAX_ENVELOPE_BYTES + 16)
+        with self.assertRaises(ValueError):
+            unwrap_payload(huge_env, passphrase="p")
+
+    def test_oauth_html_escaping_and_csp_and_invalid_state_non_abort(self) -> None:
+        rendered = _render_callback_html(
+            '<script>alert(1)</script>',
+            'err="x" & <b>y</b>',
+        ).decode("utf-8")
+        self.assertNotIn("<script>", rendered)
+        self.assertIn("&lt;script&gt;", rendered)
+        self.assertIn("err=&quot;x&quot; &amp; &lt;b&gt;y&lt;/b&gt;", rendered)
+
+        vault = InMemorySecureVault()
+
+        def mock_handler(method, url, params=None, headers=None, data=None):
+            if method == "POST" and url == "https://oauth2.googleapis.com/token":
+                return _FakeHttpResponse(
+                    200,
+                    json.dumps(
+                        {
+                            "access_token": "acc_ok",
+                            "refresh_token": "ref_ok",
+                            "expires_in": 3600,
+                            "scope": SCOPE_APP_DATA,
+                        }
+                    ),
+                )
+            if method == "GET" and url.startswith("https://www.googleapis.com/drive/v3/about"):
+                return _FakeHttpResponse(
+                    200,
+                    json.dumps({"user": {"emailAddress": "ok@gmail.com"}}),
+                )
+            return _FakeHttpResponse(404, "{}")
+
+        bad_status: dict[str, object] = {}
+
+        def fake_browser(auth_url: str) -> None:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url).query)
+            bad_cb = f"{qs['redirect_uri'][0]}?code=evil&state=wrong_state"
+            try:
+                urllib.request.urlopen(bad_cb, timeout=5)
+            except urllib.error.HTTPError as err:
+                bad_status["code"] = err.code
+                bad_status["csp"] = err.headers.get("Content-Security-Policy")
+                err.close()
+
+            good_cb = f"{qs['redirect_uri'][0]}?code=good_code&state={qs['state'][0]}"
+            with urllib.request.urlopen(good_cb, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(
+                    resp.headers.get("Content-Security-Policy"),
+                    "default-src 'none'; style-src 'unsafe-inline'",
+                )
+
+        svc = GoogleSyncService(
+            vault=vault,
+            http_session=_MockHttpSession(mock_handler),
+            launch_browser=fake_browser,
+            oauth_timeout=10.0,
+        )
+        status = svc.connect_with_google(client_id="client.apps.googleusercontent.com")
+        self.assertTrue(status.is_connected)
+        self.assertEqual(bad_status.get("code"), 400)
+        self.assertEqual(
+            bad_status.get("csp"),
+            "default-src 'none'; style-src 'unsafe-inline'",
+        )
+
+    def test_oauth_empty_scope_rejected_and_drive_file_id_validation(self) -> None:
+        vault = InMemorySecureVault()
+
+        def mock_empty_scope(method, url, params=None, headers=None, data=None):
+            if method == "POST" and url == "https://oauth2.googleapis.com/token":
+                return _FakeHttpResponse(
+                    200,
+                    json.dumps(
+                        {
+                            "access_token": "acc_1",
+                            "refresh_token": "ref_1",
+                            "expires_in": 3600,
+                            "scope": "",
+                        }
+                    ),
+                )
+            return _FakeHttpResponse(404, "{}")
+
+        def fake_browser(auth_url: str) -> None:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url).query)
+            cb = f"{qs['redirect_uri'][0]}?code=c1&state={qs['state'][0]}"
+            with urllib.request.urlopen(cb, timeout=5):
+                pass
+
+        svc = GoogleSyncService(
+            vault=vault,
+            http_session=_MockHttpSession(mock_empty_scope),
+            launch_browser=fake_browser,
+            oauth_timeout=10.0,
+        )
+        with self.assertRaises(RuntimeError):
+            svc.connect_with_google(client_id="client.apps.googleusercontent.com")
+
+        self.assertEqual(_validate_drive_file_id("abc_123-XYZ"), "abc_123-XYZ")
+        self.assertIsNone(_validate_drive_file_id("../etc/passwd"))
+        self.assertIsNone(_validate_drive_file_id("id?alt=media"))
+        self.assertIsNone(_validate_drive_file_id("   "))
+
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI test requires Windows")
+    def test_dpapi_corrupt_vault_backed_up_not_silently_wiped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault_file = Path(tmp) / "google_sync.dpapi"
+            vault_file.write_bytes(b"NOT_VALID_DPAPI_DATA")
+            vault = DpapiSecureVault(vault_path=vault_file)
+            with self.assertRaises(RuntimeError):
+                vault.read("google_refresh_token")
+            backups = list(Path(tmp).glob("google_sync.dpapi.corrupt.*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), b"NOT_VALID_DPAPI_DATA")
+
+    def test_lan_sync_pin_lockout_headers_and_body_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(db_path=Path(tmp) / "lan.db")
+            srv = LanSyncServer(store=store, port=0)
+            self.assertEqual(len(srv.pin), 6)
+            self.assertTrue(srv.pin.isdigit())
+            self.assertFalse(srv.is_running)
+
+            srv.start_lan_server()
+            try:
+                self.assertTrue(srv.is_running)
+                base = f"http://127.0.0.1:{srv.port}"
+
+                with urllib.request.urlopen(f"{base}/ping", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read().decode("utf-8")), {"ok": True})
+                    self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+
+                # Negative Content-Length rejected with 400 using raw socket
+                import socket as _sock
+                with _sock.create_connection(("127.0.0.1", srv.port), timeout=5) as s:
+                    req = (
+                        f"POST /sync HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{srv.port}\r\n"
+                        f"X-Sync-Pin: {srv.pin}\r\n"
+                        f"Content-Length: -5\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    s.sendall(req)
+                    raw_resp = s.recv(4096).decode("ascii", errors="replace")
+                self.assertIn("400", raw_resp.splitlines()[0])
+
+                # 4 wrong PINs -> 403, 5th wrong PIN -> 429 & PIN rotates
+                old_pin = srv.pin
+                for i in range(5):
+                    req = urllib.request.Request(
+                        f"{base}/sync",
+                        data=b"{}",
+                        method="POST",
+                        headers={
+                            "X-Sync-Pin": "000000",
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req, timeout=5)
+                    expected = 429 if i == 4 else 403
+                    self.assertEqual(ctx.exception.code, expected)
+                    ctx.exception.close()
+
+                # Even with old_pin, locked out returns 429
+                req_locked = urllib.request.Request(
+                    f"{base}/sync",
+                    data=b"{}",
+                    method="POST",
+                    headers={"X-Sync-Pin": old_pin, "Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_locked, timeout=5)
+                self.assertEqual(ctx.exception.code, 429)
+                ctx.exception.close()
+                self.assertNotEqual(srv.pin, old_pin)
+            finally:
+                srv.stop_lan_server()
+            self.assertFalse(srv.is_running)
+
+    def test_github_token_dpapi_migration_and_gist_id_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(db_path=Path(tmp) / "tok.db")
+            vault = InMemorySecureVault()
+
+            # Legacy plaintext token in SQLite app_prefs
+            store.set_pref("github_token", "ghp_legacy_secret_123")
+            self.assertTrue(has_github_token(store=store, vault=vault))
+            self.assertEqual(get_github_token(store=store, vault=vault), "ghp_legacy_secret_123")
+            self.assertIsNone(store.get_pref("github_token"))
+            self.assertEqual(vault.read("github_token"), "ghp_legacy_secret_123")
+
+            self.assertEqual(_validate_gist_id("a1b2c3d4e5f6"), "a1b2c3d4e5f6")
+            self.assertIsNone(_validate_gist_id("../users/evil"))
+            self.assertIsNone(_validate_gist_id("abc?foo=bar"))
+
+            #sync_with_github_gist must never store token in SQLite and must drop invalid gist_id
+            store.set_pref("github_gist_id", "INVALID/PATH")
+            fake_list = mock.Mock(status_code=200, ok=True, text="[]")
+            fake_list.json.return_value = []
+            fake_post = mock.Mock(status_code=201, ok=True, text='{"id":"deadbeef1234"}')
+            fake_post.json.return_value = {"id": "deadbeef1234"}
+
+            with mock.patch("ytm_backend.requests.get", return_value=fake_list) as m_get, \
+                 mock.patch("ytm_backend.requests.post", return_value=fake_post) as m_post:
+                msg = sync_with_github_gist(store, "ghp_new_secret_456", vault=vault)
+                self.assertIn("tamamlandı", msg)
+                self.assertEqual(m_get.call_count, 1)
+                self.assertEqual(m_post.call_count, 1)
+
+            self.assertIsNone(store.get_pref("github_token"))
+            self.assertEqual(vault.read("github_token"), "ghp_new_secret_456")
+            self.assertEqual(store.get_pref("github_gist_id"), "deadbeef1234")
+
+    def test_updater_repo_https_redirect_and_sha256_fail_closed(self) -> None:
+        self.assertEqual(_normalize_github_repo("owner/repo"), "owner/repo")
+        for bad in ("owner/repo?x=1", "owner/repo#frag", "../repo", "owner/..", "a/b/c"):
+            with self.assertRaises(ValueError):
+                _normalize_github_repo(bad)
+
+        # Host & scheme validation
+        self.assertEqual(
+            _validate_update_url("https://github.com/u/r/releases/download/v1/YTM_Terminal.exe"),
+            "https://github.com/u/r/releases/download/v1/YTM_Terminal.exe",
+        )
+        for bad_url in (
+            "http://github.com/u/r/releases/download/v1/YTM_Terminal.exe",
+            "https://evil.example.com/YTM_Terminal.exe",
+            "https://user:pass@github.com/u/r/releases/download/v1/YTM_Terminal.exe",
+        ):
+            with self.assertRaises(ValueError):
+                _validate_update_url(bad_url)
+
+        # Redirect to evil host rejected
+        redir_resp = mock.Mock(
+            status_code=302,
+            headers={"Location": "https://evil.example.com/payload.exe"},
+        )
+        with mock.patch("ytm_backend.requests.get", return_value=redir_resp):
+            with self.assertRaises(ValueError):
+                _get_with_github_redirects("https://github.com/u/r/releases/download/v1/a.exe")
+
+        # Companion .sha256 exact basename match
+        digest = "a" * 64
+        other_digest = "b" * 64
+        sums = f"{other_digest}  other.exe\n{digest}  YTM_Terminal.exe\n"
+        self.assertEqual(_parse_sha256_for_asset(sums, "YTM_Terminal.exe"), digest)
+        self.assertIsNone(_parse_sha256_for_asset(sums, "missing.exe"))
+        self.assertEqual(_parse_sha256_for_asset(digest, "YTM_Terminal.exe", allow_bare=True), digest)
+        self.assertIsNone(_parse_sha256_for_asset(digest, "YTM_Terminal.exe", allow_bare=False))
+
+        # Missing SHA-256 fails closed
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "YTM_Terminal.exe"
+            with self.assertRaises(ValueError):
+                download_and_apply_windows_update(
+                    "https://github.com/u/r/releases/download/v1/YTM_Terminal.exe",
+                    target_exe=fake_exe,
+                )
+
+            # Wrong SHA-256 rejected
+            pe_bytes = b"MZ" + b"\x00" * 100
+            good_resp = mock.Mock(status_code=200, ok=True, headers={"Content-Length": str(len(pe_bytes))})
+            good_resp.iter_content.return_value = [pe_bytes]
+            with mock.patch("ytm_backend.requests.get", return_value=good_resp):
+                with self.assertRaises(RuntimeError):
+                    download_and_apply_windows_update(
+                        "https://github.com/u/r/releases/download/v1/YTM_Terminal.exe",
+                        target_exe=fake_exe,
+                        expected_sha256="0" * 64,
+                    )
+
+            # Non-PE (missing MZ) rejected even with matching SHA-256
+            bad_bytes = b"NOT_AN_EXE"
+            bad_sha = hashlib.sha256(bad_bytes).hexdigest()
+            bad_resp = mock.Mock(status_code=200, ok=True, headers={"Content-Length": str(len(bad_bytes))})
+            bad_resp.iter_content.return_value = [bad_bytes]
+            with mock.patch("ytm_backend.requests.get", return_value=bad_resp):
+                with self.assertRaises(RuntimeError):
+                    download_and_apply_windows_update(
+                        "https://github.com/u/r/releases/download/v1/YTM_Terminal.exe",
+                        target_exe=fake_exe,
+                        expected_sha256=bad_sha,
+                    )
+
+    def test_video_id_snapshot_and_ffplay_validation(self) -> None:
+        self.assertTrue(is_valid_video_id("dQw4w9WgXcQ"))
+        self.assertFalse(is_valid_video_id("abc"))
+        self.assertFalse(is_valid_video_id("abc&list=evil"))
+        self.assertFalse(is_valid_video_id("../../etc"))
+
+        backend = YtmBackend()
+        with self.assertRaises(ValueError):
+            backend.resolve_audio_url("bad&param=1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(db_path=Path(tmp) / "val.db")
+            store.merge_sync_snapshot(
+                {
+                    "favorites": [
+                        "not_a_dict",
+                        {"videoId": "bad&id", "title": "Bad", "artist": "Bad"},
+                        {"videoId": "valid_id1", "title": "Good", "artist": "Artist", "durationSeconds": True},
+                        {"videoId": "valid_id2", "title": 123, "artist": "Artist"},
+                    ],
+                    "followedArtists": ["oops", {"artistId": "UC1", "name": "Valid"}],
+                    "playlists": ["oops", {"name": "Mix", "tracks": ["bad", {"videoId": "valid_id1", "title": "Good", "artist": "Artist"}]}],
+                }
+            )
+            favs = store.get_favorites()
+            self.assertEqual(len(favs), 1)
+            self.assertEqual(favs[0].video_id, "valid_id1")
+            self.assertIsNone(favs[0].duration_seconds)
+            self.assertEqual(len(store.get_followed_artists()), 1)
+            self.assertEqual(len(store.get_playlists()), 1)
+
+        player = AudioPlayerProcess()
+        with self.assertRaises(ValueError):
+            player.play_url("file:///C:/Windows/System32/calc.exe")
+        with self.assertRaises(ValueError):
+            player.play_url("rtmp://example.com/stream")
+
+    def test_build_portable_pe_and_sha256_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pe = Path(tmp) / "ok.exe"
+            pe.write_bytes(b"MZ123456")
+            _verify_pe_header(pe)
+            self.assertEqual(_sha256_file(pe), hashlib.sha256(b"MZ123456").hexdigest())
+
+            not_pe = Path(tmp) / "bad.exe"
+            not_pe.write_bytes(b"PK123456")
+            with self.assertRaises(RuntimeError):
+                _verify_pe_header(not_pe)
 
 
 if __name__ == "__main__":

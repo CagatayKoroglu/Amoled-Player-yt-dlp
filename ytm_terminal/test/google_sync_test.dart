@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -153,6 +154,34 @@ void main() {
         throwsStateError,
       );
     });
+
+    test('rejects encrypted:false downgrade when local E2E passphrase is set', () {
+      final plainEnv = GoogleSyncService.wrapPayload(samplePayload);
+      expect(
+        () => GoogleSyncService.unwrapPayload(
+          plainEnv,
+          passphrase: 'active-e2e-passphrase',
+        ),
+        throwsStateError,
+      );
+    });
+
+    test('rejects oversized ciphertext base64 in unwrapPayload', () {
+      final oversized = <String, dynamic>{
+        'schema': GoogleSyncService.schemaVersion,
+        'encrypted': true,
+        'alg': GoogleSyncService.cipherAlgorithm,
+        'iterations': 2000,
+        'salt': base64Encode(List<int>.filled(16, 1)),
+        'nonce': base64Encode(List<int>.filled(16, 2)),
+        'ciphertext': 'A' * (GoogleSyncService.maxCiphertextBase64Length + 4),
+        'mac': base64Encode(List<int>.filled(32, 3)),
+      };
+      expect(
+        () => GoogleSyncService.unwrapPayload(oversized, passphrase: 'pw'),
+        throwsFormatException,
+      );
+    });
   });
 
   group('OAuth Loopback, Token Refresh, Drive appDataFolder Sync & Revoke', () {
@@ -229,13 +258,158 @@ void main() {
       expect(capturedVerifier!.length, inInclusiveRange(43, 128));
     });
 
-    test('connectWithGoogle rejects mismatched CSRF state on loopback callback', () async {
+    test('connectWithGoogle rejects mismatched CSRF state without aborting valid callback and sends CSP + GET check', () async {
+      final vault = InMemorySecureVault();
+      final mockHttp = MockClient((request) async {
+        if (request.url.toString() == 'https://oauth2.googleapis.com/token') {
+          return http.Response(
+            jsonEncode({
+              'access_token': 'acc_valid',
+              'refresh_token': 'ref_valid',
+              'expires_in': 3600,
+              'scope': GoogleSyncService.scopeAppData,
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 200);
+      });
+
+      final service = GoogleSyncService(
+        vault: vault,
+        httpClient: mockHttp,
+        oauthTimeout: const Duration(seconds: 2),
+        launchBrowser: (authUri) async {
+          final redirectUri = Uri.parse(authUri.queryParameters['redirect_uri']!);
+          final state = authUri.queryParameters['state']!;
+          final client = HttpClient();
+          try {
+            // Non-GET must return 405 without aborting.
+            final postReq = await client.postUrl(redirectUri);
+            final postResp = await postReq.close();
+            expect(postResp.statusCode, HttpStatus.methodNotAllowed);
+            await postResp.drain<void>();
+
+            // Bad state returns 400 with CSP header and keeps listening.
+            final badCallback = redirectUri.replace(
+              queryParameters: {'code': 'evil_code', 'state': 'wrong_csrf_state'},
+            );
+            final badReq = await client.getUrl(badCallback);
+            final badResp = await badReq.close();
+            expect(badResp.statusCode, HttpStatus.badRequest);
+            expect(
+              badResp.headers.value('content-security-policy'),
+              "default-src 'none'; style-src 'unsafe-inline'",
+            );
+            await badResp.drain<void>();
+
+            // Subsequent valid callback succeeds.
+            final goodCallback = redirectUri.replace(
+              queryParameters: {'code': 'good_code', 'state': state},
+            );
+            final goodReq = await client.getUrl(goodCallback);
+            final goodResp = await goodReq.close();
+            expect(goodResp.statusCode, HttpStatus.ok);
+            await goodResp.drain<void>();
+          } finally {
+            client.close(force: true);
+          }
+        },
+      );
+
+      final status = await service.connectWithGoogle(
+        clientId: 'my-client-id.apps.googleusercontent.com',
+      );
+      expect(status.isConnected, isTrue);
+    });
+
+    test('connectWithGoogle escapes HTML in OAuth error message and rejects empty scope', () async {
+      final vault = InMemorySecureVault();
+      String? errorHtmlBody;
+      final mockHttp = MockClient((_) async => http.Response('{}', 200));
+
+      final service = GoogleSyncService(
+        vault: vault,
+        httpClient: mockHttp,
+        oauthTimeout: const Duration(seconds: 2),
+        launchBrowser: (authUri) async {
+          final redirectUri = Uri.parse(authUri.queryParameters['redirect_uri']!);
+          final state = authUri.queryParameters['state']!;
+          final errCallback = redirectUri.replace(
+            queryParameters: {
+              'error': '<script>alert(1)</script>',
+              'state': state,
+            },
+          );
+          final client = HttpClient();
+          try {
+            final req = await client.getUrl(errCallback);
+            final resp = await req.close();
+            errorHtmlBody = await utf8.decodeStream(resp);
+          } finally {
+            client.close(force: true);
+          }
+        },
+      );
+
+      await expectLater(
+        () => service.connectWithGoogle(
+          clientId: 'my-client-id.apps.googleusercontent.com',
+        ),
+        throwsStateError,
+      );
+      expect(errorHtmlBody, isNotNull);
+      expect(errorHtmlBody, isNot(contains('<script>')));
+
+      // Empty granted scope must be rejected.
+      final emptyScopeHttp = MockClient((request) async {
+        if (request.url.toString() == 'https://oauth2.googleapis.com/token') {
+          return http.Response(
+            jsonEncode({
+              'access_token': 'acc_empty_scope',
+              'expires_in': 3600,
+              'scope': '',
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 200);
+      });
+      final emptyScopeSvc = GoogleSyncService(
+        vault: InMemorySecureVault(),
+        httpClient: emptyScopeHttp,
+        oauthTimeout: const Duration(seconds: 2),
+        launchBrowser: (authUri) async {
+          final redirectUri = Uri.parse(authUri.queryParameters['redirect_uri']!);
+          final state = authUri.queryParameters['state']!;
+          final client = HttpClient();
+          try {
+            final req = await client.getUrl(
+              redirectUri.replace(queryParameters: {'code': 'ok', 'state': state}),
+            );
+            final resp = await req.close();
+            await resp.drain<void>();
+          } finally {
+            client.close(force: true);
+          }
+        },
+      );
+      await expectLater(
+        () => emptyScopeSvc.connectWithGoogle(
+          clientId: 'my-client-id.apps.googleusercontent.com',
+        ),
+        throwsStateError,
+      );
+    });
+
+    test('connectWithGoogle times out when only invalid CSRF state arrives', () async {
       final vault = InMemorySecureVault();
       final mockHttp = MockClient((_) async => http.Response('{}', 200));
 
       final service = GoogleSyncService(
         vault: vault,
         httpClient: mockHttp,
+        oauthTimeout: const Duration(milliseconds: 250),
         launchBrowser: (authUri) async {
           final redirectUri = Uri.parse(authUri.queryParameters['redirect_uri']!);
           final badCallback = redirectUri.replace(
@@ -257,7 +431,7 @@ void main() {
         () => service.connectWithGoogle(
           clientId: 'my-client-id.apps.googleusercontent.com',
         ),
-        throwsStateError,
+        throwsA(isA<TimeoutException>()),
       );
       expect((await service.getStatus()).isConnected, isFalse);
     });
