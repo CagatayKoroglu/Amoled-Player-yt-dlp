@@ -24,7 +24,7 @@ permissions:
 jobs:
   validate-tag:
     name: Validate Release Tag
-    if: inputs.tag != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -217,7 +217,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-android, build-windows]
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    if: ${{ !cancelled() && needs.build-android.result == 'success' && needs.build-windows.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
