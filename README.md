@@ -71,6 +71,7 @@ Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamal
 ## Dizin Yapısı
 
 ```text
+├── .github/workflows/ytm-terminal-release.yml  # Aktif GitHub Actions sürüm iş akışı
 ├── docs/screenshots/               # Uygulama ekran görüntüleri
 ├── SECURITY.md                     # Güvenlik politikası ve uygulanan kontroller
 ├── ytm_terminal/

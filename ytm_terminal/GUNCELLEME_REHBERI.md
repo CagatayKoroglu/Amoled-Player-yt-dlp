@@ -20,7 +20,7 @@ Güncelleme penceresinden GitHub deponuzu (`kullanici/depo`) bir kez kaydettiği
 
 ## 2. Tek Komutla Otomatik Sürüm Yayınlama (GitHub Actions)
 
-Depoda hazır bulunan `.github/workflows/release.yml` iş akışı sayesinde yeni sürüm derleyip yayınlamak tek bir etiket (tag) göndermek kadar kolaydır:
+Depo kökünde hazır bulunan `.github/workflows/ytm-terminal-release.yml` (şablon: `ytm_terminal/.github/workflows/release.yml`) iş akışı sayesinde yeni sürüm derleyip yayınlamak tek bir etiket (tag) göndermek kadar kolaydır:
 
 1. Sürüm numarasını artırın:
    - `pubspec.yaml` içindeki `version` değerini güncelleyin (örn. `1.3.1+6`).
