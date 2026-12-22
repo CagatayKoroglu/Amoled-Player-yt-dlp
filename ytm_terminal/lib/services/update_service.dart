@@ -69,8 +69,8 @@ class _DigestSink implements Sink<Digest> {
 /// Checks GitHub Releases for newer APKs, verifies download integrity, and
 /// triggers Android in-app installation.
 class UpdateService {
-  static const String appVersion = '1.3.4';
-  static const int appBuildNumber = 9;
+  static const String appVersion = '1.3.5';
+  static const int appBuildNumber = 10;
   static const String appVersionFull = '$appVersion+$appBuildNumber';
   static const String defaultGithubRepo =
       'CagatayKoroglu/Amoled-Player-yt-dlp';

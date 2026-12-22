@@ -38,7 +38,7 @@ from google_sync import (
     SecureVault,
 )
 
-APP_VERSION = "1.3.4"
+APP_VERSION = "1.3.5"
 DEFAULT_GITHUB_REPO = "CagatayKoroglu/Amoled-Player-yt-dlp"
 AUTO_UPDATE_CHECK_INTERVAL_SECONDS = 6 * 3600
 

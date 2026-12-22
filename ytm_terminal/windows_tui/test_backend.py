@@ -166,7 +166,7 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(snap["playlists"][0]["name"], "Gece")
 
     def test_version_comparison_and_repo_normalization(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.4")
+        self.assertEqual(APP_VERSION, "1.3.5")
         self.assertEqual(DEFAULT_GITHUB_REPO, "CagatayKoroglu/Amoled-Player-yt-dlp")
         self.assertEqual(compare_versions("1.0.0", "1.0.0"), 0)
         self.assertEqual(compare_versions("v1.0.1", "1.0.0"), 1)

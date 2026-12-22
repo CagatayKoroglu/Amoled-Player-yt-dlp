@@ -1,4 +1,4 @@
-# YTM Terminal (`v1.3.4+9`)
+# YTM Terminal (`v1.3.5+10`)
 
 Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouTube & YouTube Music** oynatıcısı (Android Flutter + taşınabilir Windows PyQt5/PyInstaller).
 
