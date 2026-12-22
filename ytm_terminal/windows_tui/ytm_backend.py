@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import secrets
 import shutil
 import socket
@@ -37,7 +38,7 @@ from google_sync import (
     SecureVault,
 )
 
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 DEFAULT_GITHUB_REPO = "CagatayKoroglu/Amoled-Player-yt-dlp"
 AUTO_UPDATE_CHECK_INTERVAL_SECONDS = 6 * 3600
 
@@ -140,6 +141,17 @@ VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _GIST_ID_RE = re.compile(r"^[a-fA-F0-9]+$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SHA256_LOWER_RE = re.compile(r"^[a-f0-9]{64}$")
+_URL_REDACT_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_QUALITY_LABEL_RE = re.compile(r"[^A-Za-z0-9 ]+")
+_ITAG_NOMINAL_BITRATE_BPS: dict[int, int] = {
+    139: 48_000,
+    140: 128_000,
+    141: 256_000,
+    249: 50_000,
+    250: 70_000,
+    251: 160_000,
+}
 _GITHUB_UPDATE_HOSTS = frozenset(
     {
         "github.com",
@@ -167,21 +179,105 @@ def is_valid_video_id(video_id: object) -> bool:
     return isinstance(video_id, str) and bool(VIDEO_ID_RE.match(video_id))
 
 
+def sanitize_error_message(message: object, max_len: int = 160) -> str:
+    """Strip any upstream signed URLs and control characters from user-facing error text."""
+    text = str(message or "").replace("\r", " ").replace("\n", " ").replace("\x00", "")
+    text = _URL_REDACT_RE.sub("[redacted-url]", text).strip()
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text or "Bilinmeyen hata"
+
+
+def _has_control_chars(value: str) -> bool:
+    return "\r" in value or "\n" in value or "\x00" in value
+
+
 def is_allowed_stream_url(url: object) -> bool:
     if not isinstance(url, str):
         return False
-    cleaned = url.strip()
-    if not cleaned:
+    if _has_control_chars(url):
         return False
-    parsed = urllib.parse.urlparse(cleaned)
+    cleaned = url.strip()
+    if not cleaned or cleaned.startswith("-"):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except ValueError:
+        return False
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         return False
     if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.port not in (None, 443):
         return False
     host = parsed.hostname.lower().rstrip(".")
     return host in _ALLOWED_STREAM_EXACT_HOSTS or host.endswith(
         _ALLOWED_STREAM_HOST_SUFFIXES
     )
+
+
+def _format_audio_quality_label(
+    codec_or_mime: str | None,
+    *,
+    bitrate_bps: int | None = None,
+    abr_kbps: float | None = None,
+    itag: int | None = None,
+) -> str | None:
+    raw = (codec_or_mime or "").lower()
+    codec = ""
+    if "opus" in raw or "webm" in raw:
+        codec = "OPUS"
+    elif "mp4a" in raw or "aac" in raw or "m4a" in raw or "audio/mp4" in raw:
+        codec = "AAC"
+    elif "vorbis" in raw or "ogg" in raw:
+        codec = "OGG"
+    elif "flac" in raw:
+        codec = "FLAC"
+    elif "mp3" in raw or "mpeg" in raw:
+        codec = "MP3"
+
+    kbps = 0
+    if abr_kbps is not None and abr_kbps > 0:
+        kbps = int(round(abr_kbps))
+    elif bitrate_bps is not None and bitrate_bps > 0:
+        kbps = int(round(bitrate_bps / 1000.0))
+    elif itag in _ITAG_NOMINAL_BITRATE_BPS:
+        kbps = int(round(_ITAG_NOMINAL_BITRATE_BPS[itag] / 1000.0))
+
+    label = f"{codec} {kbps}k" if (codec and kbps > 0) else (codec or (f"{kbps}k" if kbps > 0 else ""))
+    cleaned = _QUALITY_LABEL_RE.sub("", label).strip()
+    return cleaned or None
+
+
+def collect_artist_shuffle_tracks(
+    profile: dict,
+    *,
+    is_blocked: Callable[[Track], bool] | None = None,
+    rng: random.Random | None = None,
+) -> list[Track]:
+    """Gather all artist tracks across profile buckets, dedupe by video_id, filter blocked, and shuffle."""
+    if not isinstance(profile, dict):
+        return []
+    combined: list[Track] = []
+    seen: set[str] = set()
+    for keys in (("all", "all_tracks"), ("popular", "popular_tracks"), ("latest", "latest_tracks")):
+        for key in keys:
+            raw_list = profile.get(key)
+            if not isinstance(raw_list, list):
+                continue
+            for track in raw_list:
+                if not isinstance(track, Track):
+                    continue
+                if track.video_id in seen:
+                    continue
+                if is_blocked is not None and is_blocked(track):
+                    continue
+                seen.add(track.video_id)
+                combined.append(track)
+    if len(combined) > 1:
+        shuffler = rng if rng is not None else random.SystemRandom()
+        shuffler.shuffle(combined)
+    return combined
 
 
 def user_agent_for_stream_url(url: str) -> str | None:
@@ -913,6 +1009,7 @@ class YtmBackend:
         self._ytm = YTMusic()
         self._http = requests.Session()
         self._url_cache: OrderedDict[tuple[str, bool], tuple[str, float]] = OrderedDict()
+        self._quality_cache: OrderedDict[tuple[str, bool], str] = OrderedDict()
         self._cache_lock = threading.Lock()
         self._inflight: dict[tuple[str, bool], threading.Event] = {}
         self._inflight_results: dict[tuple[str, bool], tuple[str | None, Exception | None]] = {}
@@ -1383,17 +1480,41 @@ class YtmBackend:
             stream_url, cached_at = cached
             if (now - cached_at) >= _STREAM_CACHE_TTL_SECONDS:
                 self._url_cache.pop(key, None)
+                self._quality_cache.pop(key, None)
                 return None
             self._url_cache.move_to_end(key)
+            if key in self._quality_cache:
+                self._quality_cache.move_to_end(key)
             return stream_url
 
-    def _put_cached_url(self, key: tuple[str, bool], stream_url: str) -> None:
+    def _put_cached_url(
+        self,
+        key: tuple[str, bool],
+        stream_url: str,
+        quality_label: str | None = None,
+    ) -> None:
         now = time.time()
         with self._cache_lock:
             self._url_cache[key] = (stream_url, now)
             self._url_cache.move_to_end(key)
+            if quality_label:
+                self._quality_cache[key] = quality_label
+                self._quality_cache.move_to_end(key)
+            else:
+                self._quality_cache.pop(key, None)
             while len(self._url_cache) > _STREAM_CACHE_MAX_ENTRIES:
-                self._url_cache.popitem(last=False)
+                evicted_key, _ = self._url_cache.popitem(last=False)
+                self._quality_cache.pop(evicted_key, None)
+            while len(self._quality_cache) > _STREAM_CACHE_MAX_ENTRIES:
+                self._quality_cache.popitem(last=False)
+
+    def get_audio_quality_label(
+        self, video_id: str, low_data: bool = False
+    ) -> str | None:
+        """Return cached human-readable audio quality badge (e.g. 'OPUS 160k')."""
+        key = (video_id, low_data)
+        with self._cache_lock:
+            return self._quality_cache.get(key)
 
     def _ordered_innertube_clients(self) -> list[dict]:
         with self._client_lock:
@@ -1405,7 +1526,9 @@ class YtmBackend:
         return preferred + rest
 
     @staticmethod
-    def _select_innertube_audio_url(data: dict, low_data: bool) -> str | None:
+    def _select_innertube_audio_format(
+        data: dict, low_data: bool
+    ) -> tuple[str, str | None] | None:
         playability = data.get("playabilityStatus")
         if isinstance(playability, dict):
             status = str(playability.get("status") or "").upper()
@@ -1414,7 +1537,7 @@ class YtmBackend:
         streaming = data.get("streamingData")
         if not isinstance(streaming, dict):
             return None
-        candidates: list[tuple[int, int, str]] = []
+        candidates: list[tuple[int, int, int, int, int, str, str | None]] = []
         for pool_name in ("adaptiveFormats", "formats"):
             raw_list = streaming.get(pool_name)
             if not isinstance(raw_list, list):
@@ -1428,23 +1551,66 @@ class YtmBackend:
                 raw_url = fmt.get("url")
                 if not is_allowed_stream_url(raw_url):
                     continue
+                raw_itag = fmt.get("itag")
+                try:
+                    itag = int(raw_itag) if raw_itag is not None else None
+                except (TypeError, ValueError):
+                    itag = None
                 bitrate = fmt.get("averageBitrate") or fmt.get("bitrate") or 0
                 try:
                     br = int(bitrate)
                 except (TypeError, ValueError):
                     br = 0
-                # Slightly prefer mp4/m4a or webm/opus container compatibility.
-                pref_rank = 1 if ("audio/mp4" in mime or "audio/webm" in mime) else 0
-                candidates.append((pref_rank, br, raw_url.strip()))
+                if br <= 0 and itag in _ITAG_NOMINAL_BITRATE_BPS:
+                    br = _ITAG_NOMINAL_BITRATE_BPS[itag]
+                raw_sr = fmt.get("audioSampleRate") or 0
+                try:
+                    sr = int(raw_sr)
+                except (TypeError, ValueError):
+                    sr = 0
+
+                is_opus = "opus" in mime or "audio/webm" in mime
+                is_aac = "mp4a" in mime or "aac" in mime or "audio/mp4" in mime
+                # Codec efficiency rank: Opus > AAC/mp4a > others
+                codec_rank = 2 if is_opus else (1 if is_aac else 0)
+                sample_rank = 2 if sr >= 48_000 else (1 if sr >= 44_100 else 0)
+                non_tiny = 1 if br >= 64_000 else 0
+                # Weight codec quality so Opus beats AAC at similar bitrate,
+                # while substantially higher AAC (e.g. 256k itag 141) still wins.
+                weight = 1.15 if codec_rank == 2 else (1.0 if codec_rank == 1 else 0.85)
+                effective_br = int(br * weight)
+                label = _format_audio_quality_label(mime, bitrate_bps=br, itag=itag)
+                candidates.append(
+                    (non_tiny, effective_br, codec_rank, sample_rank, br, raw_url.strip(), label)
+                )
         if not candidates:
             return None
         if low_data:
-            candidates.sort(key=lambda item: (item[1] if item[1] > 0 else 10**9, -item[0]))
+            # Prefer economical streams in 48–96 kbps range; fall back to lowest positive bitrate.
+            candidates.sort(
+                key=lambda item: (
+                    0 if 48_000 <= item[4] <= 96_000 else 1,
+                    item[4] if item[4] > 0 else 10**9,
+                    -item[2],
+                    -item[3],
+                )
+            )
         else:
-            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        return candidates[0][2]
+            candidates.sort(
+                key=lambda item: (item[0], item[1], item[2], item[3], item[4]),
+                reverse=True,
+            )
+        best = candidates[0]
+        return best[5], best[6]
 
-    def _resolve_via_innertube(self, video_id: str, low_data: bool = False) -> str | None:
+    @classmethod
+    def _select_innertube_audio_url(cls, data: dict, low_data: bool) -> str | None:
+        selected = cls._select_innertube_audio_format(data, low_data=low_data)
+        return selected[0] if selected is not None else None
+
+    def _resolve_via_innertube(
+        self, video_id: str, low_data: bool = False
+    ) -> tuple[str, str | None] | None:
         for client in self._ordered_innertube_clients():
             payload = {
                 "context": {
@@ -1480,11 +1646,11 @@ class YtmBackend:
                 data = resp.json()
                 if not isinstance(data, dict):
                     continue
-                stream_url = self._select_innertube_audio_url(data, low_data=low_data)
-                if stream_url:
+                selected = self._select_innertube_audio_format(data, low_data=low_data)
+                if selected:
                     with self._client_lock:
                         self._last_winning_client = client["key"]
-                    return stream_url
+                    return selected
             except Exception:
                 continue
         return None
@@ -1493,7 +1659,11 @@ class YtmBackend:
         with self._ydl_lock:
             ydl = self._ydl_instances.get(low_data)
             if ydl is None:
-                fmt = "worstaudio/worst" if low_data else "bestaudio/best"
+                fmt = (
+                    "worstaudio[abr>=48]/bestaudio[abr<=96]/bestaudio"
+                    if low_data
+                    else "bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best"
+                )
                 ydl_opts = {
                     "format": fmt,
                     "quiet": True,
@@ -1510,19 +1680,36 @@ class YtmBackend:
                 self._ydl_instances[low_data] = ydl
             return ydl
 
-    def _resolve_via_yt_dlp(self, video_id: str, low_data: bool = False) -> str:
+    def _resolve_via_yt_dlp(
+        self, video_id: str, low_data: bool = False
+    ) -> tuple[str, str | None]:
         url = f"https://www.youtube.com/watch?v={video_id}"
         ydl = self._get_yt_dlp(low_data)
-        with self._ydl_lock:
-            info = ydl.extract_info(url, download=False)
+        try:
+            with self._ydl_lock:
+                info = ydl.extract_info(url, download=False)
+        except Exception:
+            raise RuntimeError(f"Ses akışı çözülemedi ({video_id}).") from None
         stream_url = info.get("url") if isinstance(info, dict) else None
         if not stream_url or not is_allowed_stream_url(stream_url):
-            raise RuntimeError(f"No valid audio stream URL for {video_id}")
-        return stream_url.strip()
+            raise RuntimeError(f"Geçerli ses akışı bulunamadı ({video_id}).")
+        acodec = str(info.get("acodec") or info.get("ext") or "") if isinstance(info, dict) else ""
+        abr_raw = (info.get("abr") or info.get("tbr")) if isinstance(info, dict) else None
+        try:
+            abr = float(abr_raw) if abr_raw is not None else None
+        except (TypeError, ValueError):
+            abr = None
+        itag_raw = info.get("format_id") if isinstance(info, dict) else None
+        try:
+            itag = int(str(itag_raw)) if itag_raw is not None else None
+        except (TypeError, ValueError):
+            itag = None
+        quality_label = _format_audio_quality_label(acodec, abr_kbps=abr, itag=itag)
+        return stream_url.strip(), quality_label
 
     def resolve_audio_url(self, video_id: str, low_data: bool = False) -> str:
         if not is_valid_video_id(video_id):
-            raise ValueError(f"Geçersiz video kimliği: {video_id!r}")
+            raise ValueError("Geçersiz video kimliği.")
         key = (video_id, low_data)
         cached = self._get_cached_url(key)
         if cached:
@@ -1550,19 +1737,33 @@ class YtmBackend:
             cached_after = self._get_cached_url(key)
             if cached_after:
                 return cached_after
-            raise RuntimeError(f"Audio stream resolution timed out for {video_id}")
+            raise RuntimeError(f"Ses akışı zaman aşımına uğradı ({video_id}).")
 
         stream_url: str | None = None
+        quality_label: str | None = None
         err: Exception | None = None
         try:
-            stream_url = self._resolve_via_innertube(video_id, low_data=low_data)
+            resolved_it = self._resolve_via_innertube(video_id, low_data=low_data)
+            if isinstance(resolved_it, tuple):
+                stream_url, quality_label = resolved_it
+            elif isinstance(resolved_it, str):
+                stream_url = resolved_it
+            if stream_url and not is_allowed_stream_url(stream_url):
+                stream_url = None
+                quality_label = None
             if not stream_url:
-                stream_url = self._resolve_via_yt_dlp(video_id, low_data=low_data)
-            self._put_cached_url(key, stream_url)
+                resolved_ydl = self._resolve_via_yt_dlp(video_id, low_data=low_data)
+                if isinstance(resolved_ydl, tuple):
+                    stream_url, quality_label = resolved_ydl
+                else:
+                    stream_url = resolved_ydl
+            if not stream_url or not is_allowed_stream_url(stream_url):
+                raise RuntimeError(f"Geçerli ses akışı bulunamadı ({video_id}).")
+            self._put_cached_url(key, stream_url, quality_label=quality_label)
             return stream_url
         except Exception as exc:
-            err = exc
-            raise
+            err = RuntimeError(sanitize_error_message(exc)) if not isinstance(exc, ValueError) else exc
+            raise err from None
         finally:
             with self._cache_lock:
                 self._inflight_results[key] = (stream_url, err)
@@ -1573,8 +1774,17 @@ class YtmBackend:
                     if oldest_key != key:
                         self._inflight_results.pop(oldest_key, None)
 
+    def resolve_audio_stream(
+        self, video_id: str, low_data: bool = False
+    ) -> tuple[str, str | None]:
+        """Resolve an allowed HTTPS stream URL along with its quality badge label."""
+        url = self.resolve_audio_url(video_id, low_data=low_data)
+        return url, self.get_audio_quality_label(video_id, low_data=low_data)
+
     def prefetch_audio_url(self, video_id: str, low_data: bool = False) -> None:
-        """Warm the in-memory stream URL cache in a background daemon thread."""
+        """Warm the in-memory stream URL cache in a background daemon thread (skipped in low_data mode)."""
+        if low_data:
+            return
         if not is_valid_video_id(video_id):
             return
         key = (video_id, low_data)
@@ -1672,15 +1882,28 @@ class AudioPlayerProcess:
         start_seconds: float = 0.0,
         user_agent: str | None = None,
     ) -> None:
-        parsed = urllib.parse.urlparse(url.strip())
-        if parsed.scheme.lower() not in ("https", "http") or not parsed.netloc:
-            raise ValueError("Yalnızca geçerli http/https ses akışları oynatılabilir.")
+        if not isinstance(url, str) or _has_control_chars(url):
+            raise ValueError("Geçersiz ses akışı adresi.")
         clean_url = url.strip()
+        if not clean_url or clean_url.startswith("-") or not is_allowed_stream_url(clean_url):
+            raise ValueError("Yalnızca güvenilir HTTPS ses akışları oynatılabilir.")
 
-        raw_ua = user_agent if user_agent is not None else user_agent_for_stream_url(clean_url)
         safe_ua: str | None = None
-        if raw_ua and "\r" not in raw_ua and "\n" not in raw_ua and "\x00" not in raw_ua:
-            safe_ua = raw_ua.strip() or None
+        if user_agent is not None:
+            if not isinstance(user_agent, str) or _has_control_chars(user_agent):
+                raise ValueError("Geçersiz user-agent başlığı.")
+            stripped_ua = user_agent.strip()
+            if stripped_ua.startswith("-"):
+                raise ValueError("Geçersiz user-agent başlığı.")
+            safe_ua = stripped_ua or None
+        else:
+            derived_ua = user_agent_for_stream_url(clean_url)
+            if (
+                derived_ua
+                and not _has_control_chars(derived_ua)
+                and not derived_ua.strip().startswith("-")
+            ):
+                safe_ua = derived_ua.strip() or None
 
         ffplay = find_ffplay()
         if not ffplay:
@@ -1702,6 +1925,10 @@ class AudioPlayerProcess:
                 "-nodisp",
                 "-autoexit",
                 "-vn",
+                "-sn",
+                "-dn",
+                "-threads",
+                "1",
                 "-loglevel",
                 "quiet",
                 "-probesize",
@@ -1778,13 +2005,25 @@ class AudioPlayerProcess:
             self._stop_proc_locked()
 
     def _stop_proc_locked(self) -> None:
-        if self._proc and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
+        proc = self._proc
         self._proc = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        else:
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
 
 
 def get_local_lan_ip() -> str:
@@ -2528,11 +2767,14 @@ def _validate_sha256_requirement(
     allow_unverified: bool = False,
 ) -> str | None:
     norm_sha: str | None = None
-    if expected_sha256 is not None and expected_sha256.strip():
-        cand = expected_sha256.strip().lower()
-        if not _SHA256_RE.match(cand):
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str) or _has_control_chars(expected_sha256):
             raise ValueError("Geçersiz SHA-256 özeti biçimi.")
-        norm_sha = cand
+        if expected_sha256.strip():
+            cand = expected_sha256.strip().lower()
+            if not _SHA256_LOWER_RE.match(cand):
+                raise ValueError("Geçersiz SHA-256 özeti biçimi.")
+            norm_sha = cand
     if not allow_unverified and not norm_sha:
         raise ValueError("Güncelleme için doğrulanmış SHA-256 özeti gerekli.")
     return norm_sha
@@ -2664,6 +2906,8 @@ def apply_staged_windows_update(
         "if ($stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }"
     )
 
+    if norm_sha is not None and not _SHA256_LOWER_RE.match(norm_sha):
+        raise ValueError("Geçersiz SHA-256 özeti biçimi.")
     ps_env = os.environ.copy()
     ps_env["YTM_OLD_EXE"] = str(exe_path)
     ps_env["YTM_NEW_EXE"] = str(staged_path)

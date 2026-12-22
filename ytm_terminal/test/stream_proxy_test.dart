@@ -5,6 +5,9 @@ import 'dart:math';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:just_audio/just_audio.dart';
+import 'package:ytm_terminal/models/track.dart';
+import 'package:ytm_terminal/services/player_controller.dart';
 import 'package:ytm_terminal/services/stream_service.dart';
 
 void main() {
@@ -437,7 +440,7 @@ void main() {
 
   group('InnerTubePlayerExtractor', () {
     test(
-        'extracts visitorData, falls back across clients, prefers audio/mp4, and probes stream',
+        'extracts visitorData, falls back across clients, prefers highest quality (Opus 160k > AAC 128k), and probes stream',
         () async {
       String? capturedVisitorHeader;
       String? capturedProbeUa;
@@ -515,8 +518,12 @@ void main() {
           'Cgs2bld3amF3eE11OCj4xO_YBjIKCgJUUhIEGgAg',
         );
         expect(sources.length, 2);
-        expect(sources.first.cleanMimeType, 'audio/mp4');
-        expect(sources.first.totalBytes, 3200000);
+        expect(sources.first.cleanMimeType, 'audio/webm');
+        expect(sources.first.totalBytes, 4000000);
+        expect(sources.first.qualityLabel, 'OPUS 160k');
+        expect(sources[1].cleanMimeType, 'audio/mp4');
+        expect(sources[1].totalBytes, 3200000);
+        expect(sources[1].qualityLabel, 'AAC 128k');
         expect(sources.first.supportsUnboundedPlayback, isTrue);
         expect(
           sources.first.effectiveUserAgent,
@@ -877,5 +884,428 @@ void main() {
         service.dispose();
       }
     });
+
+    test('ranks Opus vs AAC by quality/bitrate/sampleRate in high mode and picks lowest in lowDataMode',
+        () async {
+      final formats = <Map<String, Object>>[
+        <String, Object>{
+          'itag': 139,
+          'mimeType': 'audio/mp4; codecs="mp4a.40.5"',
+          'bitrate': 48000,
+          'audioSampleRate': '22050',
+          'audioQuality': 'AUDIO_QUALITY_LOW',
+          'contentLength': '1200000',
+          'url': 'https://rr1.googlevideo.com/videoplayback?itag=139&c=VISIONOS',
+        },
+        <String, Object>{
+          'itag': 140,
+          'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+          'bitrate': 128000,
+          'audioSampleRate': '44100',
+          'audioQuality': 'AUDIO_QUALITY_MEDIUM',
+          'contentLength': '3200000',
+          'url': 'https://rr1.googlevideo.com/videoplayback?itag=140&c=VISIONOS',
+        },
+        <String, Object>{
+          'itag': 251,
+          'mimeType': 'audio/webm; codecs="opus"',
+          'bitrate': 160000,
+          'audioSampleRate': '48000',
+          'audioQuality': 'AUDIO_QUALITY_MEDIUM',
+          'contentLength': '4000000',
+          'url': 'https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS',
+        },
+        <String, Object>{
+          'itag': 141,
+          'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+          'bitrate': 256000,
+          'audioSampleRate': '44100',
+          'audioQuality': 'AUDIO_QUALITY_HIGH',
+          'contentLength': '6400000',
+          'url': 'https://rr1.googlevideo.com/videoplayback?itag=141&c=VISIONOS',
+        },
+      ];
+
+      final mockClient = MockClient((request) async {
+        final urlStr = request.url.toString();
+        if (urlStr.contains('sw.js_data')) {
+          return http.Response(
+            ")]}'\n[[null,null,[\"Cgs2bld3amF3eE11OCj4xO_YBjIKCgJUUhIEGgAg\"]]]",
+            200,
+          );
+        }
+        if (urlStr.contains('/youtubei/v1/player')) {
+          return http.Response(
+            jsonEncode(<String, Object>{
+              'playabilityStatus': <String, Object>{'status': 'OK'},
+              'streamingData': <String, Object>{'adaptiveFormats': formats},
+            }),
+            200,
+          );
+        }
+        if (urlStr.contains('googlevideo.com/videoplayback')) {
+          return http.Response('ftypdash01234567', 206);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final extractor = InnerTubePlayerExtractor(httpClient: mockClient);
+      try {
+        final highSources =
+            await extractor.extractStreams('rankHigh1', lowDataMode: false);
+        expect(highSources.map((s) => s.itag).toList(), [141, 251, 140, 139]);
+        expect(highSources.first.qualityLabel, 'AAC 256k');
+        expect(highSources[1].qualityLabel, 'OPUS 160k');
+        expect(highSources[1].cleanMimeType, 'audio/webm');
+
+        final lowSources =
+            await extractor.extractStreams('rankLow01', lowDataMode: true);
+        expect(lowSources.map((s) => s.itag).toList(), [139, 140, 251, 141]);
+        expect(lowSources.first.qualityLabel, 'AAC 48k');
+      } finally {
+        extractor.dispose();
+      }
+    });
+
+    test('high mode prefers Opus 160k over AAC 128k and never downgrades to 48k when higher exists',
+        () async {
+      final formats = <Map<String, Object>>[
+        <String, Object>{
+          'itag': 139,
+          'mimeType': 'audio/mp4; codecs="mp4a.40.5"',
+          'bitrate': 48000,
+          'audioQuality': 'AUDIO_QUALITY_ULTRALOW',
+          'contentLength': '1200000',
+          'url': 'https://rr1.googlevideo.com/videoplayback?itag=139&c=VISIONOS',
+        },
+        <String, Object>{
+          'itag': 251,
+          'mimeType': 'audio/webm; codecs="opus"',
+          'bitrate': 160000,
+          'audioSampleRate': '48000',
+          'audioQuality': 'AUDIO_QUALITY_MEDIUM',
+          'contentLength': '4000000',
+          'url': 'https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS',
+        },
+        <String, Object>{
+          'itag': 140,
+          'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+          'bitrate': 128000,
+          'audioSampleRate': '44100',
+          'audioQuality': 'AUDIO_QUALITY_MEDIUM',
+          'contentLength': '3200000',
+          'url': 'https://rr1.googlevideo.com/videoplayback?itag=140&c=VISIONOS',
+        },
+      ];
+
+      final mockClient = MockClient((request) async {
+        final urlStr = request.url.toString();
+        if (urlStr.contains('sw.js_data')) {
+          return http.Response(
+            ")]}'\n[[null,null,[\"Cgs2bld3amF3eE11OCj4xO_YBjIKCgJUUhIEGgAg\"]]]",
+            200,
+          );
+        }
+        if (urlStr.contains('/youtubei/v1/player')) {
+          return http.Response(
+            jsonEncode(<String, Object>{
+              'playabilityStatus': <String, Object>{'status': 'OK'},
+              'streamingData': <String, Object>{'adaptiveFormats': formats},
+            }),
+            200,
+          );
+        }
+        if (urlStr.contains('googlevideo.com/videoplayback')) {
+          return http.Response('ftypdash01234567', 206);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final extractor = InnerTubePlayerExtractor(httpClient: mockClient);
+      try {
+        final sources =
+            await extractor.extractStreams('opusWin01', lowDataMode: false);
+        expect(sources.first.itag, 251);
+        expect(sources.first.cleanMimeType, 'audio/webm');
+        expect(sources.last.itag, 139);
+      } finally {
+        extractor.dispose();
+      }
+    });
+
+    test('LocalStreamProxy preserves exact audio/webm Content-Type for Opus streams',
+        () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        req.response.statusCode = HttpStatus.partialContent;
+        req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/webm');
+        req.response.contentLength = 16;
+        req.response.add(List<int>.filled(16, 42));
+        await req.response.close();
+      });
+
+      final proxy = LocalStreamProxy((videoId,
+          {required lowDataMode, bool forceRefresh = false}) async {
+        return ProxyStreamSource(
+          url: Uri.parse(
+            'http://127.0.0.1:${server.port}/videoplayback?c=VISIONOS',
+          ),
+          totalBytes: 16,
+          mimeType: 'audio/webm; codecs="opus"',
+          bitrate: 160000,
+        );
+      }, allowInsecureLoopbackUpstream: true);
+
+      final client = HttpClient();
+      try {
+        final uri = await proxy.uriFor('opus1234');
+        final req = await client.getUrl(uri);
+        req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-15');
+        final resp = await req.close();
+        await resp.drain<void>();
+        expect(resp.statusCode, HttpStatus.partialContent);
+        expect(resp.headers.value(HttpHeaders.contentTypeHeader), 'audio/webm');
+      } finally {
+        client.close(force: true);
+        await proxy.close();
+        await server.close(force: true);
+      }
+    });
+
+    test('lowDataMode skips chunk-0 RAM prefetch while still caching resolved URL metadata',
+        () async {
+      var proxyFetchCalls = 0;
+      final mockClient = MockClient((request) async {
+        final urlStr = request.url.toString();
+        if (urlStr.contains('sw.js_data')) {
+          return http.Response(
+            ")]}'\n[[null,null,[\"Cgs2bld3amF3eE11OCj4xO_YBjIKCgJUUhIEGgAg\"]]]",
+            200,
+          );
+        }
+        if (urlStr.contains('/youtubei/v1/player')) {
+          return http.Response(
+            jsonEncode(<String, Object>{
+              'playabilityStatus': <String, Object>{'status': 'OK'},
+              'streamingData': <String, Object>{
+                'adaptiveFormats': <Map<String, Object>>[
+                  <String, Object>{
+                    'itag': 139,
+                    'mimeType': 'audio/mp4; codecs="mp4a.40.5"',
+                    'bitrate': 48000,
+                    'contentLength': '1200000',
+                    'url': 'https://rr1.googlevideo.com/videoplayback?itag=139&c=VISIONOS',
+                  },
+                ],
+              },
+            }),
+            200,
+          );
+        }
+        if (urlStr.contains('googlevideo.com/videoplayback')) {
+          return http.Response('ftypdash01234567', 206);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        proxyFetchCalls++;
+        req.response.statusCode = HttpStatus.partialContent;
+        req.response.contentLength = 16;
+        req.response.add(List<int>.filled(16, 1));
+        await req.response.close();
+      });
+
+      final proxy = LocalStreamProxy((videoId,
+          {required lowDataMode, bool forceRefresh = false}) async {
+        return ProxyStreamSource(
+          url: Uri.parse(
+            'http://127.0.0.1:${server.port}/videoplayback?c=VISIONOS',
+          ),
+          totalBytes: 16,
+          mimeType: 'audio/mp4',
+        );
+      }, allowInsecureLoopbackUpstream: true);
+
+      final service = StreamService(
+        innerTube: InnerTubePlayerExtractor(httpClient: mockClient),
+        proxy: proxy,
+      );
+      try {
+        await service.prefetchTrack('lowpref01', lowDataMode: true);
+        expect(service.debugCacheSize, 1);
+        expect(
+          service.getCachedQualityLabel('lowpref01', lowDataMode: true),
+          'AAC 48k',
+        );
+        expect(proxyFetchCalls, 0);
+        expect(service.debugProxyCachedChunkCount, 0);
+        expect(service.debugProxyCachedChunkBytes, 0);
+
+        await service.prefetchTrack('highpref1', lowDataMode: false);
+        expect(proxyFetchCalls, 1);
+        expect(service.debugProxyCachedChunkCount, 1);
+      } finally {
+        service.dispose();
+        await server.close(force: true);
+      }
+    });
+
+    test('StreamService sanitizes errors and rejects control chars / leading dash in URLs',
+        () {
+      expect(
+        LocalStreamProxy.hasUnsafeCharsOrLeadingDash('-http://evil'),
+        isTrue,
+      );
+      expect(
+        LocalStreamProxy.hasUnsafeCharsOrLeadingDash(
+          'https://rr1.googlevideo.com/videoplayback\r\nX-Inject: 1',
+        ),
+        isTrue,
+      );
+      expect(
+        LocalStreamProxy.isAllowedUpstreamUrl(
+          Uri.parse('https://user:pass@rr1.googlevideo.com/videoplayback'),
+        ),
+        isFalse,
+      );
+      expect(
+        LocalStreamProxy.isAllowedUpstreamUrl(
+          Uri.parse('https://rr1.googlevideo.com/videoplayback?a=1\n2'),
+        ),
+        isFalse,
+      );
+
+      final sanitizedState = StreamService.sanitizeErrorMessage(
+        StateError(
+          'Failed fetching https://rr1.googlevideo.com/videoplayback?sig=TOP_SECRET\r\nbad',
+        ),
+      );
+      expect(sanitizedState, isNot(contains('TOP_SECRET')));
+      expect(sanitizedState, isNot(contains('googlevideo.com')));
+      expect(sanitizedState, contains('[url]'));
+
+      final sanitizedGeneric = StreamService.sanitizeErrorMessage(
+        const SocketException(
+          'Connection reset https://rr1.googlevideo.com/videoplayback?sig=LEAK',
+        ),
+      );
+      expect(sanitizedGeneric, isNot(contains('LEAK')));
+      expect(sanitizedGeneric, isNot(contains('googlevideo.com')));
+    });
+
+    test('PlayerController.playArtistShuffled deduplicates and shuffles tracks',
+        () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        req.response.statusCode = HttpStatus.partialContent;
+        req.response.contentLength = 16;
+        req.response.add(List<int>.filled(16, 1));
+        await req.response.close();
+      });
+      final mockClient = MockClient((request) async {
+        final urlStr = request.url.toString();
+        if (urlStr.contains('sw.js_data')) {
+          return http.Response(
+            ")]}'\n[[null,null,[\"Cgs2bld3amF3eE11OCj4xO_YBjIKCgJUUhIEGgAg\"]]]",
+            200,
+          );
+        }
+        if (urlStr.contains('/youtubei/v1/player')) {
+          return http.Response(
+            jsonEncode(<String, Object>{
+              'playabilityStatus': <String, Object>{'status': 'OK'},
+              'streamingData': <String, Object>{
+                'adaptiveFormats': <Map<String, Object>>[
+                  <String, Object>{
+                    'itag': 251,
+                    'mimeType': 'audio/webm; codecs="opus"',
+                    'bitrate': 160000,
+                    'contentLength': '4000000',
+                    'url': 'https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS',
+                  },
+                ],
+              },
+            }),
+            200,
+          );
+        }
+        if (urlStr.contains('googlevideo.com/videoplayback')) {
+          return http.Response('ftypdash01234567', 206);
+        }
+        return http.Response('not found', 404);
+      });
+      final proxy = LocalStreamProxy((videoId,
+          {required lowDataMode, bool forceRefresh = false}) async {
+        return ProxyStreamSource(
+          url: Uri.parse(
+            'http://127.0.0.1:${server.port}/videoplayback?c=VISIONOS',
+          ),
+          totalBytes: 16,
+          mimeType: 'audio/webm',
+        );
+      }, allowInsecureLoopbackUpstream: true);
+      final service = StreamService(
+        innerTube: InnerTubePlayerExtractor(httpClient: mockClient),
+        proxy: proxy,
+      );
+      final controller = PlayerController(
+        streamService: service,
+        player: _NoopAudioPlayer(),
+      );
+      try {
+        final tracks = <Track>[
+          const Track(videoId: 'vid0001', title: 'One', artist: 'Artist A'),
+          const Track(videoId: 'vid0002', title: 'Two', artist: 'Artist A'),
+          const Track(videoId: 'vid0001', title: 'One Dup', artist: 'Artist A'),
+          const Track(videoId: 'vid0003', title: 'Three', artist: 'Artist A'),
+          const Track(videoId: '', title: 'Empty', artist: 'Artist A'),
+        ];
+
+        final count = await controller.playArtistShuffled(
+          tracks,
+          artistName: 'Artist A',
+        );
+        expect(count, 3);
+        expect(controller.queue.length, 3);
+        expect(
+          controller.queue.map((t) => t.videoId).toSet(),
+          {'vid0001', 'vid0002', 'vid0003'},
+        );
+        expect(controller.currentIndex, 0);
+        expect(controller.currentAudioQualityLabel, 'OPUS 160k');
+        expect(
+          await controller.playArtistShuffled(const <Track>[]),
+          0,
+        );
+      } finally {
+        controller.dispose();
+        await server.close(force: true);
+      }
+    });
   });
+}
+
+class _NoopAudioPlayer implements AudioPlayer {
+  @override
+  Future<Duration?> setAudioSource(
+    AudioSource source, {
+    bool preload = true,
+    int? initialIndex,
+    Duration? initialPosition,
+  }) async =>
+      const Duration(minutes: 3);
+
+  @override
+  Future<void> play() async {}
+
+  @override
+  Future<void> dispose() async {}
+
+  @override
+  Future<void> stop() async {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

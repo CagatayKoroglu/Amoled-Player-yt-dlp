@@ -1,3 +1,6 @@
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -41,6 +44,8 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   List<UserPlaylist> _playlists = [];
   final List<BlockedArtist> _blockedArtists = [];
   Duration _position = Duration.zero;
+  final ValueNotifier<Duration> _positionNotifier =
+      ValueNotifier<Duration>(Duration.zero);
   Duration _duration = Duration.zero;
   bool _isPlaying = false;
   final bool _isBuffering = false;
@@ -48,10 +53,17 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   bool _autoRadio = true;
   bool _lowDataMode = false;
   String? _statusMessage;
+  String? _currentAudioQualityLabel;
   UpdateInfo? _availableUpdate;
   GoogleSyncStatus? _googleSyncStatus;
 
   Duration? lastSeek;
+  Track? lastPlayedTrack;
+  List<Track>? lastPlayedFromList;
+  int playTrackCalls = 0;
+  int playArtistShuffledCalls = 0;
+  String? lastShuffleArtistName;
+  ArtistProfile? stubArtistProfile;
   int deleteCalls = 0;
   int retryCalls = 0;
   int googleSyncCalls = 0;
@@ -161,6 +173,7 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   Future<List<Track>> getArtistTracks(FollowedArtist artist) async => const [];
   @override
   Future<ArtistProfile> getArtistProfile(FollowedArtist artist) async =>
+      stubArtistProfile ??
       ArtistProfile(
         artistId: artist.artistId,
         name: artist.name,
@@ -251,6 +264,8 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   @override
   Duration get position => _position;
   @override
+  ValueListenable<Duration> get positionListenable => _positionNotifier;
+  @override
   Duration get duration => _duration;
   @override
   bool get isPlaying => _isPlaying;
@@ -264,6 +279,8 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   bool get lowDataMode => _lowDataMode;
   @override
   String? get statusMessage => _statusMessage;
+  @override
+  String? get currentAudioQualityLabel => _currentAudioQualityLabel;
 
   void seed({
     List<Track>? recommendations,
@@ -277,6 +294,7 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
     Duration position = Duration.zero,
     Duration duration = Duration.zero,
     String? statusMessage,
+    String? currentAudioQualityLabel,
     UpdateInfo? availableUpdate,
     GoogleSyncStatus? googleSyncStatus,
   }) {
@@ -301,8 +319,10 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
     if (queue != null) _queue = List<Track>.from(queue);
     _currentIndex = currentIndex;
     _position = position;
+    _positionNotifier.value = position;
     _duration = duration;
     _statusMessage = statusMessage;
+    _currentAudioQualityLabel = currentAudioQualityLabel;
     _availableUpdate = availableUpdate;
     _googleSyncStatus = googleSyncStatus;
     notifyListeners();
@@ -362,6 +382,7 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   Future<void> seek(Duration position) async {
     lastSeek = position;
     _position = position;
+    _positionNotifier.value = position;
     notifyListeners();
   }
 
@@ -382,7 +403,58 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   @override
   Future<void> search(String query) async {}
   @override
-  Future<void> playTrack(Track track, {List<Track>? fromList}) async {}
+  Future<void> playTrack(Track track, {List<Track>? fromList}) async {
+    playTrackCalls++;
+    lastPlayedTrack = track;
+    lastPlayedFromList =
+        fromList != null ? List<Track>.from(fromList) : null;
+    if (fromList != null && fromList.isNotEmpty) {
+      _queue = List<Track>.from(fromList);
+      _currentIndex = _queue.indexWhere((t) => t.videoId == track.videoId);
+      if (_currentIndex < 0) _currentIndex = 0;
+    } else {
+      _queue = [track];
+      _currentIndex = 0;
+    }
+    _isPlaying = true;
+    notifyListeners();
+  }
+  @override
+  Future<int> playArtistShuffled(
+    List<Track> tracks, {
+    String? artistName,
+  }) async {
+    playArtistShuffledCalls++;
+    lastShuffleArtistName = artistName;
+    final seen = <String>{};
+    final playable = <Track>[];
+    for (final t in tracks) {
+      if (t.videoId.isEmpty || isTrackBlocked(t)) continue;
+      if (seen.add(t.videoId)) playable.add(t);
+    }
+    if (playable.isEmpty) return 0;
+    final rng = Random.secure();
+    for (var i = playable.length - 1; i > 0; i--) {
+      final j = rng.nextInt(i + 1);
+      final tmp = playable[i];
+      playable[i] = playable[j];
+      playable[j] = tmp;
+    }
+    _queue = List<Track>.from(playable);
+    _currentIndex = 0;
+    lastPlayedTrack = _queue.first;
+    lastPlayedFromList = List<Track>.from(_queue);
+    _isPlaying = true;
+    notifyListeners();
+    return _queue.length;
+  }
+
+  @override
+  void dispose() {
+    _positionNotifier.dispose();
+    super.dispose();
+  }
+
   @override
   Future<void> togglePlayPause() async {
     _isPlaying = !_isPlaying;
@@ -730,6 +802,7 @@ void main() {
           currentIndex: 0,
           position: const Duration(seconds: 10),
           duration: const Duration(seconds: 100),
+          currentAudioQualityLabel: 'OPUS 160k',
         );
 
       await tester.pumpWidget(
@@ -744,6 +817,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('audio_quality_pill')), findsOneWidget);
+      expect(find.text('OPUS 160k'), findsOneWidget);
       expect(find.text('00:10'), findsOneWidget);
       expect(find.text('01:40'), findsOneWidget);
 
@@ -1033,6 +1108,111 @@ void main() {
       expect(find.text('Sıraya Ekle'), findsOneWidget);
       expect(find.text('Favorilere Ekle'), findsOneWidget);
       expect(find.textContaining('Sanatçıyı Engelle'), findsOneWidget);
+    });
+
+    testWidgets(
+        'Artist Profile Karıştır button deduplicates, filters blocked tracks, shuffles, and plays',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 740);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const t1 = Track(videoId: 'a1', title: 'Şarkı 1', artist: 'Test Sanatçı');
+      const t2 = Track(videoId: 'a2', title: 'Şarkı 2', artist: 'Test Sanatçı');
+      const t3 = Track(videoId: 'a3', title: 'Şarkı 3', artist: 'Test Sanatçı');
+      const t4 = Track(videoId: 'a4', title: 'Şarkı 4', artist: 'Test Sanatçı');
+      const blockedTrack = Track(
+        videoId: 'blk1',
+        title: 'Engelli Düet',
+        artist: 'Test Sanatçı feat. Yasaklı',
+      );
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          discoverArtists: const [
+            DiscoverArtist(
+              artistId: 'UCart1',
+              name: 'Test Sanatçı',
+              subtitle: '100 B abone',
+            ),
+          ],
+        );
+      await ctrl.blockArtist(artistName: 'Yasaklı');
+      ctrl.stubArtistProfile = const ArtistProfile(
+        artistId: 'UCart1',
+        name: 'Test Sanatçı',
+        allTracks: [t1, t2, blockedTrack],
+        popularTracks: [t2, t3], // t2 duplicate should be deduplicated
+        latestTracks: [t3, t4], // t3 duplicate should be deduplicated
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open Artist Profile from Discover carousel.
+      await tester.tap(find.text('Test Sanatçı').first);
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('artist_play_btn')), findsOneWidget);
+      final shuffleBtn = find.byKey(const Key('artist_shuffle_btn'));
+      expect(shuffleBtn, findsOneWidget);
+      expect(find.text('Karıştır'), findsOneWidget);
+      expect(find.text('4 şarkı'), findsOneWidget);
+
+      await tester.tap(shuffleBtn);
+      await tester.pumpAndSettle();
+
+      expect(ctrl.playArtistShuffledCalls, 1);
+      expect(ctrl.lastShuffleArtistName, 'Test Sanatçı');
+      expect(ctrl.lastPlayedFromList, isNotNull);
+      expect(
+        ctrl.lastPlayedFromList!.map((t) => t.videoId).toSet(),
+        equals({'a1', 'a2', 'a3', 'a4'}),
+      );
+      expect(ctrl.lastPlayedFromList!.length, 4);
+      expect(
+        find.text('Test Sanatçı — 4 şarkı karıştırılarak çalınıyor'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+        'Artist Profile Karıştır button is disabled when artist has no tracks',
+        (tester) async {
+      final ctrl = FakePlayerController()
+        ..seed(
+          discoverArtists: const [
+            DiscoverArtist(
+              artistId: 'UCempty',
+              name: 'Boş Sanatçı',
+              subtitle: '0 abone',
+            ),
+          ],
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Boş Sanatçı').first);
+      await tester.pumpAndSettle();
+
+      final btn = tester.widget<OutlinedButton>(
+        find.byKey(const Key('artist_shuffle_btn')),
+      );
+      expect(btn.onPressed, isNull);
+      expect(ctrl.playTrackCalls, 0);
     });
   });
 }

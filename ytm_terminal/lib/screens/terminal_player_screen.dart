@@ -54,6 +54,7 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
   String? _dismissedUpdateVersion;
   bool _startupUpdateFlowStarted = false;
   final Set<String> _autoDownloadAttemptedVersions = <String>{};
+  int? _lastNonPositionSig;
 
   PlayerController get _c => widget.controller;
 
@@ -92,6 +93,7 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
   @override
   void initState() {
     super.initState();
+    _lastNonPositionSig = _computeNonPositionSig();
     _c.addListener(_onUpdate);
     _searchFocusNode.addListener(_onUpdate);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -101,9 +103,94 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
     });
   }
 
+  int _computeNonPositionSig() {
+    int trackListSig(List<Track> list) {
+      var h = list.length;
+      for (final t in list) {
+        h = Object.hash(h, t.videoId);
+      }
+      return h;
+    }
+
+    int artistListSig(List<FollowedArtist> list) {
+      var h = list.length;
+      for (final a in list) {
+        h = Object.hash(h, a.artistId);
+      }
+      return h;
+    }
+
+    int discoverArtistListSig(List<DiscoverArtist> list) {
+      var h = list.length;
+      for (final a in list) {
+        h = Object.hash(h, a.artistId);
+      }
+      return h;
+    }
+
+    int playlistListSig(List<UserPlaylist> list) {
+      var h = list.length;
+      for (final p in list) {
+        h = Object.hash(h, p.id, p.name, p.trackCount);
+      }
+      return h;
+    }
+
+    int blockedListSig(List<BlockedArtist> list) {
+      var h = list.length;
+      for (final b in list) {
+        h = Object.hash(h, b.artistKey);
+      }
+      return h;
+    }
+
+    return Object.hashAll([
+      _searchFocusNode.hasFocus,
+      _c.currentTrack?.videoId,
+      _c.currentTrack?.title,
+      _c.currentTrack?.artist,
+      _c.currentIndex,
+      _c.isPlaying,
+      _c.isBuffering,
+      _c.isLoadingList,
+      _c.isLoadingDiscover,
+      _c.isLoadingArtists,
+      _c.autoRadio,
+      _c.lowDataMode,
+      _c.statusMessage,
+      _c.currentAudioQualityLabel,
+      _c.duration.inMilliseconds,
+      _c.activeDiscoverGenre,
+      _c.availableUpdate?.hasUpdate,
+      _c.availableUpdate?.latestVersion,
+      _c.availableUpdate?.expectedSha256,
+      _c.isGoogleSyncConnected,
+      _c.googleSyncStatus?.accountEmail,
+      _c.googleSyncStatus?.lastSyncedAt,
+      trackListSig(_c.queue),
+      trackListSig(_c.recommendations),
+      trackListSig(_c.discoverTrending),
+      trackListSig(_c.discoverNewReleases),
+      discoverArtistListSig(_c.discoverArtists),
+      trackListSig(_c.searchResults),
+      artistListSig(_c.searchArtistsResults),
+      trackListSig(_c.favorites),
+      trackListSig(_c.history),
+      playlistListSig(_c.playlists),
+      artistListSig(_c.followedArtists),
+      blockedListSig(_c.blockedArtists),
+      trackListSig(_c.followedLatestTracks),
+      artistListSig(_c.artistSearchResults),
+    ]);
+  }
+
   void _onUpdate() {
     if (!mounted) return;
-    setState(() {});
+    final sig = _computeNonPositionSig();
+    if (sig != _lastNonPositionSig) {
+      _lastNonPositionSig = sig;
+      setState(() {});
+    }
     final ctrlUpdate = _c.availableUpdate;
     if (_startupUpdateFlowStarted &&
         ctrlUpdate != null &&
@@ -1602,15 +1689,53 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
     return p.allTracks;
   }
 
+  List<Track> _allArtistProfileTracks() {
+    final p = _selectedArtistProfile;
+    if (p == null) return const [];
+    final seen = <String>{};
+    final combined = <Track>[];
+    for (final list in [p.allTracks, p.popularTracks, p.latestTracks]) {
+      for (final track in list) {
+        if (track.videoId.isEmpty || _c.isTrackBlocked(track)) continue;
+        if (seen.add(track.videoId)) {
+          combined.add(track);
+        }
+      }
+    }
+    return combined;
+  }
+
+  Future<void> _shuffleAndPlayArtist(FollowedArtist artist) async {
+    final allTracks = _allArtistProfileTracks();
+    if (allTracks.isEmpty) {
+      _showSnack('${artist.name} için karıştırılacak şarkı bulunamadı');
+      return;
+    }
+    HapticFeedback.selectionClick();
+    final playedCount = await _c.playArtistShuffled(
+      allTracks,
+      artistName: artist.name,
+    );
+    if (!mounted) return;
+    if (playedCount <= 0) {
+      _showSnack('${artist.name} için karıştırılacak şarkı bulunamadı');
+      return;
+    }
+    _showSnack(
+      '${artist.name} — $playedCount şarkı karıştırılarak çalınıyor',
+    );
+  }
+
   Widget _buildArtistProfileView() {
     final artist = _selectedArtist!;
     final followed = _c.isFollowingArtist(artist.artistId, artist.name);
     final tracks = _activeProfileTracks();
+    final allArtistTracks = _allArtistProfileTracks();
 
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(8, 8, 12, 8),
+          padding: const EdgeInsets.fromLTRB(8, 8, 12, 6),
           child: Row(
             children: [
               IconButton(
@@ -1659,27 +1784,80 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
                   color: TerminalTheme.danger,
                 ),
               ),
-              if (tracks.isNotEmpty) ...[
-                const SizedBox(width: 8),
-                ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: TerminalTheme.accent,
-                    foregroundColor: TerminalTheme.bg,
-                    elevation: 0,
-                    shape: const StadiumBorder(),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 8,
-                    ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+          child: Row(
+            children: [
+              ElevatedButton.icon(
+                key: const Key('artist_play_btn'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: TerminalTheme.accent,
+                  foregroundColor: TerminalTheme.bg,
+                  disabledBackgroundColor: TerminalTheme.surfaceMuted,
+                  disabledForegroundColor: TerminalTheme.textMuted,
+                  elevation: 0,
+                  shape: const StadiumBorder(),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
                   ),
-                  onPressed: () {
-                    HapticFeedback.selectionClick();
-                    _c.playTrack(tracks.first, fromList: tracks);
-                  },
-                  icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                  label: const Text(
-                    'Çal',
-                    style: TextStyle(fontWeight: FontWeight.w700),
+                  minimumSize: const Size(0, 36),
+                ),
+                onPressed: tracks.isEmpty
+                    ? null
+                    : () {
+                        HapticFeedback.selectionClick();
+                        _c.playTrack(tracks.first, fromList: tracks);
+                      },
+                icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                label: const Text(
+                  'Çal',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                key: const Key('artist_shuffle_btn'),
+                style: OutlinedButton.styleFrom(
+                  backgroundColor: TerminalTheme.surfaceElevated,
+                  foregroundColor: TerminalTheme.accent,
+                  disabledForegroundColor: TerminalTheme.textMuted,
+                  side: BorderSide(
+                    color: allArtistTracks.isEmpty
+                        ? TerminalTheme.border
+                        : TerminalTheme.accent.withValues(alpha: 0.55),
+                  ),
+                  shape: const StadiumBorder(),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
+                  minimumSize: const Size(0, 36),
+                ),
+                onPressed: allArtistTracks.isEmpty
+                    ? null
+                    : () => unawaited(_shuffleAndPlayArtist(artist)),
+                icon: const Icon(Icons.shuffle_rounded, size: 17),
+                label: const Text(
+                  'Karıştır',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+              if (allArtistTracks.isNotEmpty) ...[
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Text(
+                    '${allArtistTracks.length} şarkı',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontFamily: TerminalTheme.monoFont,
+                      color: TerminalTheme.textMuted,
+                      fontSize: 11,
+                    ),
                   ),
                 ),
               ],
@@ -2813,12 +2991,14 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
       itemCount: tracks.length,
       separatorBuilder: (_, __) => const SizedBox(height: 8),
-      itemBuilder: (context, index) => _buildTrackCard(
-        tracks[index],
-        index: index,
-        fromList: tracks,
-        isQueue: isQueue,
-        onRemoveFromPlaylist: onRemoveFromPlaylist,
+      itemBuilder: (context, index) => RepaintBoundary(
+        child: _buildTrackCard(
+          tracks[index],
+          index: index,
+          fromList: tracks,
+          isQueue: isQueue,
+          onRemoveFromPlaylist: onRemoveFromPlaylist,
+        ),
       ),
     );
   }
@@ -2868,178 +3048,207 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
     final track = _c.currentTrack;
     if (track == null) return const SizedBox.shrink();
 
-    final totalMs = _c.duration.inMilliseconds;
-    final posMs = _c.position.inMilliseconds.clamp(0, totalMs > 0 ? totalMs : 1);
-    final progress = totalMs > 0 ? (posMs / totalMs).clamp(0.0, 1.0) : 0.0;
     final hasPlaybackError = !_c.isBuffering &&
         _c.statusMessage != null &&
         _c.statusMessage!.startsWith('playback error:');
 
-    return Container(
-      key: const Key('mini_player_card'),
-      margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-      decoration: BoxDecoration(
-        color: TerminalTheme.surfaceElevated,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: hasPlaybackError
-              ? TerminalTheme.danger.withValues(alpha: 0.6)
-              : TerminalTheme.accent.withValues(alpha: 0.35),
+    return RepaintBoundary(
+      child: Container(
+        key: const Key('mini_player_card'),
+        margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+        decoration: BoxDecoration(
+          color: TerminalTheme.surfaceElevated,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: hasPlaybackError
+                ? TerminalTheme.danger.withValues(alpha: 0.6)
+                : TerminalTheme.accent.withValues(alpha: 0.35),
+          ),
         ),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(13),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              height: 2.5,
-              child: LinearProgressIndicator(
-                value: _c.isBuffering ? null : progress,
-                backgroundColor: TerminalTheme.border,
-                color: hasPlaybackError
-                    ? TerminalTheme.danger
-                    : TerminalTheme.accent,
-              ),
-            ),
-            InkWell(
-              onTap: _openNowPlayingSheet,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 38,
-                      height: 38,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(13),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              RepaintBoundary(
+                child: SizedBox(
+                  height: 2.5,
+                  child: ValueListenableBuilder<Duration>(
+                    valueListenable: _c.positionListenable,
+                    builder: (context, pos, _) {
+                      final totalMs = _c.duration.inMilliseconds;
+                      final posMs =
+                          pos.inMilliseconds.clamp(0, totalMs > 0 ? totalMs : 1);
+                      final progress =
+                          totalMs > 0 ? (posMs / totalMs).clamp(0.0, 1.0) : 0.0;
+                      return LinearProgressIndicator(
+                        value: _c.isBuffering ? null : progress,
+                        backgroundColor: TerminalTheme.border,
                         color: hasPlaybackError
-                            ? TerminalTheme.danger.withValues(alpha: 0.14)
-                            : TerminalTheme.accentDim,
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: _c.isBuffering
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: TerminalTheme.accent,
-                              ),
-                            )
-                          : Icon(
-                              hasPlaybackError
-                                  ? Icons.error_outline_rounded
-                                  : _c.isPlaying
-                                      ? Icons.graphic_eq_rounded
-                                      : Icons.music_note_rounded,
-                              color: hasPlaybackError
-                                  ? TerminalTheme.danger
-                                  : TerminalTheme.accent,
-                              size: 20,
-                            ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            track.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: TerminalTheme.textPrimary,
-                              fontWeight: FontWeight.w700,
-                              fontSize: 13.5,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            _c.isBuffering
-                                ? 'Bağlanıyor...'
-                                : hasPlaybackError
-                                    ? _friendlyPlaybackError(_c.statusMessage!)
-                                    : '${track.artist}  •  ${_formatClock(_c.position.inSeconds)} / ${Track.formatDuration(_c.duration.inSeconds)}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: hasPlaybackError
-                                  ? TerminalTheme.warning
-                                  : TerminalTheme.textSecondary,
-                              fontSize: 11.5,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    if (hasPlaybackError)
-                      TextButton(
-                        style: TextButton.styleFrom(
-                          backgroundColor: TerminalTheme.accentDim,
-                          foregroundColor: TerminalTheme.accent,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                          minimumSize: const Size(0, 36),
-                          shape: const StadiumBorder(),
-                        ),
-                        onPressed: () {
-                          HapticFeedback.selectionClick();
-                          _c.retryCurrentTrack();
-                        },
-                        child: const Text(
-                          'Tekrar Dene',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      )
-                    else ...[
-                      Material(
-                        color: TerminalTheme.accent,
-                        shape: const CircleBorder(),
-                        child: InkWell(
-                          customBorder: const CircleBorder(),
-                          onTap: () {
-                            HapticFeedback.selectionClick();
-                            _c.togglePlayPause();
-                          },
-                          child: SizedBox(
-                            width: 40,
-                            height: 40,
-                            child: Icon(
-                              _c.isPlaying
-                                  ? Icons.pause_rounded
-                                  : Icons.play_arrow_rounded,
-                              color: TerminalTheme.bg,
-                              size: 24,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 2),
-                      IconButton(
-                        tooltip: 'Sonraki',
-                        onPressed: () {
-                          HapticFeedback.selectionClick();
-                          _c.next();
-                        },
-                        icon: const Icon(
-                          Icons.skip_next_rounded,
-                          color: TerminalTheme.textPrimary,
-                          size: 26,
-                        ),
-                      ),
-                    ],
-                  ],
+                            ? TerminalTheme.danger
+                            : TerminalTheme.accent,
+                      );
+                    },
+                  ),
                 ),
               ),
-            ),
-          ],
+              InkWell(
+                onTap: _openNowPlayingSheet,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 38,
+                        height: 38,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: hasPlaybackError
+                              ? TerminalTheme.danger.withValues(alpha: 0.14)
+                              : TerminalTheme.accentDim,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: _c.isBuffering
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: TerminalTheme.accent,
+                                ),
+                              )
+                            : Icon(
+                                hasPlaybackError
+                                    ? Icons.error_outline_rounded
+                                    : _c.isPlaying
+                                        ? Icons.graphic_eq_rounded
+                                        : Icons.music_note_rounded,
+                                color: hasPlaybackError
+                                    ? TerminalTheme.danger
+                                    : TerminalTheme.accent,
+                                size: 20,
+                              ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              track.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: TerminalTheme.textPrimary,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 13.5,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            if (_c.isBuffering)
+                              const Text(
+                                'Bağlanıyor...',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: TerminalTheme.textSecondary,
+                                  fontSize: 11.5,
+                                ),
+                              )
+                            else if (hasPlaybackError)
+                              Text(
+                                _friendlyPlaybackError(_c.statusMessage!),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: TerminalTheme.warning,
+                                  fontSize: 11.5,
+                                ),
+                              )
+                            else
+                              ValueListenableBuilder<Duration>(
+                                valueListenable: _c.positionListenable,
+                                builder: (context, pos, _) => Text(
+                                  '${track.artist}  •  ${_formatClock(pos.inSeconds)} / ${Track.formatDuration(_c.duration.inSeconds)}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: TerminalTheme.textSecondary,
+                                    fontSize: 11.5,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      if (hasPlaybackError)
+                        TextButton(
+                          style: TextButton.styleFrom(
+                            backgroundColor: TerminalTheme.accentDim,
+                            foregroundColor: TerminalTheme.accent,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            minimumSize: const Size(0, 36),
+                            shape: const StadiumBorder(),
+                          ),
+                          onPressed: () {
+                            HapticFeedback.selectionClick();
+                            _c.retryCurrentTrack();
+                          },
+                          child: const Text(
+                            'Tekrar Dene',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        )
+                      else ...[
+                        Material(
+                          color: TerminalTheme.accent,
+                          shape: const CircleBorder(),
+                          child: InkWell(
+                            customBorder: const CircleBorder(),
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              _c.togglePlayPause();
+                            },
+                            child: SizedBox(
+                              width: 40,
+                              height: 40,
+                              child: Icon(
+                                _c.isPlaying
+                                    ? Icons.pause_rounded
+                                    : Icons.play_arrow_rounded,
+                                color: TerminalTheme.bg,
+                                size: 24,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 2),
+                        IconButton(
+                          tooltip: 'Sonraki',
+                          onPressed: () {
+                            HapticFeedback.selectionClick();
+                            _c.next();
+                          },
+                          icon: const Icon(
+                            Icons.skip_next_rounded,
+                            color: TerminalTheme.textPrimary,
+                            size: 26,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -3515,41 +3724,73 @@ class _NowPlayingSheet extends StatefulWidget {
 }
 
 class _NowPlayingSheetState extends State<_NowPlayingSheet> {
-  double? _dragValue;
+  int? _lastSheetSig;
 
   PlayerController get _c => widget.controller;
 
+  int _computeSheetSig() => Object.hashAll([
+        _c.currentTrack?.videoId,
+        _c.currentTrack?.title,
+        _c.currentTrack?.artist,
+        _c.currentTrack?.artistId,
+        _c.duration.inMilliseconds,
+        _c.isBuffering,
+        _c.isPlaying,
+        _c.statusMessage,
+        _c.currentAudioQualityLabel,
+        _c.autoRadio,
+        _c.lowDataMode,
+        _c.queue.length,
+        _c.currentTrack != null && _c.isFavorite(_c.currentTrack!.videoId),
+        _c.currentTrack != null &&
+            _c.isFollowingArtist(
+              _c.currentTrack!.artistId,
+              _c.currentTrack!.artist,
+            ),
+      ]);
+
+  @override
+  void initState() {
+    super.initState();
+    _lastSheetSig = _computeSheetSig();
+    _c.addListener(_onSheetUpdate);
+  }
+
+  void _onSheetUpdate() {
+    if (!mounted) return;
+    final sig = _computeSheetSig();
+    if (sig != _lastSheetSig) {
+      _lastSheetSig = sig;
+      setState(() {});
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.removeListener(_onSheetUpdate);
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _c,
-      builder: (context, _) {
-        final track = _c.currentTrack;
-        if (track == null) {
-          return const SizedBox.shrink();
-        }
+    final track = _c.currentTrack;
+    if (track == null) {
+      return const SizedBox.shrink();
+    }
 
-        final totalMs = _c.duration.inMilliseconds;
-        final posMs =
-            _c.position.inMilliseconds.clamp(0, totalMs > 0 ? totalMs : 1);
-        final progress = totalMs > 0 ? posMs / totalMs : 0.0;
-        final sliderValue = (_dragValue ?? progress).clamp(0.0, 1.0);
-        final displaySeconds = _dragValue != null && totalMs > 0
-            ? ((totalMs * sliderValue) / 1000).round()
-            : _c.position.inSeconds;
-        final hasPlaybackError = !_c.isBuffering &&
-            _c.statusMessage != null &&
-            _c.statusMessage!.startsWith('playback error:');
-        final isFav = _c.isFavorite(track.videoId);
-        final isFollowing = _c.isFollowingArtist(track.artistId, track.artist);
+    final hasPlaybackError = !_c.isBuffering &&
+        _c.statusMessage != null &&
+        _c.statusMessage!.startsWith('playback error:');
+    final isFav = _c.isFavorite(track.videoId);
+    final isFollowing = _c.isFollowingArtist(track.artistId, track.artist);
 
-        return SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
                 const _SheetHandle(),
                 const SizedBox(height: 14),
                 Row(
@@ -3567,16 +3808,45 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                         border: Border.all(color: TerminalTheme.border),
                       ),
                       child: Text(
-                        _c.lowDataMode ? 'TASARRUF MODU' : 'YÜKSEK SES',
+                      _c.lowDataMode ? 'TASARRUF MODU' : 'YÜKSEK SES',
+                      style: const TextStyle(
+                        fontFamily: TerminalTheme.monoFont,
+                        color: TerminalTheme.textSecondary,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (_c.currentAudioQualityLabel != null &&
+                      _c.currentAudioQualityLabel!.trim().isNotEmpty) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      key: const Key('audio_quality_pill'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: TerminalTheme.accentDim,
+                        borderRadius: BorderRadius.circular(
+                          TerminalTheme.radiusPill,
+                        ),
+                        border: Border.all(
+                          color: TerminalTheme.accent.withValues(alpha: 0.45),
+                        ),
+                      ),
+                      child: Text(
+                        _c.currentAudioQualityLabel!,
                         style: const TextStyle(
                           fontFamily: TerminalTheme.monoFont,
-                          color: TerminalTheme.textSecondary,
+                          color: TerminalTheme.accent,
                           fontSize: 10.5,
-                          fontWeight: FontWeight.w600,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
                     ),
-                    const Spacer(),
+                  ],
+                  const Spacer(),
                     IconButton(
                       tooltip: 'Kapat',
                       onPressed: () => Navigator.of(context).pop(),
@@ -3739,50 +4009,7 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                   ),
                 ],
                 const SizedBox(height: 20),
-                SliderTheme(
-                  data: const SliderThemeData(
-                    trackHeight: 4,
-                    thumbShape: RoundSliderThumbShape(enabledThumbRadius: 7),
-                    overlayShape: RoundSliderOverlayShape(overlayRadius: 16),
-                    activeTrackColor: TerminalTheme.accent,
-                    inactiveTrackColor: TerminalTheme.border,
-                    thumbColor: TerminalTheme.accent,
-                  ),
-                  child: Slider(
-                    key: const Key('now_playing_slider'),
-                    value: sliderValue,
-                    onChangeStart: totalMs > 0
-                        ? (v) => setState(() => _dragValue = v)
-                        : null,
-                    onChanged: totalMs > 0
-                        ? (v) => setState(() => _dragValue = v)
-                        : null,
-                    onChangeEnd: totalMs > 0
-                        ? (v) {
-                            setState(() => _dragValue = null);
-                            _c.seek(
-                              Duration(milliseconds: (totalMs * v).round()),
-                            );
-                          }
-                        : null,
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        _formatClock(displaySeconds),
-                        style: TerminalTheme.monoTime,
-                      ),
-                      Text(
-                        Track.formatDuration(_c.duration.inSeconds),
-                        style: TerminalTheme.monoTime,
-                      ),
-                    ],
-                  ),
-                ),
+                _NowPlayingProgressSection(controller: _c),
                 const SizedBox(height: 18),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
@@ -3913,7 +4140,90 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
             ),
           ),
         );
-      },
+  }
+}
+
+class _NowPlayingProgressSection extends StatefulWidget {
+  final PlayerController controller;
+
+  const _NowPlayingProgressSection({required this.controller});
+
+  @override
+  State<_NowPlayingProgressSection> createState() =>
+      _NowPlayingProgressSectionState();
+}
+
+class _NowPlayingProgressSectionState
+    extends State<_NowPlayingProgressSection> {
+  double? _dragValue;
+
+  @override
+  Widget build(BuildContext context) {
+    final ctrl = widget.controller;
+    return RepaintBoundary(
+      child: ValueListenableBuilder<Duration>(
+        valueListenable: ctrl.positionListenable,
+        builder: (context, pos, _) {
+          final totalMs = ctrl.duration.inMilliseconds;
+          final posMs =
+              pos.inMilliseconds.clamp(0, totalMs > 0 ? totalMs : 1);
+          final progress = totalMs > 0 ? posMs / totalMs : 0.0;
+          final sliderValue = (_dragValue ?? progress).clamp(0.0, 1.0);
+          final displaySeconds = _dragValue != null && totalMs > 0
+              ? ((totalMs * sliderValue) / 1000).round()
+              : pos.inSeconds;
+
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SliderTheme(
+                data: const SliderThemeData(
+                  trackHeight: 4,
+                  thumbShape: RoundSliderThumbShape(enabledThumbRadius: 7),
+                  overlayShape: RoundSliderOverlayShape(overlayRadius: 16),
+                  activeTrackColor: TerminalTheme.accent,
+                  inactiveTrackColor: TerminalTheme.border,
+                  thumbColor: TerminalTheme.accent,
+                ),
+                child: Slider(
+                  key: const Key('now_playing_slider'),
+                  value: sliderValue,
+                  onChangeStart: totalMs > 0
+                      ? (v) => setState(() => _dragValue = v)
+                      : null,
+                  onChanged: totalMs > 0
+                      ? (v) => setState(() => _dragValue = v)
+                      : null,
+                  onChangeEnd: totalMs > 0
+                      ? (v) {
+                          setState(() => _dragValue = null);
+                          ctrl.seek(
+                            Duration(milliseconds: (totalMs * v).round()),
+                          );
+                        }
+                      : null,
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      _formatClock(displaySeconds),
+                      style: TerminalTheme.monoTime,
+                    ),
+                    Text(
+                      Track.formatDuration(ctrl.duration.inSeconds),
+                      style: TerminalTheme.monoTime,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
+      ),
     );
   }
 }

@@ -1,4 +1,4 @@
-# YTM Terminal (`v1.3.2+7`)
+# YTM Terminal (`v1.3.3+8`)
 
 Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouTube & YouTube Music** oynatıcısı — hem **Android** (Flutter) hem de **taşınabilir Windows** (Python + PyQt5 / PyInstaller) için.
 
@@ -42,6 +42,10 @@ Her platform için dosyalar **[GitHub Releases](https://github.com/CagatayKorogl
   - Ayrıca isteğe bağlı Wi-Fi (LAN) 6 haneli PIN, GitHub Private Gist ve JSON yedekleme/içe aktarma desteği.
 - **Kesintisiz Android Ses Motoru:** `InnerTubePlayerExtractor` (`VISIONOS` → `ANDROID_VR` öncelikli, çift noktalı doğrulama) ve `512 KB` parçalı yerel `LocalStreamProxy` ile `Source error` / `403` sorunları giderildi. Arka plan oynatma, bildirim kontrolleri ve otomatik radyo (`Up Next`) desteklenir.
 - **Hızlı Şarkı Başlangıcı (`v1.3.2+7`):** Kalıcı `keep-alive` bağlantılar, yapışkan (sticky) `InnerTube` istemci seçimi (`VISIONOS` → `ANDROID_VR`), paralel aralık yoklaması (probe), `LocalStreamProxy` `chunk-0` RAM önbelleği / bir sonraki şarkı ön yüklemesi (prefetch) ve optimize edilmiş `ffplay` bayrakları.
+- **Ses Kalitesi & Codec Rozeti (`v1.3.3+8`):** Opus 160k / AAC kalite öncelikli akış sıralaması ve arayüzde aktif codec rozeti.
+- **Düşük RAM / CPU / Pil Tüketimi (`v1.3.3+8`):** `maxBufferDuration: 35s`, yalıtılmış `positionListenable` + `RepaintBoundary`, `ffplay -vn -sn -dn -threads 1` ve boşta kalma (idle) zamanlayıcısı.
+- **Ek Güvenlik Korumaları (`v1.3.3+8`):** `expectedSha256` regex doğrulaması, symlink kontrolü ve `ffplay` URL / User-Agent enjeksiyon koruması.
+- **Sanatçı Profili `Karıştır` (`v1.3.3+8`):** Tekilleştirilmiş, engellenen sanatçılardan arındırılmış ve CSPRNG Fisher-Yates ile karıştırılan sanatçı çalma sırası.
 - **Doğrudan Otomatik Güncelleme (`v1.3.2+7`):** `CagatayKoroglu/Amoled-Player-yt-dlp` deposundan 6 saatlik otomatik sürüm kontrolü, arka planda **fail-closed SHA-256** doğrulamalı indirme ve tek dokunuşla **`Güncelle`** şeridi; ABI seçimi, ZIP/APK veya PE `MZ` başlık doğrulaması ve SHA-sabitlenmiş GitHub Actions sürüm iş akışı ([GUNCELLEME_REHBERI.md](ytm_terminal/GUNCELLEME_REHBERI.md)).
 
 ---
@@ -95,8 +99,8 @@ Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamal
 ├── ytm_terminal/
 │   ├── lib/                        # Flutter Android uygulaması
 │   ├── android/                    # Android native (Keystore & APK yükleyici)
-│   ├── test/                       # 81 Flutter birim & widget testi
-│   ├── windows_tui/                # Taşınabilir Windows (PyQt5 + PyInstaller, 25 Windows birim testi)
+│   ├── test/                       # 89 Flutter birim & widget testi
+│   ├── windows_tui/                # Taşınabilir Windows (PyQt5 + PyInstaller, 28 Windows birim testi)
 │   ├── .github/workflows/release.yml
 │   ├── DESIGN.md
 │   ├── GUNCELLEME_REHBERI.md

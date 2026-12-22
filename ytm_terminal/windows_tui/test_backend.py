@@ -52,6 +52,7 @@ from ytm_backend import (
     _validate_gist_id,
     _validate_update_url,
     apply_staged_windows_update,
+    collect_artist_shuffle_tracks,
     compare_versions,
     download_and_apply_windows_update,
     download_and_verify_windows_update,
@@ -62,6 +63,7 @@ from ytm_backend import (
     is_newer_version,
     is_valid_video_id,
     record_update_check,
+    sanitize_error_message,
     should_auto_check_update,
     sync_with_github_gist,
     sync_with_google,
@@ -164,7 +166,7 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(snap["playlists"][0]["name"], "Gece")
 
     def test_version_comparison_and_repo_normalization(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.2")
+        self.assertEqual(APP_VERSION, "1.3.3")
         self.assertEqual(DEFAULT_GITHUB_REPO, "CagatayKoroglu/Amoled-Player-yt-dlp")
         self.assertEqual(compare_versions("1.0.0", "1.0.0"), 0)
         self.assertEqual(compare_versions("v1.0.1", "1.0.0"), 1)
@@ -1100,6 +1102,10 @@ class PerformanceAndAutoUpdateTests(unittest.TestCase):
                 "-nodisp",
                 "-autoexit",
                 "-vn",
+                "-sn",
+                "-dn",
+                "-threads",
+                "1",
                 "-probesize",
                 "131072",
                 "-analyzeduration",
@@ -1119,6 +1125,222 @@ class PerformanceAndAutoUpdateTests(unittest.TestCase):
                 self.assertIn(flag, cmd)
             self.assertNotIn("-ss", cmd)
             player.stop()
+            fake_proc.terminate.assert_called_once()
+            self.assertGreaterEqual(fake_proc.wait.call_count, 1)
+
+    def test_audio_quality_ranking_labels_and_low_data_prefetch_skip(self) -> None:
+        backend = YtmBackend()
+        sample_data = {
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 139,
+                        "mimeType": 'audio/mp4; codecs="mp4a.40.2"',
+                        "bitrate": 48000,
+                        "audioSampleRate": "22050",
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=139",
+                    },
+                    {
+                        "itag": 140,
+                        "mimeType": 'audio/mp4; codecs="mp4a.40.2"',
+                        "bitrate": 128000,
+                        "audioSampleRate": "44100",
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=140",
+                    },
+                    {
+                        "itag": 251,
+                        "mimeType": 'audio/webm; codecs="opus"',
+                        "bitrate": 160000,
+                        "audioSampleRate": "48000",
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=251",
+                    },
+                ]
+            },
+        }
+        hi_url, hi_label = backend._select_innertube_audio_format(sample_data, low_data=False)
+        self.assertIn("itag=251", hi_url)
+        self.assertEqual(hi_label, "OPUS 160k")
+
+        lo_url, lo_label = backend._select_innertube_audio_format(sample_data, low_data=True)
+        self.assertIn("itag=139", lo_url)
+        self.assertEqual(lo_label, "AAC 48k")
+
+        # Opus beats AAC at equal bitrate (48kHz vs 44.1kHz tie-break)
+        tie_data = {
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": 'audio/mp4; codecs="mp4a.40.2"',
+                        "bitrate": 128000,
+                        "audioSampleRate": "44100",
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=140",
+                    },
+                    {
+                        "mimeType": 'audio/webm; codecs="opus"',
+                        "bitrate": 128000,
+                        "audioSampleRate": "48000",
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=251t",
+                    },
+                ]
+            },
+        }
+        tie_url, tie_label = backend._select_innertube_audio_format(tie_data, low_data=False)
+        self.assertIn("itag=251t", tie_url)
+        self.assertEqual(tie_label, "OPUS 128k")
+
+        # High-quality AAC 128k beats tiny 48k Opus when low_data=False
+        no_tiny_data = {
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 249,
+                        "mimeType": 'audio/webm; codecs="opus"',
+                        "bitrate": 48000,
+                        "audioSampleRate": "48000",
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=249",
+                    },
+                    {
+                        "itag": 140,
+                        "mimeType": 'audio/mp4; codecs="mp4a.40.2"',
+                        "bitrate": 128000,
+                        "audioSampleRate": "44100",
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=140",
+                    },
+                ]
+            },
+        }
+        nt_url, nt_label = backend._select_innertube_audio_format(no_tiny_data, low_data=False)
+        self.assertIn("itag=140", nt_url)
+        self.assertEqual(nt_label, "AAC 128k")
+
+        # yt-dlp format strings match v1.3.3 audio quality policy
+        fake_ydl_hi = mock.Mock()
+        fake_ydl_hi.extract_info.return_value = {
+            "url": "https://rr3---sn.googlevideo.com/videoplayback?itag=251",
+            "acodec": "opus",
+            "abr": 160.2,
+            "format_id": "251",
+        }
+        fake_ydl_lo = mock.Mock()
+        fake_ydl_lo.extract_info.return_value = {
+            "url": "https://rr3---sn.googlevideo.com/videoplayback?itag=249",
+            "acodec": "opus",
+            "abr": 50.0,
+            "format_id": "249",
+        }
+        with mock.patch("ytm_backend.yt_dlp.YoutubeDL", side_effect=[fake_ydl_hi, fake_ydl_lo]) as m_cls, \
+             mock.patch.object(backend, "_resolve_via_innertube", return_value=None):
+            _, lbl_hi = backend.resolve_audio_stream("hq_vid123", low_data=False)
+            self.assertEqual(lbl_hi, "OPUS 160k")
+            self.assertEqual(
+                m_cls.call_args_list[0].args[0]["format"],
+                "bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+            )
+            _, lbl_lo = backend.resolve_audio_stream("lq_vid123", low_data=True)
+            self.assertEqual(lbl_lo, "OPUS 50k")
+            self.assertEqual(
+                m_cls.call_args_list[1].args[0]["format"],
+                "worstaudio[abr>=48]/bestaudio[abr<=96]/bestaudio",
+            )
+
+        # prefetch_audio_url must be skipped when low_data=True
+        with mock.patch("ytm_backend.threading.Thread") as m_thr:
+            backend.prefetch_audio_url("pref_vid1", low_data=True)
+            self.assertEqual(m_thr.call_count, 0)
+
+    def test_ffplay_injection_guards_sha256_regex_and_url_redaction(self) -> None:
+        player = AudioPlayerProcess()
+        good_url = "https://rr1---sn.googlevideo.com/videoplayback?c=VISIONOS"
+
+        for bad_url in (
+            "-ss",
+            f"{good_url}\r\nInjected: 1",
+            f"{good_url}\n-i",
+            f"{good_url}\x00",
+            "http://rr1---sn.googlevideo.com/videoplayback",
+            "https://127.0.0.1/videoplayback",
+            "https://192.168.1.1/videoplayback",
+            "https://localhost/videoplayback",
+        ):
+            with self.assertRaises(ValueError):
+                player.play_url(bad_url)
+
+        for bad_ua in ("-evil", "UA\r\nX: 1", "UA\nX: 1", "UA\x00evil"):
+            with self.assertRaises(ValueError):
+                player.play_url(good_url, user_agent=bad_ua)
+
+        # Reap zombie even when terminate times out and falls back to kill()
+        import subprocess as _sp
+
+        stuck_proc = mock.Mock()
+        stuck_proc.poll.return_value = None
+        wait_state = {"timed_out": False}
+
+        def fake_wait(timeout=None):
+            if timeout == 1.5 and not wait_state["timed_out"]:
+                wait_state["timed_out"] = True
+                raise _sp.TimeoutExpired("ffplay", 1.5)
+            return 0
+
+        stuck_proc.wait.side_effect = fake_wait
+        with mock.patch("ytm_backend.find_ffplay", return_value="ffplay.exe"), \
+             mock.patch("ytm_backend.subprocess.Popen", return_value=stuck_proc):
+            player.play_url(good_url)
+            player.stop()
+            stuck_proc.terminate.assert_called_once()
+            stuck_proc.kill.assert_called_once()
+            self.assertTrue(wait_state["timed_out"])
+
+        # Error message redaction hides signed URLs
+        leaked = "HTTP 403 for https://rr1---sn.googlevideo.com/videoplayback?sig=SECRET123&expire=999"
+        clean = sanitize_error_message(leaked)
+        self.assertNotIn("SECRET123", clean)
+        self.assertNotIn("googlevideo.com", clean)
+        self.assertIn("[redacted-url]", clean)
+
+        # Strict expected_sha256 regex guard rejects non-hex / wrong-length / uppercase-unsafe injection
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            exe = stage / "new.exe"
+            exe.write_bytes(b"MZ" + b"\x00" * 16)
+            target = stage / "YTM_Terminal.exe"
+            with mock.patch("ytm_backend.subprocess.Popen") as m_popen:
+                for bad_sha in ("xyz" + "0" * 61, "a" * 63, "a" * 64 + ";calc", "a" * 64 + "\n"):
+                    with self.assertRaises(ValueError):
+                        apply_staged_windows_update(
+                            stage, exe, expected_sha256=bad_sha, target_exe=target
+                        )
+                self.assertEqual(m_popen.call_count, 0)
+
+    def test_artist_shuffle_dedup_and_blocked_filter(self) -> None:
+        import random as _random
+
+        t1 = Track("vid_001", "Song 1", "Good Artist", 180, artist_id="UCgood")
+        t2 = Track("vid_002", "Song 2", "Good Artist", 200, artist_id="UCgood")
+        t3 = Track("vid_003", "Song 3", "Good Artist", 210, artist_id="UCgood")
+        t_dup = Track("vid_001", "Song 1 Dup", "Good Artist", 180, artist_id="UCgood")
+        t_blk = Track("vid_004", "Collab", "Good Artist & Bad Artist", 190, artist_id="UCbad")
+
+        profile = {
+            "all": [t1, t2],
+            "popular": [t_dup, t3, t_blk],
+            "latest": [t2, t_blk],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(db_path=Path(tmp) / "shuf.db")
+            store.block_artist("UCbad", "Bad Artist")
+            shuffled = collect_artist_shuffle_tracks(
+                profile,
+                is_blocked=store.is_track_blocked,
+                rng=_random.Random(42),
+            )
+            self.assertEqual(len(shuffled), 3)
+            self.assertEqual({t.video_id for t in shuffled}, {"vid_001", "vid_002", "vid_003"})
+            self.assertNotIn("vid_004", {t.video_id for t in shuffled})
 
     def test_staged_update_verify_and_apply_security(self) -> None:
         import shutil as _sh

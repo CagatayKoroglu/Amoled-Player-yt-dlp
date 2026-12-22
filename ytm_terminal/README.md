@@ -1,4 +1,4 @@
-# YTM Terminal (`v1.3.2+7`)
+# YTM Terminal (`v1.3.3+8`)
 
 Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouTube & YouTube Music** oynatıcısı (Android Flutter + taşınabilir Windows PyQt5/PyInstaller).
 
@@ -28,6 +28,10 @@ En güncel hazır derlemeleri **[GitHub Releases](https://github.com/CagatayKoro
 - **Sade Hover / Basılı Tut Arayüzü:** Şarkı ve sanatçı işlemleri üzerine gelince, basılı tutunca veya sağ tıkla açılır.
 - **Güvenli Google Eşitleme:** Yalnızca `drive.appdata`, OAuth 2.0 PKCE (`S256`), Android Keystore AES-256-GCM / Windows DPAPI ve isteğe bağlı E2E parola şifrelemesi.
 - **Hızlı Şarkı Başlangıcı (`v1.3.2+7`):** Kalıcı `keep-alive` bağlantılar, yapışkan `InnerTube` istemci seçimi (`VISIONOS` → `ANDROID_VR`), paralel aralık yoklaması, `chunk-0` RAM önbelleği / sonraki şarkı ön yüklemesi (prefetch) ve optimize edilmiş `ffplay` bayrakları.
+- **Ses Kalitesi & Codec Rozeti (`v1.3.3+8`):** Opus 160k / AAC kalite öncelikli akış sıralaması ve aktif codec rozeti.
+- **Düşük RAM / CPU / Pil (`v1.3.3+8`):** `maxBufferDuration: 35s`, yalıtılmış `positionListenable` + `RepaintBoundary`, `ffplay -vn -sn -dn -threads 1` ve boşta kalma (idle) zamanlayıcısı.
+- **Ek Güvenlik Korumaları (`v1.3.3+8`):** `expectedSha256` regex doğrulaması, symlink kontrolü ve `ffplay` URL / User-Agent enjeksiyon koruması.
+- **Sanatçı Profili `Karıştır` (`v1.3.3+8`):** Tekilleştirilmiş, engellenen sanatçılardan arındırılmış ve CSPRNG Fisher-Yates ile karıştırılan çalma sırası.
 - **Doğrudan Otomatik Güncelleme (`v1.3.2+7`):** `CagatayKoroglu/Amoled-Player-yt-dlp` deposundan 6 saatlik otomatik kontrol, arka planda fail-closed SHA-256 doğrulamalı indirme ve tek dokunuşla **`Güncelle`** şeridi ([GUNCELLEME_REHBERI.md](GUNCELLEME_REHBERI.md)).
 
 ## Güvenlik
@@ -40,5 +44,5 @@ Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamal
 - **Android:** `flutter build apk --release --split-per-abi`
 - **Windows Taşınabilir:** `cd windows_tui; python build_portable.py` (çıktı: `dist_portable\YTM_Terminal.exe` + `SHA256SUMS.txt`)
 - **Testler & Analiz:**
-  - Flutter: `flutter analyze` ve `flutter test` (**81** birim & widget testi: `track_test.dart`, `stream_proxy_test.dart`, `google_sync_test.dart`, `update_service_test.dart`, `app_test.dart`)
-  - Windows: `cd windows_tui; python -m unittest test_backend.py -v` (**25** birim testi)
+  - Flutter: `flutter analyze` ve `flutter test` (**89** Flutter birim & widget testi: `track_test.dart`, `stream_proxy_test.dart`, `google_sync_test.dart`, `update_service_test.dart`, `app_test.dart`)
+  - Windows: `cd windows_tui; python -m unittest test_backend.py -v` (**28** Windows birim testi)

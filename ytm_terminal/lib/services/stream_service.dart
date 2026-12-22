@@ -15,28 +15,64 @@ class ProxyStreamSource {
   final int totalBytes;
   final String mimeType;
   final String? userAgent;
+  final int? bitrate;
+  final int? sampleRate;
+  final String? audioQuality;
+  final int? itag;
 
   const ProxyStreamSource({
     required this.url,
     required this.totalBytes,
     required this.mimeType,
     this.userAgent,
+    this.bitrate,
+    this.sampleRate,
+    this.audioQuality,
+    this.itag,
   });
 
   static final RegExp _safeMimeRegex =
       RegExp(r'^(audio|video)/[a-zA-Z0-9][a-zA-Z0-9.+-]{0,63}$');
 
-  /// Returns [mimeType] without codec parameters (e.g. `audio/mp4`).
+  /// Returns [mimeType] without codec parameters (e.g. `audio/mp4`, `audio/webm`).
   String get cleanMimeType {
     final base = mimeType.split(';').first.trim().toLowerCase();
     return _safeMimeRegex.hasMatch(base) ? base : 'audio/mp4';
   }
 
+  /// Short human-readable audio quality badge, e.g. `OPUS 160k` or `AAC 128k`.
+  String get qualityLabel {
+    final base = cleanMimeType;
+    final lowerMime = mimeType.toLowerCase();
+    final String codec;
+    if (lowerMime.contains('opus') || base == 'audio/webm') {
+      codec = 'OPUS';
+    } else if (lowerMime.contains('mp4a') || base == 'audio/mp4') {
+      codec = 'AAC';
+    } else if (lowerMime.contains('flac')) {
+      codec = 'FLAC';
+    } else if (lowerMime.contains('vorbis')) {
+      codec = 'OGG';
+    } else {
+      codec = base.split('/').last.toUpperCase();
+    }
+    final bps = bitrate;
+    if (bps != null && bps > 0) {
+      return '$codec ${(bps / 1000).round()}k';
+    }
+    return codec;
+  }
+
   /// Returns the User-Agent bound to this stream, falling back to client query param.
-  String get effectiveUserAgent =>
-      (userAgent != null && userAgent!.isNotEmpty)
-          ? userAgent!
-          : LocalStreamProxy.userAgentForUri(url);
+  String get effectiveUserAgent {
+    final candidate = userAgent;
+    if (candidate != null &&
+        candidate.isNotEmpty &&
+        !LocalStreamProxy.hasUnsafeCharsOrLeadingDash(candidate)) {
+      return candidate;
+    }
+    return LocalStreamProxy.userAgentForUri(url);
+  }
 
   /// Whether this stream's client supports full unbounded playback without
   /// mid-stream 403 cutoffs (e.g. `VISIONOS`, `ANDROID_VR`).
@@ -137,12 +173,31 @@ class LocalStreamProxy {
     return diff == 0;
   }
 
+  static final RegExp _controlCharsRegex = RegExp(r'[\x00-\x1f\x7f]');
+  static final RegExp _encodedControlCharsRegex =
+      RegExp(r'%(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])');
+
+  /// Rejects strings containing ASCII control characters (including CR/LF),
+  /// percent-encoded control characters (e.g. `%0A`, `%0D`, `%00`), or a
+  /// leading `-`.
+  static bool hasUnsafeCharsOrLeadingDash(String value) =>
+      value.startsWith('-') ||
+      _controlCharsRegex.hasMatch(value) ||
+      _encodedControlCharsRegex.hasMatch(value);
+
   /// Validates that an upstream audio stream URI uses HTTPS, carries no
-  /// `userInfo`, is not a private/loopback/IP-literal host, and targets
+  /// `userInfo`, has no control characters / CR / LF / leading `-`,
+  /// is not a private/loopback/IP-literal host, and targets
   /// `googlevideo.com` or `youtube.com`.
   static bool isAllowedUpstreamUrl(Uri uri) {
+    final raw = uri.toString();
+    if (raw.isEmpty || hasUnsafeCharsOrLeadingDash(raw)) return false;
     if (uri.scheme.toLowerCase() != 'https') return false;
-    if (uri.host.isEmpty || uri.userInfo.isNotEmpty) return false;
+    if (uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        hasUnsafeCharsOrLeadingDash(uri.host)) {
+      return false;
+    }
     final host = uri.host.toLowerCase().replaceAll(RegExp(r'\.+$'), '');
     if (host.isEmpty || host == 'localhost' || host.endsWith('.local')) {
       return false;
@@ -275,8 +330,26 @@ class LocalStreamProxy {
     return entry;
   }
 
+  void _evictExpiredChunks(DateTime now) {
+    final expiredKeys = <String>[];
+    _chunkCache.forEach((key, entry) {
+      if (now.difference(entry.fetchedAt) >= _chunkCacheTtl) {
+        expiredKeys.add(key);
+      }
+    });
+    for (final key in expiredKeys) {
+      final removed = _chunkCache.remove(key);
+      if (removed != null) {
+        _cachedChunkBytes -= removed.bytes.length;
+      }
+    }
+    if (_cachedChunkBytes < 0) _cachedChunkBytes = 0;
+  }
+
   void _putCachedChunk(String key, Uint8List bytes, int totalBytes) {
     if (_closed || bytes.isEmpty || bytes.length > maxChunkCacheBytes) return;
+    final now = DateTime.now();
+    _evictExpiredChunks(now);
     final existing = _chunkCache.remove(key);
     if (existing != null) {
       _cachedChunkBytes -= existing.bytes.length;
@@ -292,7 +365,7 @@ class LocalStreamProxy {
     _chunkCache[key] = _CachedChunk(
       bytes: bytes,
       totalBytes: totalBytes,
-      fetchedAt: DateTime.now(),
+      fetchedAt: now,
     );
     _cachedChunkBytes += bytes.length;
   }
@@ -801,7 +874,10 @@ class LocalStreamProxy {
           status == HttpStatus.permanentRedirect) {
         final location = resp.headers.value(HttpHeaders.locationHeader);
         await resp.drain<void>();
-        if (location == null || location.isEmpty || redirects == _maxRedirects) {
+        if (location == null ||
+            location.isEmpty ||
+            hasUnsafeCharsOrLeadingDash(location) ||
+            redirects == _maxRedirects) {
           throw StateError('Invalid or excessive upstream redirects');
         }
         currentUri = currentUri.resolve(location);
@@ -1348,13 +1424,15 @@ class InnerTubePlayerExtractor {
             item['mimeType'] is String &&
             item['url'] is String &&
             (item['url'] as String).isNotEmpty) {
+          final rawUrl = item['url'] as String;
+          if (LocalStreamProxy.hasUnsafeCharsOrLeadingDash(rawUrl)) continue;
           final baseMime = (item['mimeType'] as String)
               .split(';')
               .first
               .trim()
               .toLowerCase();
           if (!_audioMimeRegex.hasMatch(baseMime)) continue;
-          final parsedUri = Uri.tryParse(item['url'] as String);
+          final parsedUri = Uri.tryParse(rawUrl);
           if (parsedUri == null ||
               !LocalStreamProxy.isAllowedUpstreamUrl(parsedUri)) {
             continue;
@@ -1372,13 +1450,15 @@ class InnerTubePlayerExtractor {
         if (item is Map &&
             item['url'] is String &&
             (item['url'] as String).isNotEmpty) {
+          final rawUrl = item['url'] as String;
+          if (LocalStreamProxy.hasUnsafeCharsOrLeadingDash(rawUrl)) continue;
           final baseMime = (item['mimeType'] as String? ?? 'audio/mp4')
               .split(';')
               .first
               .trim()
               .toLowerCase();
           if (!_mediaMimeRegex.hasMatch(baseMime)) continue;
-          final parsedUri = Uri.tryParse(item['url'] as String);
+          final parsedUri = Uri.tryParse(rawUrl);
           if (parsedUri == null ||
               !LocalStreamProxy.isAllowedUpstreamUrl(parsedUri)) {
             continue;
@@ -1393,38 +1473,80 @@ class InnerTubePlayerExtractor {
 
     if (rawFormats.isEmpty) return const <ProxyStreamSource>[];
 
-    final mp4 = <Map<dynamic, dynamic>>[];
-    final other = <Map<dynamic, dynamic>>[];
-    for (final f in rawFormats) {
-      final mime = (f['mimeType'] as String? ?? '').toLowerCase();
-      if (mime.contains('mp4')) {
-        mp4.add(f);
-      } else {
-        other.add(f);
-      }
+    int formatBitrate(Map<dynamic, dynamic> f) {
+      final peak = (f['bitrate'] as num?)?.toInt() ?? 0;
+      final avg = (f['averageBitrate'] as num?)?.toInt() ?? 0;
+      return peak >= avg ? peak : avg;
     }
 
-    int compareBitrate(Map<dynamic, dynamic> a, Map<dynamic, dynamic> b) {
-      final ba = (a['bitrate'] as num?)?.toInt() ?? 0;
-      final bb = (b['bitrate'] as num?)?.toInt() ?? 0;
-      return lowDataMode ? ba.compareTo(bb) : bb.compareTo(ba);
+    int formatSampleRate(Map<dynamic, dynamic> f) =>
+        int.tryParse(f['audioSampleRate']?.toString() ?? '') ?? 0;
+
+    int formatQualityRank(Map<dynamic, dynamic> f) {
+      final q = (f['audioQuality'] as String? ?? '').toUpperCase();
+      if (q.contains('HIGH')) return 3;
+      if (q.contains('MEDIUM')) return 2;
+      if (q.contains('ULTRALOW')) return 0;
+      if (q.contains('LOW')) return 1;
+      final br = formatBitrate(f);
+      if (br >= 192000) return 3;
+      if (br >= 96000) return 2;
+      if (br >= 64000) return 1;
+      return 0;
     }
 
-    mp4.sort(compareBitrate);
-    other.sort(compareBitrate);
+    bool isMp4Mime(Map<dynamic, dynamic> f) =>
+        (f['mimeType'] as String? ?? '').toLowerCase().contains('mp4');
 
-    final ordered = <Map<dynamic, dynamic>>[...mp4, ...other];
+    final ordered = List<Map<dynamic, dynamic>>.from(rawFormats)
+      ..sort((a, b) {
+        final ba = formatBitrate(a);
+        final bb = formatBitrate(b);
+        if (lowDataMode) {
+          final byBitrate = ba.compareTo(bb);
+          if (byBitrate != 0) return byBitrate;
+          final byMp4 = (isMp4Mime(b) ? 1 : 0).compareTo(isMp4Mime(a) ? 1 : 0);
+          if (byMp4 != 0) return byMp4;
+          return formatSampleRate(b).compareTo(formatSampleRate(a));
+        }
+
+        // High-quality mode: never downgrade to <96k/ULTRALOW when higher exists.
+        final qa = formatQualityRank(a);
+        final qb = formatQualityRank(b);
+        final aHighEnough = (ba >= 96000 || qa >= 2) ? 1 : 0;
+        final bHighEnough = (bb >= 96000 || qb >= 2) ? 1 : 0;
+        if (aHighEnough != bHighEnough) {
+          return bHighEnough.compareTo(aHighEnough);
+        }
+        final byQuality = qb.compareTo(qa);
+        if (byQuality != 0) return byQuality;
+        final byBitrate = bb.compareTo(ba);
+        if (byBitrate != 0) return byBitrate;
+        final bySampleRate =
+            formatSampleRate(b).compareTo(formatSampleRate(a));
+        if (bySampleRate != 0) return bySampleRate;
+        return (isMp4Mime(b) ? 1 : 0).compareTo(isMp4Mime(a) ? 1 : 0);
+      });
+
     return ordered.map((f) {
       final rawMime = (f['mimeType'] as String? ?? 'audio/mp4');
       final baseMime = rawMime.split(';').first.trim().toLowerCase();
       final safeMime =
           _mediaMimeRegex.hasMatch(baseMime) ? baseMime : 'audio/mp4';
       final clen = int.parse(f['contentLength'].toString());
+      final br = formatBitrate(f);
+      final sr = formatSampleRate(f);
+      final aq = f['audioQuality'] as String?;
+      final itag = (f['itag'] as num?)?.toInt();
       return ProxyStreamSource(
         url: Uri.parse(f['url'] as String),
         totalBytes: clen,
-        mimeType: safeMime,
+        mimeType: rawMime.contains(';') ? rawMime : safeMime,
         userAgent: userAgent,
+        bitrate: br > 0 ? br : null,
+        sampleRate: sr > 0 ? sr : null,
+        audioQuality: (aq != null && aq.isNotEmpty) ? aq : null,
+        itag: itag,
       );
     }).toList();
   }
@@ -1498,11 +1620,47 @@ class StreamService {
   final InnerTubePlayerExtractor _innerTube;
   final Map<String, _CachedStream> _cache = {};
   final Map<String, Future<List<ProxyStreamSource>>> _inFlight = {};
-  late final LocalStreamProxy _proxy = LocalStreamProxy(_resolveProxySource);
+  late final LocalStreamProxy _proxy;
+  bool _disposed = false;
 
   static final RegExp videoIdRegex = RegExp(r'^[A-Za-z0-9_-]{6,32}$');
+  static final RegExp _urlSanitizeRegex = RegExp(r'https?://[^\s)\]>]+');
   static const int maxCacheEntries = 50;
   static const Duration _cacheTtl = Duration(minutes: 20);
+
+  /// Redacts signed upstream URLs and control characters from error text.
+  static String sanitizeErrorMessage(
+    Object error, {
+    String fallback = 'Ses akışı çözümlenemedi',
+  }) {
+    if (error is ArgumentError) {
+      final msg = error.message?.toString() ?? '';
+      final cleaned = msg.replaceAll(_urlSanitizeRegex, '[url]').trim();
+      return cleaned.isEmpty ? fallback : cleaned;
+    }
+    if (error is StateError) {
+      final cleaned = error.message
+          .replaceAll(_urlSanitizeRegex, '[url]')
+          .replaceAll(RegExp(r'[\x00-\x1f\x7f]+'), ' ')
+          .trim();
+      if (cleaned.isEmpty) return fallback;
+      return cleaned.length > 160 ? '${cleaned.substring(0, 157)}...' : cleaned;
+    }
+    return fallback;
+  }
+
+  /// Returns the cached audio quality badge (e.g. `OPUS 160k`, `AAC 128k`) for
+  /// [videoId] when available and matching [lowDataMode].
+  String? getCachedQualityLabel(String videoId, {required bool lowDataMode}) {
+    final cached = _cache[videoId];
+    if (cached == null ||
+        cached.lowDataMode != lowDataMode ||
+        cached.sources.isEmpty ||
+        DateTime.now().difference(cached.fetchedAt) >= _cacheTtl) {
+      return null;
+    }
+    return cached.sources.first.qualityLabel;
+  }
 
   static bool isValidVideoId(String? videoId) =>
       videoId != null && videoIdRegex.hasMatch(videoId);
@@ -1510,8 +1668,18 @@ class StreamService {
   @visibleForTesting
   int get debugCacheSize => _cache.length;
 
-  StreamService({InnerTubePlayerExtractor? innerTube})
-      : _innerTube = innerTube ?? InnerTubePlayerExtractor();
+  @visibleForTesting
+  int get debugProxyCachedChunkCount => _proxy.debugCachedChunkCount;
+
+  @visibleForTesting
+  int get debugProxyCachedChunkBytes => _proxy.debugCachedChunkBytes;
+
+  StreamService({
+    InnerTubePlayerExtractor? innerTube,
+    @visibleForTesting LocalStreamProxy? proxy,
+  }) : _innerTube = innerTube ?? InnerTubePlayerExtractor() {
+    _proxy = proxy ?? LocalStreamProxy(_resolveProxySource);
+  }
 
   /// Returns HTTP headers matching [uri]'s YouTube client type.
   static Map<String, String> headersForStreamUri(Uri uri) =>
@@ -1520,23 +1688,27 @@ class StreamService {
   /// Pre-warms guest `visitorData`, TLS connection to `music.youtube.com`,
   /// and the local loopback stream proxy in the background.
   Future<void> warmUp() async {
+    if (_disposed) return;
     await Future.wait(<Future<void>>[
       _innerTube.warmUp(),
       _proxy.ensureStarted().then((_) {}).catchError((_) {}),
     ]);
   }
 
-  /// Pre-fetches the stream manifest and chunk 0 for [videoId] in the background.
+  /// Pre-fetches the stream manifest and (in normal high-quality mode) chunk 0
+  /// for [videoId] in the background. In `lowDataMode`, only resolves and
+  /// caches the lightweight stream URL with zero bulk audio download.
   /// Passing [shouldContinue] lets callers cancel chunk prefetch if skipped.
   Future<void> prefetchTrack(
     String videoId, {
     bool lowDataMode = false,
     bool Function()? shouldContinue,
   }) async {
-    if (!isValidVideoId(videoId)) return;
+    if (_disposed || !isValidVideoId(videoId)) return;
     if (shouldContinue != null && !shouldContinue()) return;
     try {
       await _getOrFetchSources(videoId, lowDataMode: lowDataMode);
+      if (_disposed || lowDataMode) return;
       if (shouldContinue != null && !shouldContinue()) return;
       await _proxy.prefetchFirstChunk(videoId, lowDataMode: lowDataMode);
     } catch (_) {}
@@ -1554,12 +1726,18 @@ class StreamService {
     String videoId, {
     bool lowDataMode = false,
   }) async {
+    if (_disposed) {
+      throw StateError('StreamService has been disposed');
+    }
     // Prime the stream cache before handing the proxy URI to ExoPlayer so
     // manifest errors surface immediately for fallback handling.
     await _getOrFetchSources(videoId, lowDataMode: lowDataMode);
     final uri = await _proxy.uriFor(videoId, lowDataMode: lowDataMode);
-    // Start fetching chunk 0 in parallel while ExoPlayer prepares its MediaSource.
-    unawaited(_proxy.prefetchFirstChunk(videoId, lowDataMode: lowDataMode));
+    // Start fetching chunk 0 in parallel while ExoPlayer prepares its MediaSource
+    // (skipped in low-data mode to save cellular data and RAM).
+    if (!lowDataMode && !_disposed) {
+      unawaited(_proxy.prefetchFirstChunk(videoId, lowDataMode: lowDataMode));
+    }
     return uri;
   }
 
@@ -1635,9 +1813,14 @@ class StreamService {
     } catch (_) {}
 
     if (sources.isEmpty) {
-      sources = await _extractWithExplode(videoId, lowDataMode: lowDataMode);
+      try {
+        sources = await _extractWithExplode(videoId, lowDataMode: lowDataMode);
+      } catch (e) {
+        throw StateError(sanitizeErrorMessage(e));
+      }
     }
 
+    if (_disposed) return sources;
     _cache.remove(videoId);
     _cache[videoId] = _CachedStream(
       sources: sources,
@@ -1681,23 +1864,26 @@ class StreamService {
         lowDataMode ? muxed.first : muxed.last,
       ];
     } else {
-      final mp4Streams = audioStreams
-          .where((s) => s.codec.mimeType.contains('mp4'))
-          .toList()
-        ..sort(
-          (a, b) => a.bitrate.bitsPerSecond.compareTo(b.bitrate.bitsPerSecond),
-        );
-      final otherStreams = audioStreams
-          .where((s) => !s.codec.mimeType.contains('mp4'))
-          .toList()
-        ..sort(
-          (a, b) => a.bitrate.bitsPerSecond.compareTo(b.bitrate.bitsPerSecond),
-        );
-
-      ordered = <StreamInfo>[
-        ...(lowDataMode ? mp4Streams : mp4Streams.reversed),
-        ...(lowDataMode ? otherStreams : otherStreams.reversed),
-      ];
+      ordered = List<StreamInfo>.from(audioStreams)
+        ..sort((a, b) {
+          final ba = a.bitrate.bitsPerSecond;
+          final bb = b.bitrate.bitsPerSecond;
+          final aMp4 = a.codec.mimeType.toLowerCase().contains('mp4') ? 1 : 0;
+          final bMp4 = b.codec.mimeType.toLowerCase().contains('mp4') ? 1 : 0;
+          if (lowDataMode) {
+            final byBitrate = ba.compareTo(bb);
+            if (byBitrate != 0) return byBitrate;
+            return bMp4.compareTo(aMp4);
+          }
+          final aHighEnough = ba >= 96000 ? 1 : 0;
+          final bHighEnough = bb >= 96000 ? 1 : 0;
+          if (aHighEnough != bHighEnough) {
+            return bHighEnough.compareTo(aHighEnough);
+          }
+          final byBitrate = bb.compareTo(ba);
+          if (byBitrate != 0) return byBitrate;
+          return bMp4.compareTo(aMp4);
+        });
     }
 
     final results = ordered
@@ -1706,8 +1892,11 @@ class StreamService {
           (s) => ProxyStreamSource(
             url: s.url,
             totalBytes: s.size.totalBytes,
-            mimeType: s.codec.mimeType.split(';').first.trim(),
+            mimeType: s.codec.mimeType,
             userAgent: LocalStreamProxy.userAgentForUri(s.url),
+            bitrate: s.bitrate.bitsPerSecond > 0
+                ? s.bitrate.bitsPerSecond
+                : null,
           ),
         )
         .toList();
@@ -1756,6 +1945,7 @@ class StreamService {
   }
 
   void dispose() {
+    _disposed = true;
     _cache.clear();
     _inFlight.clear();
     unawaited(_proxy.close());

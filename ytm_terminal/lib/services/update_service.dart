@@ -48,8 +48,8 @@ class _DigestSink implements Sink<Digest> {
 /// Checks GitHub Releases for newer APKs, verifies download integrity, and
 /// triggers Android in-app installation.
 class UpdateService {
-  static const String appVersion = '1.3.2';
-  static const int appBuildNumber = 7;
+  static const String appVersion = '1.3.3';
+  static const int appBuildNumber = 8;
   static const String appVersionFull = '$appVersion+$appBuildNumber';
   static const String defaultGithubRepo =
       'CagatayKoroglu/Amoled-Player-yt-dlp';
@@ -75,6 +75,8 @@ class UpdateService {
     r'^([0-9a-fA-F]{64})[ \t]+\*?(.+)$',
   );
   static final RegExp _bareHashPattern = RegExp(r'^[0-9a-fA-F]{64}$');
+  static final RegExp _lowerSha256Pattern = RegExp(r'^[a-f0-9]{64}$');
+  static final RegExp _controlCharsPattern = RegExp(r'[\x00-\x1f\x7f]');
 
   final Uri Function(String repo)? _releaseApiUriBuilder;
   final Future<Directory> Function()? _tempDirProvider;
@@ -208,7 +210,10 @@ class UpdateService {
 
     final file = File(path);
     try {
-      if (!await file.exists()) return null;
+      if (await FileSystemEntity.type(path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        return null;
+      }
       final stat = await file.stat();
       if (stat.size < 4 || stat.size > maxApkBytes) return null;
       final header = await file.openRead(0, 2).expand((c) => c).toList();
@@ -241,8 +246,9 @@ class UpdateService {
     return digestSink.value?.toString().toLowerCase() ?? '';
   }
 
-  /// Deletes stale staged APKs in `<temp/cacheDir>/updates/`, preserving
-  /// [keepFilePath] when provided.
+  /// Deletes stale, corrupt, or unverified staged APKs in
+  /// `<temp/cacheDir>/updates/`, preserving [keepFilePath] only when it sits
+  /// directly inside `updates/` and passes basic APK magic-byte checks.
   Future<void> cleanupOldUpdates({String? keepFilePath}) async {
     try {
       final tempDir = _tempDirProvider != null
@@ -250,13 +256,30 @@ class UpdateService {
           : await getTemporaryDirectory();
       final updatesDir = Directory(p.join(tempDir.path, 'updates'));
       if (!await updatesDir.exists()) return;
-      final normalizedKeep = keepFilePath != null && keepFilePath.isNotEmpty
-          ? p.normalize(p.absolute(keepFilePath)).toLowerCase()
-          : null;
+      final updatesDirNorm = p.normalize(updatesDir.absolute.path).toLowerCase();
+      String? normalizedKeep;
+      if (keepFilePath != null && keepFilePath.isNotEmpty) {
+        final keepAbs = p.normalize(p.absolute(keepFilePath));
+        if (p.normalize(p.dirname(keepAbs)).toLowerCase() == updatesDirNorm) {
+          normalizedKeep = keepAbs.toLowerCase();
+        }
+      }
       await for (final entity in updatesDir.list(followLinks: false)) {
         if (entity is! File) continue;
         final normalized = p.normalize(p.absolute(entity.path)).toLowerCase();
-        if (normalizedKeep != null && normalized == normalizedKeep) continue;
+        if (normalizedKeep != null && normalized == normalizedKeep) {
+          // Verify kept file is not empty or corrupt (missing PK magic bytes).
+          try {
+            final stat = await entity.stat();
+            if (stat.size >= 4 && stat.size <= maxApkBytes) {
+              final header =
+                  await entity.openRead(0, 2).expand((c) => c).toList();
+              if (header.length >= 2 && header[0] == 0x50 && header[1] == 0x4B) {
+                continue;
+              }
+            }
+          } catch (_) {}
+        }
         await _deleteQuietly(entity);
       }
     } catch (_) {}
@@ -564,12 +587,22 @@ class UpdateService {
   /// When [expectedSha256] is provided, it is forwarded to the native Android
   /// layer for pre-install verification.
   Future<void> installApk(String filePath, {String? expectedSha256}) async {
+    if (filePath.isEmpty || _controlCharsPattern.hasMatch(filePath)) {
+      throw StateError('Invalid APK file path.');
+    }
     final normalizedExpected =
         (expectedSha256 != null && expectedSha256.trim().isNotEmpty)
             ? _normalizeExpectedSha256(expectedSha256)
             : null;
+    if (normalizedExpected != null &&
+        !_lowerSha256Pattern.hasMatch(normalizedExpected)) {
+      throw StateError(
+        'Invalid expected SHA-256 format (expected lowercase 64 hex characters).',
+      );
+    }
     final file = File(filePath);
-    if (!await file.exists()) {
+    if (await FileSystemEntity.type(filePath, followLinks: false) !=
+        FileSystemEntityType.file) {
       throw StateError('APK file does not exist: $filePath');
     }
     final bytes = await file.openRead(0, 2).expand((c) => c).toList();
@@ -610,8 +643,20 @@ class UpdateService {
   /// `127.0.0.1`, `localhost`, `::1`).
   static Uri validateDownloadUrl(String rawUrl) {
     final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty ||
+        trimmed.startsWith('-') ||
+        _controlCharsPattern.hasMatch(trimmed)) {
+      throw ArgumentError.value(
+        rawUrl,
+        'apkUrl',
+        'Invalid download URL. Contains forbidden control characters or prefix.',
+      );
+    }
     final uri = Uri.tryParse(trimmed);
-    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+    if (uri == null ||
+        !uri.hasScheme ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty) {
       throw ArgumentError.value(
         rawUrl,
         'apkUrl',
@@ -860,9 +905,12 @@ class UpdateService {
           status == HttpStatus.permanentRedirect) {
         final location = response.headers.value(HttpHeaders.locationHeader);
         await response.drain<void>();
-        if (location == null || location.isEmpty) {
+        if (location == null ||
+            location.isEmpty ||
+            location.startsWith('-') ||
+            _controlCharsPattern.hasMatch(location)) {
           throw HttpException(
-            'Redirect response missing Location header (HTTP $status)',
+            'Redirect response missing or invalid Location header (HTTP $status)',
             uri: currentUri,
           );
         }

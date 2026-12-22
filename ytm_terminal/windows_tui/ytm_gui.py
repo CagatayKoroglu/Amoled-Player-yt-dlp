@@ -8,7 +8,7 @@ import sys
 import threading
 from pathlib import Path
 
-from PyQt5.QtCore import QObject, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import (
     QApplication,
@@ -49,6 +49,7 @@ from ytm_backend import (
     YtmBackend,
     apply_staged_windows_update,
     check_latest_github_release,
+    collect_artist_shuffle_tracks,
     connect_google_sync,
     disconnect_google_sync,
     download_and_apply_windows_update,
@@ -59,6 +60,7 @@ from ytm_backend import (
     get_local_lan_ip,
     has_github_token,
     record_update_check,
+    sanitize_error_message,
     should_auto_check_update,
     sync_with_github_gist,
     sync_with_google,
@@ -493,8 +495,8 @@ class YtmDesktopApp(QMainWindow):
         self._connect_signals()
 
         self._timer = QTimer(self)
+        self._timer.setInterval(500)
         self._timer.timeout.connect(self._update_progress)
-        self._timer.start(500)
 
         self._load_discover_feed("Tümü")
         QTimer.singleShot(1500, self._maybe_auto_check_update)
@@ -600,10 +602,23 @@ class YtmDesktopApp(QMainWindow):
         self.lbl_title.setStyleSheet(
             "border: none; color: #00FF66; font-weight: bold; font-size: 13.5px;"
         )
+        artist_row = QHBoxLayout()
+        artist_row.setContentsMargins(0, 0, 0, 0)
+        artist_row.setSpacing(6)
         self.lbl_artist = ElidedLabel("Keşfet'ten bir şarkıya tıklayın")
         self.lbl_artist.setStyleSheet("border: none; color: #78828A; font-size: 11.5px;")
+        self.lbl_audio_quality = QLabel("")
+        self.lbl_audio_quality.setTextFormat(Qt.PlainText)
+        self.lbl_audio_quality.setStyleSheet(
+            "border: 1px solid #0E3A20; background-color: #05120A; "
+            "color: #00FF66; font-family: Consolas; font-size: 9.5px; "
+            "font-weight: bold; border-radius: 4px; padding: 1px 5px;"
+        )
+        self.lbl_audio_quality.hide()
+        artist_row.addWidget(self.lbl_artist, 1)
+        artist_row.addWidget(self.lbl_audio_quality, 0)
         info_col.addWidget(self.lbl_title)
-        info_col.addWidget(self.lbl_artist)
+        info_col.addLayout(artist_row)
         row1.addLayout(info_col, 1)
 
         btn_prev = QPushButton("|<")
@@ -807,9 +822,15 @@ class YtmDesktopApp(QMainWindow):
         self.lbl_art_detail_name = QLabel("Sanatçı")
         self.lbl_art_detail_name.setTextFormat(Qt.PlainText)
         self.lbl_art_detail_name.setStyleSheet("font-weight: bold; font-size: 15px;")
-        btn_play_art = QPushButton("▶ Tümünü Çal")
+        btn_play_art = QPushButton("▶ Çal")
         btn_play_art.setProperty("active", "true")
         btn_play_art.clicked.connect(self._play_all_artist)
+        btn_shuffle_art = QPushButton("⇄ Karıştır")
+        btn_shuffle_art.setToolTip("Sanatçının tüm şarkılarını karıştırarak çal")
+        btn_shuffle_art.setStyleSheet(
+            "background-color: #0A2617; color: #00FF66; border: 1px solid #00FF66; font-weight: bold;"
+        )
+        btn_shuffle_art.clicked.connect(self._shuffle_all_artist)
         self.btn_art_unfollow = QPushButton("Takibi Bırak")
         self.btn_art_unfollow.clicked.connect(self._toggle_selected_artist_follow)
         self.btn_art_block = QPushButton("Engelle")
@@ -818,9 +839,18 @@ class YtmDesktopApp(QMainWindow):
         d_top.addWidget(btn_back)
         d_top.addWidget(self.lbl_art_detail_name, 1)
         d_top.addWidget(btn_play_art)
+        d_top.addWidget(btn_shuffle_art)
         d_top.addWidget(self.btn_art_unfollow)
         d_top.addWidget(self.btn_art_block)
         dl.addLayout(d_top)
+
+        self.lbl_art_detail_status = QLabel("")
+        self.lbl_art_detail_status.setTextFormat(Qt.PlainText)
+        self.lbl_art_detail_status.setStyleSheet(
+            "color: #00FF66; font-family: Consolas; font-size: 11px;"
+        )
+        self.lbl_art_detail_status.hide()
+        dl.addWidget(self.lbl_art_detail_status)
 
         p_tabs = QHBoxLayout()
         self.btn_prof_latest = QPushButton("Son Şarkılar")
@@ -1178,6 +1208,8 @@ class YtmDesktopApp(QMainWindow):
             self.current_index = -1
             if cur_blocked:
                 self.player.stop()
+                self.lbl_audio_quality.hide()
+                self._sync_progress_timer()
         elif cur_blocked:
             self.current_index = max(
                 0, min(self.current_index - removed_before, len(self.queue) - 1)
@@ -1259,6 +1291,8 @@ class YtmDesktopApp(QMainWindow):
         self.profile_return_tab = return_tab
         self.selected_artist = (aid, name)
         self.lbl_art_detail_name.setText(name)
+        self.lbl_art_detail_status.clear()
+        self.lbl_art_detail_status.hide()
         is_fol = self.store.is_artist_followed(aid, name)
         self.btn_art_unfollow.setText("Takibi Bırak" if is_fol else "+ Takip Et")
         self.selected_artist_profile = {"latest": [], "popular": [], "all": []}
@@ -1314,6 +1348,22 @@ class YtmDesktopApp(QMainWindow):
                 self.selected_artist_tracks[0],
                 from_list=self.selected_artist_tracks,
             )
+
+    def _shuffle_all_artist(self) -> None:
+        shuffled = collect_artist_shuffle_tracks(
+            self.selected_artist_profile,
+            is_blocked=self.store.is_track_blocked,
+        )
+        if not shuffled:
+            self.lbl_art_detail_status.setText("Çalınabilir şarkı bulunamadı.")
+            self.lbl_art_detail_status.show()
+            return
+        artist_name = self.selected_artist[1] if self.selected_artist else self.lbl_art_detail_name.text()
+        self.lbl_art_detail_status.setText(
+            f"{artist_name} — {len(shuffled)} şarkı karıştırılarak çalınıyor"
+        )
+        self.lbl_art_detail_status.show()
+        self._play_track(shuffled[0], from_list=shuffled)
 
     def _toggle_selected_artist_follow(self) -> None:
         if not self.selected_artist:
@@ -1556,11 +1606,14 @@ class YtmDesktopApp(QMainWindow):
         self._buffering = True
         self.lbl_title.setText(track.title)
         self.lbl_artist.setText("bağlanıyor...")
+        self.lbl_audio_quality.hide()
         self.btn_play.setText("||")
+        self._sync_progress_timer()
         self._render_discover()
         self._render_queue()
 
         low_data = self.low_data
+        self._active_low_data = low_data
 
         def worker() -> None:
             try:
@@ -1573,7 +1626,7 @@ class YtmDesktopApp(QMainWindow):
                 self.store.record_history(track)
                 self.playback_started.emit(track, gen)
             except Exception as exc:
-                self.playback_error.emit(str(exc), gen)
+                self.playback_error.emit(sanitize_error_message(exc), gen)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1592,16 +1645,36 @@ class YtmDesktopApp(QMainWindow):
 
             threading.Thread(target=similar_worker, daemon=True).start()
 
+    def _sync_progress_timer(self) -> None:
+        should_run = self.player.is_playing and not self.isMinimized()
+        if should_run:
+            if not self._timer.isActive():
+                self._timer.start(500)
+        elif self._timer.isActive():
+            self._timer.stop()
+
     def _on_playback_started(self, track: Track, gen: int) -> None:
         if gen != self._play_generation:
             return
         self._buffering = False
         self.lbl_title.setText(track.title)
         self.lbl_artist.setText(track.artist)
+        quality_label = self.backend.get_audio_quality_label(
+            track.video_id, low_data=getattr(self, "_active_low_data", self.low_data)
+        )
+        if quality_label:
+            self.lbl_audio_quality.setText(quality_label)
+            self.lbl_audio_quality.show()
+        else:
+            self.lbl_audio_quality.hide()
         self.btn_play.setText("||")
+        self._sync_progress_timer()
+        self._update_progress()
         self._prefetch_next_track()
 
     def _prefetch_next_track(self) -> None:
+        if self.low_data:
+            return
         next_idx = self.current_index + 1
         if 0 <= next_idx < len(self.queue):
             next_track = self.queue[next_idx]
@@ -1613,8 +1686,10 @@ class YtmDesktopApp(QMainWindow):
         if gen != self._play_generation:
             return
         self._buffering = False
-        self.lbl_artist.setText(f"Hata: {err}")
+        self.lbl_audio_quality.hide()
+        self.lbl_artist.setText(f"Hata: {sanitize_error_message(err)}")
         self.btn_play.setText("▶")
+        self._sync_progress_timer()
 
     def _on_similar_loaded(self, similar: list[Track]) -> None:
         self._similar_fetching = False
@@ -1639,6 +1714,7 @@ class YtmDesktopApp(QMainWindow):
             return
         playing = self.player.toggle_pause()
         self.btn_play.setText("||" if playing else "▶")
+        self._sync_progress_timer()
 
     def _next_track(self) -> None:
         if self.current_index + 1 < len(self.queue):
@@ -1658,10 +1734,25 @@ class YtmDesktopApp(QMainWindow):
             return
         target = (self.slider.value() / 1000.0) * track.duration_seconds
         self.player.seek(target)
+        self._update_progress()
+        self._sync_progress_timer()
 
     def _update_progress(self) -> None:
+        if not self.player.is_playing or self.isMinimized():
+            if self._timer.isActive():
+                self._timer.stop()
+            track = self.current_track
+            if not track:
+                return
+            pos = self.player.position_seconds
+            dur = track.duration_seconds or 0
+            self.lbl_pos.setText(Track.format_duration(pos))
+            self.lbl_dur.setText(Track.format_duration(dur))
+            return
         track = self.current_track
         if not track:
+            if self._timer.isActive():
+                self._timer.stop()
             return
         pos = self.player.position_seconds
         dur = track.duration_seconds or 0
@@ -1669,6 +1760,13 @@ class YtmDesktopApp(QMainWindow):
         self.lbl_dur.setText(Track.format_duration(dur))
         if not self.slider.isSliderDown() and dur > 0:
             self.slider.setValue(int(min(1.0, pos / dur) * 1000))
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.WindowStateChange:
+            self._sync_progress_timer()
+            if not self.isMinimized() and self.player.is_playing:
+                self._update_progress()
+        super().changeEvent(event)
 
     def _toggle_radio(self) -> None:
         self.auto_radio = not self.auto_radio
@@ -2462,6 +2560,7 @@ class YtmDesktopApp(QMainWindow):
         dlg.exec_()
 
     def closeEvent(self, event) -> None:
+        self._timer.stop()
         self._cleanup_staged_update()
         self.sync_server.stop()
         self.player.stop()

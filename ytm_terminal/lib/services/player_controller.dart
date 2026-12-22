@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:audio_service/audio_service.dart';
@@ -165,6 +166,10 @@ class PlayerController extends ChangeNotifier {
   List<FollowedArtist> _artistSearchResults = [];
 
   Duration _position = Duration.zero;
+  Duration _lastNotifiedPosition = Duration.zero;
+  int _lastNotifiedPositionSec = -1;
+  final ValueNotifier<Duration> _positionNotifier =
+      ValueNotifier<Duration>(Duration.zero);
   Duration _duration = Duration.zero;
   bool _isPlaying = false;
   bool _isBuffering = false;
@@ -173,6 +178,7 @@ class PlayerController extends ChangeNotifier {
   bool _autoRadio = true;
   bool _lowDataMode = false;
   String? _statusMessage;
+  String? _currentAudioQualityLabel;
 
   PlayerController({
     YtmClient? ytmClient,
@@ -193,7 +199,7 @@ class PlayerController extends ChangeNotifier {
               audioLoadConfiguration: const AudioLoadConfiguration(
                 androidLoadControl: AndroidLoadControl(
                   minBufferDuration: Duration(seconds: 15),
-                  maxBufferDuration: Duration(seconds: 50),
+                  maxBufferDuration: Duration(seconds: 35),
                   bufferForPlaybackDuration: Duration(milliseconds: 500),
                   bufferForPlaybackAfterRebufferDuration: Duration(seconds: 3),
                 ),
@@ -254,6 +260,7 @@ class PlayerController extends ChangeNotifier {
       );
 
   Duration get position => _position;
+  ValueListenable<Duration> get positionListenable => _positionNotifier;
   Duration get duration => _duration;
   bool get isPlaying => _isPlaying;
   bool get isBuffering => _isBuffering;
@@ -262,6 +269,7 @@ class PlayerController extends ChangeNotifier {
   bool get autoRadio => _autoRadio;
   bool get lowDataMode => _lowDataMode;
   String? get statusMessage => _statusMessage;
+  String? get currentAudioQualityLabel => _currentAudioQualityLabel;
   UpdateInfo? get availableUpdate => _availableUpdate;
   GoogleSyncStatus? get googleSyncStatus => _googleSyncStatus;
   bool get isGoogleSyncConnected => _googleSyncStatus?.isConnected ?? false;
@@ -296,25 +304,43 @@ class PlayerController extends ChangeNotifier {
 
     _posSub = _player.positionStream.listen((pos) {
       _position = pos;
-      notifyListeners();
+      if (!_disposed) {
+        _positionNotifier.value = pos;
+      }
+      final sec = pos.inSeconds;
+      if (pos == Duration.zero ||
+          sec != _lastNotifiedPositionSec ||
+          (pos - _lastNotifiedPosition).abs() >= const Duration(seconds: 1)) {
+        _lastNotifiedPosition = pos;
+        _lastNotifiedPositionSec = sec;
+        notifyListeners();
+      }
     });
     _durSub = _player.durationStream.listen((dur) {
-      if (dur != null) {
+      if (dur != null && dur != _duration) {
         _duration = dur;
         notifyListeners();
       }
     });
     _stateSub = _player.playerStateStream.listen(
       (state) {
-        _isPlaying = state.playing;
-        _isBuffering = state.processingState == ProcessingState.loading ||
+        final nextPlaying = state.playing;
+        final nextBuffering = state.processingState == ProcessingState.loading ||
             state.processingState == ProcessingState.buffering;
-        if (state.processingState == ProcessingState.completed &&
-            _completedGeneration != _playGeneration) {
+        final shouldComplete = state.processingState == ProcessingState.completed &&
+            _completedGeneration != _playGeneration;
+        final changed = nextPlaying != _isPlaying ||
+            nextBuffering != _isBuffering ||
+            shouldComplete;
+        _isPlaying = nextPlaying;
+        _isBuffering = nextBuffering;
+        if (shouldComplete) {
           _completedGeneration = _playGeneration;
           unawaited(next());
         }
-        notifyListeners();
+        if (changed) {
+          notifyListeners();
+        }
       },
       onError: _handleAsyncPlaybackError,
     );
@@ -394,8 +420,6 @@ class PlayerController extends ChangeNotifier {
       mergeFn: _mergeSyncPayloads,
     );
     await localStore.mergeSyncSnapshot(result.mergedPayload);
-    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
     await refreshLibrary();
     try {
       _googleSyncStatus = await googleSyncService.getStatus();
@@ -583,8 +607,6 @@ class PlayerController extends ChangeNotifier {
       artistId: artist.artistId,
       name: artist.name,
     );
-    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
@@ -606,9 +628,7 @@ class PlayerController extends ChangeNotifier {
         a.name.trim().toLowerCase() == artistName.trim().toLowerCase());
     if (existing.isNotEmpty) {
       await localStore.unfollowArtist(existing.first.artistId);
-      // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
-    await refreshLibrary();
+      await refreshLibrary();
       return false;
     }
 
@@ -621,24 +641,18 @@ class PlayerController extends ChangeNotifier {
       resolvedName = found.name;
     }
     await localStore.followArtist(resolvedId, resolvedName);
-    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
     await refreshLibrary();
     return true;
   }
 
   Future<void> followArtist(FollowedArtist artist) async {
     await localStore.followArtist(artist.artistId, artist.name);
-    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
   Future<void> unfollowArtist(String artistId) async {
     await localStore.unfollowArtist(artistId);
     _followedLatestTracks.removeWhere((t) => t.artistId == artistId);
-    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
@@ -857,9 +871,7 @@ class PlayerController extends ChangeNotifier {
       final merged = jsonDecode(body);
       if (merged is Map) {
         await localStore.mergeSyncSnapshot(Map<String, dynamic>.from(merged));
-        // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
-    await refreshLibrary();
+        await refreshLibrary();
       }
       return 'Senkronizasyon tamamlandı';
     } finally {
@@ -878,8 +890,6 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> importSyncJson(String rawJson) async {
     await localStore.importSyncJson(rawJson);
-    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
@@ -1003,9 +1013,7 @@ class PlayerController extends ChangeNotifier {
                 await localStore.mergeSyncSnapshot(
                   Map<String, dynamic>.from(remote),
                 );
-                // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
-    await refreshLibrary();
+                await refreshLibrary();
               }
             }
           }
@@ -1063,16 +1071,12 @@ class PlayerController extends ChangeNotifier {
 
   Future<int> createPlaylist(String name) async {
     final id = await localStore.createPlaylist(name);
-    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
     await refreshLibrary();
     return id;
   }
 
   Future<void> deletePlaylist(int playlistId) async {
     await localStore.deletePlaylist(playlistId);
-    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
@@ -1081,15 +1085,11 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> addTrackToPlaylist(int playlistId, Track track) async {
     await localStore.addTrackToPlaylist(playlistId, track);
-    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
   Future<void> removeTrackFromPlaylist(int playlistId, String videoId) async {
     await localStore.removeTrackFromPlaylist(playlistId, videoId);
-    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
@@ -1098,8 +1098,6 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> toggleFavorite(Track track) async {
     await localStore.toggleFavorite(track);
-    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
-    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
@@ -1224,6 +1222,42 @@ class PlayerController extends ChangeNotifier {
     }
   }
 
+  /// Deduplicates [tracks] by `videoId`, filters out blocked artists via the
+  /// existing matcher, shuffles with `Random.secure()` Fisher-Yates, sets the
+  /// queue, and starts playing track 0 immediately. Returns the count queued.
+  Future<int> playArtistShuffled(
+    List<Track> tracks, {
+    String? artistName,
+  }) async {
+    final seen = <String>{};
+    final playable = <Track>[];
+    for (final track in tracks) {
+      if (track.videoId.isEmpty) continue;
+      if (!seen.add(track.videoId)) continue;
+      if (isTrackBlocked(track)) continue;
+      playable.add(track);
+    }
+    if (playable.isEmpty) return 0;
+
+    final rng = Random.secure();
+    for (var i = playable.length - 1; i > 0; i--) {
+      final j = rng.nextInt(i + 1);
+      final tmp = playable[i];
+      playable[i] = playable[j];
+      playable[j] = tmp;
+    }
+
+    _queue = playable;
+    _currentIndex = 0;
+    if (artistName != null && artistName.trim().isNotEmpty) {
+      _statusMessage =
+          '${artistName.trim()} — ${playable.length} şarkı karıştırılarak çalınıyor';
+    }
+    notifyListeners();
+    await _playCurrentIndex();
+    return playable.length;
+  }
+
   Future<void> retryCurrentTrack() async {
     if (currentTrack == null) return;
     await _playCurrentIndex();
@@ -1237,6 +1271,12 @@ class PlayerController extends ChangeNotifier {
     _isLoadingSource = true;
     _isBuffering = true;
     _position = Duration.zero;
+    _lastNotifiedPosition = Duration.zero;
+    _lastNotifiedPositionSec = -1;
+    if (!_disposed) {
+      _positionNotifier.value = Duration.zero;
+    }
+    _currentAudioQualityLabel = null;
     _duration = track.durationSeconds != null
         ? Duration(seconds: track.durationSeconds!)
         : Duration.zero;
@@ -1254,6 +1294,10 @@ class PlayerController extends ChangeNotifier {
           lowDataMode: _lowDataMode,
         );
         if (gen != _playGeneration || _disposed) return;
+        _currentAudioQualityLabel = streamService.getCachedQualityLabel(
+          track.videoId,
+          lowDataMode: _lowDataMode,
+        );
         await _player.setAudioSource(AudioSource.uri(proxyUri));
         loaded = true;
       } catch (err) {
@@ -1358,6 +1402,7 @@ class PlayerController extends ChangeNotifier {
             },
           ),
         );
+        _currentAudioQualityLabel = source.qualityLabel;
         return;
       } catch (err) {
         lastErr = err;
@@ -1509,6 +1554,7 @@ class PlayerController extends ChangeNotifier {
     _eventSub?.cancel();
     _audioHandler?.dispose();
     _player.dispose();
+    _positionNotifier.dispose();
     ytmClient.dispose();
     streamService.dispose();
     localStore.close();
