@@ -141,6 +141,8 @@ class PlayerController extends ChangeNotifier {
   int _recoveredGeneration = -1;
   bool _isLoadingSource = false;
   bool _isAppendingRadio = false;
+  String? _prefetchedVideoId;
+  bool? _prefetchedLowDataMode;
   UpdateInfo? _availableUpdate;
   GoogleSyncStatus? _googleSyncStatus;
 
@@ -192,7 +194,7 @@ class PlayerController extends ChangeNotifier {
                 androidLoadControl: AndroidLoadControl(
                   minBufferDuration: Duration(seconds: 15),
                   maxBufferDuration: Duration(seconds: 50),
-                  bufferForPlaybackDuration: Duration(milliseconds: 1000),
+                  bufferForPlaybackDuration: Duration(milliseconds: 500),
                   bufferForPlaybackAfterRebufferDuration: Duration(seconds: 3),
                 ),
               ),
@@ -323,6 +325,8 @@ class PlayerController extends ChangeNotifier {
       },
     );
 
+    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
     await refreshLibrary();
     await _migrateLegacyGithubToken();
     await loadRecommendations();
@@ -390,6 +394,8 @@ class PlayerController extends ChangeNotifier {
       mergeFn: _mergeSyncPayloads,
     );
     await localStore.mergeSyncSnapshot(result.mergedPayload);
+    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
     await refreshLibrary();
     try {
       _googleSyncStatus = await googleSyncService.getStatus();
@@ -577,6 +583,8 @@ class PlayerController extends ChangeNotifier {
       artistId: artist.artistId,
       name: artist.name,
     );
+    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
@@ -598,7 +606,9 @@ class PlayerController extends ChangeNotifier {
         a.name.trim().toLowerCase() == artistName.trim().toLowerCase());
     if (existing.isNotEmpty) {
       await localStore.unfollowArtist(existing.first.artistId);
-      await refreshLibrary();
+      // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
+    await refreshLibrary();
       return false;
     }
 
@@ -611,18 +621,24 @@ class PlayerController extends ChangeNotifier {
       resolvedName = found.name;
     }
     await localStore.followArtist(resolvedId, resolvedName);
+    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
     await refreshLibrary();
     return true;
   }
 
   Future<void> followArtist(FollowedArtist artist) async {
     await localStore.followArtist(artist.artistId, artist.name);
+    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
   Future<void> unfollowArtist(String artistId) async {
     await localStore.unfollowArtist(artistId);
     _followedLatestTracks.removeWhere((t) => t.artistId == artistId);
+    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
@@ -841,7 +857,9 @@ class PlayerController extends ChangeNotifier {
       final merged = jsonDecode(body);
       if (merged is Map) {
         await localStore.mergeSyncSnapshot(Map<String, dynamic>.from(merged));
-        await refreshLibrary();
+        // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
+    await refreshLibrary();
       }
       return 'Senkronizasyon tamamlandı';
     } finally {
@@ -860,6 +878,8 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> importSyncJson(String rawJson) async {
     await localStore.importSyncJson(rawJson);
+    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
@@ -983,7 +1003,9 @@ class PlayerController extends ChangeNotifier {
                 await localStore.mergeSyncSnapshot(
                   Map<String, dynamic>.from(remote),
                 );
-                await refreshLibrary();
+                // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
+    await refreshLibrary();
               }
             }
           }
@@ -1041,12 +1063,16 @@ class PlayerController extends ChangeNotifier {
 
   Future<int> createPlaylist(String name) async {
     final id = await localStore.createPlaylist(name);
+    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
     await refreshLibrary();
     return id;
   }
 
   Future<void> deletePlaylist(int playlistId) async {
     await localStore.deletePlaylist(playlistId);
+    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
@@ -1055,11 +1081,15 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> addTrackToPlaylist(int playlistId, Track track) async {
     await localStore.addTrackToPlaylist(playlistId, track);
+    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
   Future<void> removeTrackFromPlaylist(int playlistId, String videoId) async {
     await localStore.removeTrackFromPlaylist(playlistId, videoId);
+    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
@@ -1068,6 +1098,8 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> toggleFavorite(Track track) async {
     await localStore.toggleFavorite(track);
+    // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
+    unawaited(streamService.warmUp());
     await refreshLibrary();
   }
 
@@ -1242,11 +1274,9 @@ class PlayerController extends ChangeNotifier {
       if (gen != _playGeneration || _disposed) return;
 
       unawaited(_player.play());
-      await localStore.recordHistory(track);
-      if (gen != _playGeneration || _disposed) return;
-
-      _history = await localStore.getRecentHistory();
       _statusMessage = 'playing: ${track.title}';
+      unawaited(_recordHistoryAsync(track, gen));
+      _prefetchNextTrack();
     } catch (e) {
       if (gen != _playGeneration || _disposed) return;
       _statusMessage =
@@ -1260,6 +1290,45 @@ class PlayerController extends ChangeNotifier {
     if (gen == _playGeneration && !_disposed) {
       notifyListeners();
     }
+  }
+
+  Future<void> _recordHistoryAsync(Track track, int gen) async {
+    try {
+      await localStore.recordHistory(track);
+      if (gen != _playGeneration || _disposed) return;
+      _history = await localStore.getRecentHistory();
+      notifyListeners();
+    } catch (_) {
+      // Non-fatal: history persistence must not interrupt playback.
+    }
+  }
+
+  void _prefetchNextTrack() {
+    if (_disposed) return;
+    final nextIdx = _currentIndex + 1;
+    if (nextIdx < 0 || nextIdx >= _queue.length) return;
+    final nextTrack = _queue[nextIdx];
+    if (nextTrack.videoId == currentTrack?.videoId) return;
+    if (_prefetchedVideoId == nextTrack.videoId &&
+        _prefetchedLowDataMode == _lowDataMode) {
+      return;
+    }
+    _prefetchedVideoId = nextTrack.videoId;
+    _prefetchedLowDataMode = _lowDataMode;
+    final expectedGen = _playGeneration;
+    final lowData = _lowDataMode;
+    unawaited(
+      streamService
+          .prefetchTrack(
+            nextTrack.videoId,
+            lowDataMode: lowData,
+            shouldContinue: () =>
+                !_disposed &&
+                expectedGen == _playGeneration &&
+                lowData == _lowDataMode,
+          )
+          .catchError((_) {}),
+    );
   }
 
   Future<void> _loadDirectFallback(
@@ -1354,6 +1423,7 @@ class PlayerController extends ChangeNotifier {
       if (toAdd.isNotEmpty) {
         _queue.addAll(toAdd);
         notifyListeners();
+        _prefetchNextTrack();
       }
     } catch (_) {
       // Non-fatal: radio expansion can fail silently.
@@ -1412,9 +1482,14 @@ class PlayerController extends ChangeNotifier {
 
   void toggleLowDataMode() {
     _lowDataMode = !_lowDataMode;
+    _prefetchedVideoId = null;
+    _prefetchedLowDataMode = null;
     _statusMessage =
         'stream quality: ${_lowDataMode ? "LOW (battery/data saver)" : "HIGH"}';
     notifyListeners();
+    if (_isPlaying) {
+      _prefetchNextTrack();
+    }
   }
 
   void addToQueue(Track track) {

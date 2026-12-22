@@ -1,4 +1,4 @@
-# YTM Terminal (`v1.3.1+6`)
+# YTM Terminal (`v1.3.2+7`)
 
 Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouTube & YouTube Music** oynatıcısı — hem **Android** (Flutter) hem de **taşınabilir Windows** (Python + PyQt5 / PyInstaller) için.
 
@@ -25,7 +25,7 @@ Her platform için dosyalar **[GitHub Releases](https://github.com/CagatayKorogl
 
 ## Ekran Görüntüleri
 
-| Keşfet (`v1.3.1`) | Sanatçı Profili & Engelleme | Arama & Aktif Oynatma | Şimdi Çalıyor |
+| Keşfet (`v1.3.2`) | Sanatçı Profili & Engelleme | Arama & Aktif Oynatma | Şimdi Çalıyor |
 | :---: | :---: | :---: | :---: |
 | ![Keşfet](docs/screenshots/discover.png) | ![Sanatçı Profili](docs/screenshots/artist_profile.png) | ![Arama ve Oynatma](docs/screenshots/search_playing.png) | ![Şimdi Çalıyor](docs/screenshots/now_playing.png) |
 
@@ -41,7 +41,8 @@ Her platform için dosyalar **[GitHub Releases](https://github.com/CagatayKorogl
   - **Google Hesabı (`drive.appdata`):** Yalnızca yalıtılmış uygulama klasörü izni istenir (Drive dosyalarınıza, Gmail'inize veya YouTube geçmişinize **erişilmez**). OAuth 2.0 **PKCE (`S256`)** + `state` CSRF koruması, Android'de **Keystore AES-256-GCM**, Windows'ta **DPAPI**, isteğe bağlı uçtan uca (E2E) parola şifreleme ve tek dokunuşla yetki iptali (`revoke`).
   - Ayrıca isteğe bağlı Wi-Fi (LAN) 6 haneli PIN, GitHub Private Gist ve JSON yedekleme/içe aktarma desteği.
 - **Kesintisiz Android Ses Motoru:** `InnerTubePlayerExtractor` (`VISIONOS` → `ANDROID_VR` öncelikli, çift noktalı doğrulama) ve `512 KB` parçalı yerel `LocalStreamProxy` ile `Source error` / `403` sorunları giderildi. Arka plan oynatma, bildirim kontrolleri ve otomatik radyo (`Up Next`) desteklenir.
-- **Kolay Güncelleme (`v1.3.1+6`):** Açılışta sessiz sürüm kontrolü, cihaza uygun ABI APK seçimi, **fail-closed SHA-256** ve ZIP/APK başlık doğrulaması, doğrudan HTTPS APK bağlantısı kurulumu ve SHA-sabitlenmiş GitHub Actions sürüm iş akışı ([GUNCELLEME_REHBERI.md](ytm_terminal/GUNCELLEME_REHBERI.md)).
+- **Hızlı Şarkı Başlangıcı (`v1.3.2+7`):** Kalıcı `keep-alive` bağlantılar, yapışkan (sticky) `InnerTube` istemci seçimi (`VISIONOS` → `ANDROID_VR`), paralel aralık yoklaması (probe), `LocalStreamProxy` `chunk-0` RAM önbelleği / bir sonraki şarkı ön yüklemesi (prefetch) ve optimize edilmiş `ffplay` bayrakları.
+- **Doğrudan Otomatik Güncelleme (`v1.3.2+7`):** `CagatayKoroglu/Amoled-Player-yt-dlp` deposundan 6 saatlik otomatik sürüm kontrolü, arka planda **fail-closed SHA-256** doğrulamalı indirme ve tek dokunuşla **`Güncelle`** şeridi; ABI seçimi, ZIP/APK veya PE `MZ` başlık doğrulaması ve SHA-sabitlenmiş GitHub Actions sürüm iş akışı ([GUNCELLEME_REHBERI.md](ytm_terminal/GUNCELLEME_REHBERI.md)).
 
 ---
 
@@ -94,8 +95,8 @@ Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamal
 ├── ytm_terminal/
 │   ├── lib/                        # Flutter Android uygulaması
 │   ├── android/                    # Android native (Keystore & APK yükleyici)
-│   ├── test/                       # 72 Flutter birim & widget testi
-│   ├── windows_tui/                # Taşınabilir Windows (PyQt5 + PyInstaller, 19 Windows birim testi)
+│   ├── test/                       # 81 Flutter birim & widget testi
+│   ├── windows_tui/                # Taşınabilir Windows (PyQt5 + PyInstaller, 25 Windows birim testi)
 │   ├── .github/workflows/release.yml
 │   ├── DESIGN.md
 │   ├── GUNCELLEME_REHBERI.md

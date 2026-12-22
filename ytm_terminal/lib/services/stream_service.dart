@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 /// Metadata for a resolved upstream audio stream served by [LocalStreamProxy].
@@ -55,6 +57,8 @@ typedef StreamSourceResolver = Future<ProxyStreamSource> Function(
 /// into bounded 512 KB upstream requests with the appropriate YouTube User-Agent.
 class LocalStreamProxy {
   static const int chunkSizeBytes = 512 * 1024;
+  static const int maxChunkCacheBytes = 2 * 1024 * 1024; // 2 MB bounded RAM cache
+  static const Duration _chunkCacheTtl = Duration(minutes: 5);
   static const int _maxRedirects = 3;
   static const String androidUserAgent =
       'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip';
@@ -92,11 +96,24 @@ class LocalStreamProxy {
   final bool _allowInsecureLoopbackUpstream;
   final String _sessionToken = _generateSessionToken();
   final HttpClient _httpClient = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 15);
+    ..connectionTimeout = const Duration(seconds: 6)
+    ..idleTimeout = const Duration(seconds: 30)
+    ..maxConnectionsPerHost = 6
+    ..autoUncompress = false;
+
+  final Map<String, _CachedChunk> _chunkCache = {};
+  final Map<String, Future<_ChunkFetchResult>> _inFlightChunks = {};
+  int _cachedChunkBytes = 0;
 
   HttpServer? _server;
   Future<HttpServer>? _starting;
   bool _closed = false;
+
+  @visibleForTesting
+  int get debugCachedChunkBytes => _cachedChunkBytes;
+
+  @visibleForTesting
+  int get debugCachedChunkCount => _chunkCache.length;
 
   LocalStreamProxy(
     this._resolveSource, {
@@ -204,6 +221,7 @@ class LocalStreamProxy {
 
   Future<HttpServer> _bindServer() async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.idleTimeout = const Duration(seconds: 30);
     if (_closed) {
       await server.close(force: true);
       throw StateError('LocalStreamProxy closed during startup');
@@ -216,6 +234,204 @@ class LocalStreamProxy {
       onError: (Object _, StackTrace __) {},
     );
     return server;
+  }
+
+  static String _chunkKey(String videoId, bool lowDataMode, int start, int end) =>
+      '$videoId|${lowDataMode ? 1 : 0}|$start-$end';
+
+  void invalidateVideo(String videoId) {
+    final prefix = '$videoId|';
+    final keysToRemove =
+        _chunkCache.keys.where((k) => k.startsWith(prefix)).toList();
+    for (final key in keysToRemove) {
+      final removed = _chunkCache.remove(key);
+      if (removed != null) {
+        _cachedChunkBytes -= removed.bytes.length;
+      }
+    }
+    if (_cachedChunkBytes < 0) _cachedChunkBytes = 0;
+    _inFlightChunks.removeWhere((k, _) => k.startsWith(prefix));
+  }
+
+  void clearChunkCache() {
+    _chunkCache.clear();
+    _inFlightChunks.clear();
+    _cachedChunkBytes = 0;
+  }
+
+  _CachedChunk? _getCachedChunk(String key, {required int totalBytes}) {
+    final entry = _chunkCache[key];
+    if (entry == null) return null;
+    if (entry.totalBytes != totalBytes ||
+        DateTime.now().difference(entry.fetchedAt) >= _chunkCacheTtl) {
+      _chunkCache.remove(key);
+      _cachedChunkBytes -= entry.bytes.length;
+      if (_cachedChunkBytes < 0) _cachedChunkBytes = 0;
+      return null;
+    }
+    // Refresh insertion order for LRU eviction.
+    _chunkCache.remove(key);
+    _chunkCache[key] = entry;
+    return entry;
+  }
+
+  void _putCachedChunk(String key, Uint8List bytes, int totalBytes) {
+    if (_closed || bytes.isEmpty || bytes.length > maxChunkCacheBytes) return;
+    final existing = _chunkCache.remove(key);
+    if (existing != null) {
+      _cachedChunkBytes -= existing.bytes.length;
+    }
+    while (_cachedChunkBytes + bytes.length > maxChunkCacheBytes &&
+        _chunkCache.isNotEmpty) {
+      final oldestKey = _chunkCache.keys.first;
+      final oldest = _chunkCache.remove(oldestKey);
+      if (oldest != null) {
+        _cachedChunkBytes -= oldest.bytes.length;
+      }
+    }
+    _chunkCache[key] = _CachedChunk(
+      bytes: bytes,
+      totalBytes: totalBytes,
+      fetchedAt: DateTime.now(),
+    );
+    _cachedChunkBytes += bytes.length;
+  }
+
+  Future<_ChunkFetchResult> _getOrFetchBufferedChunk(
+    String videoId,
+    bool lowDataMode,
+    ProxyStreamSource source,
+    int start,
+    int end, {
+    bool cacheResult = true,
+  }) async {
+    final key = _chunkKey(videoId, lowDataMode, start, end);
+    if (cacheResult) {
+      final cached = _getCachedChunk(key, totalBytes: source.totalBytes);
+      if (cached != null) {
+        return _ChunkFetchResult(
+          statusCode: HttpStatus.partialContent,
+          bytes: cached.bytes,
+        );
+      }
+    }
+
+    final existingFlight = _inFlightChunks[key];
+    if (existingFlight != null) {
+      return existingFlight;
+    }
+
+    late final Future<_ChunkFetchResult> flight;
+    flight = _fetchAndBufferChunk(
+      key,
+      source,
+      start,
+      end,
+      cacheResult: cacheResult,
+    );
+    _inFlightChunks[key] = flight;
+    try {
+      return await flight;
+    } finally {
+      if (identical(_inFlightChunks[key], flight)) {
+        _inFlightChunks.remove(key);
+      }
+    }
+  }
+
+  Future<_ChunkFetchResult> _fetchAndBufferChunk(
+    String key,
+    ProxyStreamSource source,
+    int start,
+    int end, {
+    required bool cacheResult,
+  }) async {
+    final chunk = await _fetchChunk(source, start, end);
+    final status = chunk.statusCode;
+    if (status != HttpStatus.ok && status != HttpStatus.partialContent) {
+      await chunk.drainQuietly();
+      return _ChunkFetchResult(statusCode: status);
+    }
+
+    final maxBytes = end - start + 1;
+    final builder = BytesBuilder(copy: false);
+    var collected = 0;
+    try {
+      await for (final data in chunk.response) {
+        if (_closed || collected >= maxBytes) break;
+        final remaining = maxBytes - collected;
+        if (data.length <= remaining) {
+          builder.add(data);
+          collected += data.length;
+        } else {
+          builder.add(data.sublist(0, remaining));
+          collected += remaining;
+          break;
+        }
+      }
+    } on SocketException {
+      return const _ChunkFetchResult(statusCode: HttpStatus.badGateway);
+    } on HttpException {
+      return const _ChunkFetchResult(statusCode: HttpStatus.badGateway);
+    }
+    final bytes = builder.takeBytes();
+    if (cacheResult && bytes.isNotEmpty) {
+      _putCachedChunk(key, bytes, source.totalBytes);
+    }
+    return _ChunkFetchResult(statusCode: status, bytes: bytes);
+  }
+
+  void _triggerPrefetchChunk(
+    String videoId,
+    bool lowDataMode,
+    ProxyStreamSource source,
+    int start,
+    int end,
+  ) {
+    if (_closed || end < start) return;
+    final key = _chunkKey(videoId, lowDataMode, start, end);
+    if (_getCachedChunk(key, totalBytes: source.totalBytes) != null ||
+        _inFlightChunks.containsKey(key)) {
+      return;
+    }
+    unawaited(
+      _getOrFetchBufferedChunk(
+        videoId,
+        lowDataMode,
+        source,
+        start,
+        end,
+        cacheResult: true,
+      ).catchError(
+        (_) => const _ChunkFetchResult(statusCode: HttpStatus.badGateway),
+      ),
+    );
+  }
+
+  /// Pre-fetches chunk 0 for [videoId] into the bounded RAM cache so
+  /// ExoPlayer's initial byte request is served immediately from memory.
+  Future<void> prefetchFirstChunk(
+    String videoId, {
+    bool lowDataMode = false,
+  }) async {
+    if (_closed || !StreamService.isValidVideoId(videoId)) return;
+    try {
+      final source = await _resolveSource(
+        videoId,
+        lowDataMode: lowDataMode,
+        forceRefresh: false,
+      );
+      if (_closed || source.totalBytes <= 0) return;
+      final end = min(chunkSizeBytes - 1, source.totalBytes - 1);
+      await _getOrFetchBufferedChunk(
+        videoId,
+        lowDataMode,
+        source,
+        0,
+        end,
+        cacheResult: true,
+      );
+    } catch (_) {}
   }
 
   /// Builds the local proxy URL for [videoId].
@@ -322,13 +538,52 @@ class LocalStreamProxy {
       // Fetch and verify the first upstream chunk BEFORE committing 200/206 headers
       // so a 403/5xx never produces a truncated 0-byte 206 response for ExoPlayer.
       var firstChunkEnd = min(start + chunkSizeBytes - 1, end);
-      var firstChunk = await _fetchChunk(source, start, firstChunkEnd);
+      var chunk0End = min(chunkSizeBytes - 1, totalBytes - 1);
+      var chunk0Key = _chunkKey(validVideoId, lowDataMode, 0, chunk0End);
+      var firstIsFullChunk0 = start == 0 && firstChunkEnd == chunk0End;
       var refreshed = false;
 
-      if (firstChunk.statusCode != HttpStatus.ok &&
-          firstChunk.statusCode != HttpStatus.partialContent) {
+      Uint8List? preloadedBytes;
+      _UpstreamChunk? firstStreamChunk;
+      int firstStatus = HttpStatus.badGateway;
+
+      final cachedChunk0 = _getCachedChunk(chunk0Key, totalBytes: totalBytes);
+      if (cachedChunk0 != null &&
+          start >= 0 &&
+          firstChunkEnd < cachedChunk0.bytes.length) {
+        preloadedBytes = (start == 0 && firstChunkEnd + 1 == cachedChunk0.bytes.length)
+            ? cachedChunk0.bytes
+            : Uint8List.sublistView(cachedChunk0.bytes, start, firstChunkEnd + 1);
+        firstStatus = HttpStatus.partialContent;
+      } else if (firstIsFullChunk0 ||
+          (start == 0 && _inFlightChunks.containsKey(chunk0Key))) {
+        final result = await _getOrFetchBufferedChunk(
+          validVideoId,
+          lowDataMode,
+          source,
+          0,
+          chunk0End,
+          cacheResult: true,
+        );
+        firstStatus = result.statusCode;
+        final buf = result.bytes;
+        if (buf != null && firstChunkEnd < buf.length) {
+          preloadedBytes = (firstChunkEnd + 1 == buf.length)
+              ? buf
+              : Uint8List.sublistView(buf, 0, firstChunkEnd + 1);
+        }
+      } else {
+        firstStreamChunk = await _fetchChunk(source, start, firstChunkEnd);
+        firstStatus = firstStreamChunk.statusCode;
+      }
+
+      if (firstStatus != HttpStatus.ok &&
+          firstStatus != HttpStatus.partialContent) {
         refreshed = true;
-        await firstChunk.drainQuietly();
+        await firstStreamChunk?.drainQuietly();
+        firstStreamChunk = null;
+        preloadedBytes = null;
+        invalidateVideo(validVideoId);
         source = await _resolveSource(
           validVideoId,
           lowDataMode: lowDataMode,
@@ -354,12 +609,28 @@ class LocalStreamProxy {
           return;
         }
         firstChunkEnd = min(start + chunkSizeBytes - 1, end);
-        firstChunk = await _fetchChunk(source, start, firstChunkEnd);
+        chunk0End = min(chunkSizeBytes - 1, totalBytes - 1);
+        firstIsFullChunk0 = start == 0 && firstChunkEnd == chunk0End;
+        if (firstIsFullChunk0) {
+          final result = await _getOrFetchBufferedChunk(
+            validVideoId,
+            lowDataMode,
+            source,
+            0,
+            chunk0End,
+            cacheResult: true,
+          );
+          firstStatus = result.statusCode;
+          preloadedBytes = result.bytes;
+        } else {
+          firstStreamChunk = await _fetchChunk(source, start, firstChunkEnd);
+          firstStatus = firstStreamChunk.statusCode;
+        }
       }
 
-      if (firstChunk.statusCode != HttpStatus.ok &&
-          firstChunk.statusCode != HttpStatus.partialContent) {
-        await firstChunk.drainQuietly();
+      if (firstStatus != HttpStatus.ok &&
+          firstStatus != HttpStatus.partialContent) {
+        await firstStreamChunk?.drainQuietly();
         response.statusCode = HttpStatus.badGateway;
         await response.close();
         return;
@@ -377,46 +648,110 @@ class LocalStreamProxy {
         );
       }
 
-      final firstOk = await _pipeChunk(
-        firstChunk.response,
-        response,
-        maxBytes: firstChunkEnd - start + 1,
-      );
+      var offset = firstChunkEnd + 1;
+      // Read-ahead chunk 1 while writing chunk 0 when the client requested more
+      // than one bounded 512 KB chunk.
+      if (offset <= end &&
+          !_closed &&
+          (firstChunkEnd - start + 1) == chunkSizeBytes) {
+        final nextEnd = min(offset + chunkSizeBytes - 1, end);
+        _triggerPrefetchChunk(validVideoId, lowDataMode, source, offset, nextEnd);
+      }
+
+      final firstOk = preloadedBytes != null
+          ? await _writeBytes(response, preloadedBytes)
+          : await _pipeChunk(
+              firstStreamChunk!.response,
+              response,
+              maxBytes: firstChunkEnd - start + 1,
+            );
       if (!firstOk) {
         return;
       }
 
-      var offset = firstChunkEnd + 1;
       while (offset <= end && !_closed) {
         final chunkEnd = min(offset + chunkSizeBytes - 1, end);
-        final chunkResult = await _fetchChunk(source, offset, chunkEnd);
+        final chunkKey = _chunkKey(validVideoId, lowDataMode, offset, chunkEnd);
+        final useBuffered = (chunkEnd - offset + 1) == chunkSizeBytes ||
+            _inFlightChunks.containsKey(chunkKey) ||
+            _chunkCache.containsKey(chunkKey);
 
-        if (chunkResult.statusCode == HttpStatus.forbidden && !refreshed) {
-          refreshed = true;
-          await chunkResult.drainQuietly();
-          source = await _resolveSource(
+        if (useBuffered) {
+          final result = await _getOrFetchBufferedChunk(
             validVideoId,
-            lowDataMode: lowDataMode,
-            forceRefresh: true,
+            lowDataMode,
+            source,
+            offset,
+            chunkEnd,
+            cacheResult: true,
           );
-          continue;
-        }
 
-        if (chunkResult.statusCode != HttpStatus.ok &&
-            chunkResult.statusCode != HttpStatus.partialContent) {
-          await chunkResult.drainQuietly();
-          break;
-        }
+          if (result.statusCode == HttpStatus.forbidden && !refreshed) {
+            refreshed = true;
+            invalidateVideo(validVideoId);
+            source = await _resolveSource(
+              validVideoId,
+              lowDataMode: lowDataMode,
+              forceRefresh: true,
+            );
+            continue;
+          }
 
-        final streamedOk = await _pipeChunk(
-          chunkResult.response,
-          response,
-          maxBytes: chunkEnd - offset + 1,
-        );
-        if (!streamedOk) {
-          break;
+          final bytes = result.bytes;
+          if ((result.statusCode != HttpStatus.ok &&
+                  result.statusCode != HttpStatus.partialContent) ||
+              bytes == null) {
+            break;
+          }
+
+          final nextOffset = chunkEnd + 1;
+          if (nextOffset <= end && !_closed) {
+            final nextEnd = min(nextOffset + chunkSizeBytes - 1, end);
+            _triggerPrefetchChunk(
+              validVideoId,
+              lowDataMode,
+              source,
+              nextOffset,
+              nextEnd,
+            );
+          }
+
+          final streamedOk = await _writeBytes(response, bytes);
+          if (!streamedOk) {
+            break;
+          }
+          offset = nextOffset;
+        } else {
+          final chunkResult = await _fetchChunk(source, offset, chunkEnd);
+
+          if (chunkResult.statusCode == HttpStatus.forbidden && !refreshed) {
+            refreshed = true;
+            await chunkResult.drainQuietly();
+            invalidateVideo(validVideoId);
+            source = await _resolveSource(
+              validVideoId,
+              lowDataMode: lowDataMode,
+              forceRefresh: true,
+            );
+            continue;
+          }
+
+          if (chunkResult.statusCode != HttpStatus.ok &&
+              chunkResult.statusCode != HttpStatus.partialContent) {
+            await chunkResult.drainQuietly();
+            break;
+          }
+
+          final streamedOk = await _pipeChunk(
+            chunkResult.response,
+            response,
+            maxBytes: chunkEnd - offset + 1,
+          );
+          if (!streamedOk) {
+            break;
+          }
+          offset = chunkEnd + 1;
         }
-        offset = chunkEnd + 1;
       }
     } catch (_) {
       try {
@@ -475,6 +810,19 @@ class LocalStreamProxy {
       return _UpstreamChunk(resp);
     }
     throw StateError('Upstream redirect limit exceeded');
+  }
+
+  Future<bool> _writeBytes(HttpResponse downstream, Uint8List bytes) async {
+    if (_closed) return false;
+    try {
+      downstream.add(bytes);
+      await downstream.flush();
+      return true;
+    } on SocketException {
+      return false;
+    } on HttpException {
+      return false;
+    }
   }
 
   Future<bool> _pipeChunk(
@@ -543,6 +891,7 @@ class LocalStreamProxy {
 
   Future<void> close() async {
     _closed = true;
+    clearChunkCache();
     final server = _server;
     _server = null;
     if (server != null) {
@@ -550,6 +899,28 @@ class LocalStreamProxy {
     }
     _httpClient.close(force: true);
   }
+}
+
+class _CachedChunk {
+  final Uint8List bytes;
+  final int totalBytes;
+  final DateTime fetchedAt;
+
+  const _CachedChunk({
+    required this.bytes,
+    required this.totalBytes,
+    required this.fetchedAt,
+  });
+}
+
+class _ChunkFetchResult {
+  final int statusCode;
+  final Uint8List? bytes;
+
+  const _ChunkFetchResult({
+    required this.statusCode,
+    this.bytes,
+  });
 }
 
 class _ByteRange {
@@ -702,14 +1073,41 @@ class InnerTubePlayerExtractor {
 
   String? _visitorData;
   DateTime? _visitorDataFetchedAt;
+  Future<String>? _visitorDataInFlight;
+  int? _lastWinningClientIndex;
+
+  @visibleForTesting
+  String? get debugLastWinningClient =>
+      (_lastWinningClientIndex != null &&
+              _lastWinningClientIndex! >= 0 &&
+              _lastWinningClientIndex! < _clients.length)
+          ? '${_clients[_lastWinningClientIndex!].clientName}/${_clients[_lastWinningClientIndex!].clientVersion}'
+          : null;
+
+  static http.Client _createPersistentHttpClient() {
+    final io = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5)
+      ..idleTimeout = const Duration(seconds: 30)
+      ..maxConnectionsPerHost = 6
+      ..autoUncompress = true;
+    return IOClient(io);
+  }
 
   InnerTubePlayerExtractor({http.Client? httpClient})
-      : _httpClient = httpClient ?? http.Client(),
+      : _httpClient = httpClient ?? _createPersistentHttpClient(),
         _ownsClient = httpClient == null;
 
   void invalidateVisitorData() {
     _visitorData = null;
     _visitorDataFetchedAt = null;
+    _visitorDataInFlight = null;
+  }
+
+  /// Pre-warms TLS connection to `music.youtube.com` and caches guest `visitorData`.
+  Future<void> warmUp() async {
+    try {
+      await fetchVisitorData();
+    } catch (_) {}
   }
 
   Future<String> fetchVisitorData({bool forceRefresh = false}) async {
@@ -723,6 +1121,26 @@ class InnerTubePlayerExtractor {
       return cached;
     }
 
+    if (!forceRefresh) {
+      final inFlight = _visitorDataInFlight;
+      if (inFlight != null) {
+        return inFlight;
+      }
+    }
+
+    late final Future<String> flight;
+    flight = _fetchVisitorDataNetwork();
+    _visitorDataInFlight = flight;
+    try {
+      return await flight;
+    } finally {
+      if (identical(_visitorDataInFlight, flight)) {
+        _visitorDataInFlight = null;
+      }
+    }
+  }
+
+  Future<String> _fetchVisitorDataNetwork() async {
     for (final urlStr in const <String>[
       'https://music.youtube.com/sw.js_data',
       'https://www.youtube.com/sw.js_data',
@@ -733,7 +1151,7 @@ class InnerTubePlayerExtractor {
           headers: const <String, String>{
             HttpHeaders.userAgentHeader: LocalStreamProxy.webUserAgent,
           },
-        ).timeout(const Duration(seconds: 8));
+        ).timeout(const Duration(seconds: 4));
         if (resp.statusCode != HttpStatus.ok) continue;
 
         final parsed = _extractVisitorDataFromBody(resp.body);
@@ -829,12 +1247,25 @@ class InnerTubePlayerExtractor {
     return resolved;
   }
 
+  List<int> _orderedClientIndices() {
+    final winner = _lastWinningClientIndex;
+    if (winner == null || winner <= 0 || winner >= _clients.length) {
+      return List<int>.generate(_clients.length, (i) => i);
+    }
+    return <int>[
+      winner,
+      for (var i = 0; i < _clients.length; i++)
+        if (i != winner) i,
+    ];
+  }
+
   Future<List<ProxyStreamSource>> _tryClients(
     String videoId, {
     required bool lowDataMode,
     required String visitorData,
   }) async {
-    for (final client in _clients) {
+    for (final clientIdx in _orderedClientIndices()) {
+      final client = _clients[clientIdx];
       try {
         final clientCtx = <String, Object>{
           'clientName': client.clientName,
@@ -863,7 +1294,7 @@ class InnerTubePlayerExtractor {
 
         final resp = await _httpClient
             .post(Uri.parse(client.endpoint), headers: headers, body: body)
-            .timeout(const Duration(seconds: 10));
+            .timeout(const Duration(seconds: 5));
         if (resp.statusCode != HttpStatus.ok) continue;
 
         final decoded = jsonDecode(resp.body);
@@ -884,6 +1315,12 @@ class InnerTubePlayerExtractor {
         for (var i = 0; i < candidates.length; i++) {
           final candidate = candidates[i];
           if (await _probeStream(candidate)) {
+            // Only promote VISIONOS / ANDROID_VR as sticky winner so IOS
+            // never jumps ahead of non-PoToken full-track clients.
+            if (client.clientName == 'VISIONOS' ||
+                client.clientName == 'ANDROID_VR') {
+              _lastWinningClientIndex = clientIdx;
+            }
             if (i == 0) return candidates;
             return <ProxyStreamSource>[
               candidate,
@@ -1001,34 +1438,51 @@ class InnerTubePlayerExtractor {
     try {
       final req = http.Request('GET', source.url)
         ..headers[HttpHeaders.userAgentHeader] = source.effectiveUserAgent
-        ..headers[HttpHeaders.rangeHeader] = 'bytes=$start-$end';
+        ..headers[HttpHeaders.rangeHeader] = 'bytes=$start-$end'
+        ..headers[HttpHeaders.acceptEncodingHeader] = 'identity';
       final streamed = await _httpClient
           .send(req)
-          .timeout(const Duration(seconds: 6));
-      try {
-        await streamed.stream.drain<void>();
-      } catch (_) {}
-      return streamed.statusCode == HttpStatus.ok ||
+          .timeout(const Duration(seconds: 4));
+      final ok = streamed.statusCode == HttpStatus.ok ||
           streamed.statusCode == HttpStatus.partialContent;
+      try {
+        await streamed.stream
+            .drain<void>()
+            .timeout(const Duration(seconds: 2));
+      } catch (_) {}
+      return ok;
     } catch (_) {
       return false;
     }
   }
 
-  /// Performs a 2-offset reachability probe (`bytes=0-15`, and when the stream
-  /// exceeds 512 KB also `bytes=524288-524303`) to immediately reject clients
-  /// like `IOS` that pass byte 0-15 and then return 403 past 256 KB.
+  /// Performs a parallel 2-offset reachability probe (`bytes=0-15`, and when
+  /// the stream exceeds 512 KB also `bytes=524288-524303`), short-circuiting
+  /// immediately on failure/403 so fallback clients start faster.
   Future<bool> _probeStream(ProxyStreamSource source) async {
-    if (!await _probeRange(source, 0, 15)) {
-      return false;
+    if (source.totalBytes <= _secondProbeOffset) {
+      return _probeRange(source, 0, 15);
     }
-    if (source.totalBytes > _secondProbeOffset) {
-      final secondEnd = min(_secondProbeOffset + 15, source.totalBytes - 1);
-      if (!await _probeRange(source, _secondProbeOffset, secondEnd)) {
-        return false;
+
+    final secondEnd = min(_secondProbeOffset + 15, source.totalBytes - 1);
+    final result = Completer<bool>();
+    var remaining = 2;
+
+    void onProbeDone(bool ok) {
+      if (result.isCompleted) return;
+      if (!ok) {
+        result.complete(false);
+        return;
+      }
+      remaining--;
+      if (remaining == 0) {
+        result.complete(true);
       }
     }
-    return true;
+
+    unawaited(_probeRange(source, 0, 15).then(onProbeDone));
+    unawaited(_probeRange(source, _secondProbeOffset, secondEnd).then(onProbeDone));
+    return result.future;
   }
 
   void dispose() {
@@ -1043,6 +1497,7 @@ class StreamService {
   final YoutubeExplode _yt = YoutubeExplode(httpClient: _StreamCheckHttpClient());
   final InnerTubePlayerExtractor _innerTube;
   final Map<String, _CachedStream> _cache = {};
+  final Map<String, Future<List<ProxyStreamSource>>> _inFlight = {};
   late final LocalStreamProxy _proxy = LocalStreamProxy(_resolveProxySource);
 
   static final RegExp videoIdRegex = RegExp(r'^[A-Za-z0-9_-]{6,32}$');
@@ -1062,9 +1517,35 @@ class StreamService {
   static Map<String, String> headersForStreamUri(Uri uri) =>
       LocalStreamProxy.headersForUri(uri);
 
-  /// Invalidates cached streams and guest visitorData for [videoId].
+  /// Pre-warms guest `visitorData`, TLS connection to `music.youtube.com`,
+  /// and the local loopback stream proxy in the background.
+  Future<void> warmUp() async {
+    await Future.wait(<Future<void>>[
+      _innerTube.warmUp(),
+      _proxy.ensureStarted().then((_) {}).catchError((_) {}),
+    ]);
+  }
+
+  /// Pre-fetches the stream manifest and chunk 0 for [videoId] in the background.
+  /// Passing [shouldContinue] lets callers cancel chunk prefetch if skipped.
+  Future<void> prefetchTrack(
+    String videoId, {
+    bool lowDataMode = false,
+    bool Function()? shouldContinue,
+  }) async {
+    if (!isValidVideoId(videoId)) return;
+    if (shouldContinue != null && !shouldContinue()) return;
+    try {
+      await _getOrFetchSources(videoId, lowDataMode: lowDataMode);
+      if (shouldContinue != null && !shouldContinue()) return;
+      await _proxy.prefetchFirstChunk(videoId, lowDataMode: lowDataMode);
+    } catch (_) {}
+  }
+
+  /// Invalidates cached streams, cached proxy chunks, and guest visitorData for [videoId].
   void invalidateVideo(String videoId) {
     _cache.remove(videoId);
+    _proxy.invalidateVideo(videoId);
     _innerTube.invalidateVisitorData();
   }
 
@@ -1076,7 +1557,10 @@ class StreamService {
     // Prime the stream cache before handing the proxy URI to ExoPlayer so
     // manifest errors surface immediately for fallback handling.
     await _getOrFetchSources(videoId, lowDataMode: lowDataMode);
-    return _proxy.uriFor(videoId, lowDataMode: lowDataMode);
+    final uri = await _proxy.uriFor(videoId, lowDataMode: lowDataMode);
+    // Start fetching chunk 0 in parallel while ExoPlayer prepares its MediaSource.
+    unawaited(_proxy.prefetchFirstChunk(videoId, lowDataMode: lowDataMode));
+    return uri;
   }
 
   Future<ProxyStreamSource> _resolveProxySource(
@@ -1100,8 +1584,10 @@ class StreamService {
     if (!isValidVideoId(videoId)) {
       throw ArgumentError('Invalid videoId format');
     }
+    final flightKey = '$videoId|${lowDataMode ? 1 : 0}';
     if (forceRefresh) {
       _cache.remove(videoId);
+      _proxy.invalidateVideo(videoId);
     } else {
       final cached = _cache[videoId];
       if (cached != null &&
@@ -1112,8 +1598,33 @@ class StreamService {
         _cache[videoId] = cached;
         return cached.sources;
       }
+      final existingFlight = _inFlight[flightKey];
+      if (existingFlight != null) {
+        return existingFlight;
+      }
     }
 
+    late final Future<List<ProxyStreamSource>> flight;
+    flight = _fetchAndCacheSources(
+      videoId,
+      lowDataMode: lowDataMode,
+      forceRefresh: forceRefresh,
+    );
+    _inFlight[flightKey] = flight;
+    try {
+      return await flight;
+    } finally {
+      if (identical(_inFlight[flightKey], flight)) {
+        _inFlight.remove(flightKey);
+      }
+    }
+  }
+
+  Future<List<ProxyStreamSource>> _fetchAndCacheSources(
+    String videoId, {
+    required bool lowDataMode,
+    required bool forceRefresh,
+  }) async {
     var sources = const <ProxyStreamSource>[];
     try {
       sources = await _innerTube.extractStreams(
@@ -1238,10 +1749,15 @@ class StreamService {
     return candidates.first;
   }
 
-  void clearCache() => _cache.clear();
+  void clearCache() {
+    _cache.clear();
+    _inFlight.clear();
+    _proxy.clearChunkCache();
+  }
 
   void dispose() {
     _cache.clear();
+    _inFlight.clear();
     unawaited(_proxy.close());
     _innerTube.dispose();
     _yt.close();

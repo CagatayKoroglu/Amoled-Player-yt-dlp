@@ -10,6 +10,85 @@ import 'package:ytm_terminal/services/update_service.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   group('Version comparison', () {
+    test('exposes v1.3.2+7 and default live GitHub repository', () {
+      expect(UpdateService.appVersion, equals('1.3.2'));
+      expect(UpdateService.appBuildNumber, equals(7));
+      expect(UpdateService.appVersionFull, equals('1.3.2+7'));
+      expect(
+        UpdateService.defaultGithubRepo,
+        equals('CagatayKoroglu/Amoled-Player-yt-dlp'),
+      );
+      expect(
+        UpdateService.resolveGithubRepo(null),
+        equals('CagatayKoroglu/Amoled-Player-yt-dlp'),
+      );
+      expect(
+        UpdateService.resolveGithubRepo('   '),
+        equals('CagatayKoroglu/Amoled-Player-yt-dlp'),
+      );
+      expect(
+        UpdateService.resolveGithubRepo('  custom/fork  '),
+        equals('custom/fork'),
+      );
+    });
+
+    test('parses bool prefs and throttles automatic update checks (6h)', () {
+      expect(UpdateService.parseBoolPref(null), isTrue);
+      expect(UpdateService.parseBoolPref(''), isTrue);
+      expect(UpdateService.parseBoolPref('true'), isTrue);
+      expect(UpdateService.parseBoolPref('1'), isTrue);
+      expect(UpdateService.parseBoolPref('false'), isFalse);
+      expect(UpdateService.parseBoolPref('0'), isFalse);
+      expect(
+        UpdateService.parseBoolPref('garbage', defaultValue: false),
+        isFalse,
+      );
+
+      final now = DateTime.utc(2026, 12, 22, 12, 0);
+      expect(
+        UpdateService.shouldAutoCheck(enabled: false, now: now),
+        isFalse,
+      );
+      expect(
+        UpdateService.shouldAutoCheck(enabled: true, lastCheckMsRaw: null, now: now),
+        isTrue,
+      );
+      expect(
+        UpdateService.shouldAutoCheck(enabled: true, lastCheckMsRaw: 'bad', now: now),
+        isTrue,
+      );
+
+      final twoHoursAgo = now.subtract(const Duration(hours: 2));
+      expect(
+        UpdateService.shouldAutoCheck(
+          enabled: true,
+          lastCheckMsRaw: twoHoursAgo.millisecondsSinceEpoch.toString(),
+          now: now,
+        ),
+        isFalse,
+      );
+
+      final exactSixHoursAgo = now.subtract(const Duration(hours: 6));
+      expect(
+        UpdateService.shouldAutoCheck(
+          enabled: true,
+          lastCheckMsRaw: exactSixHoursAgo.millisecondsSinceEpoch.toString(),
+          now: now,
+        ),
+        isTrue,
+      );
+
+      final futureClockSkew = now.add(const Duration(minutes: 30));
+      expect(
+        UpdateService.shouldAutoCheck(
+          enabled: true,
+          lastCheckMsRaw: futureClockSkew.millisecondsSinceEpoch.toString(),
+          now: now,
+        ),
+        isTrue,
+      );
+    });
+
     test('compares semver strings with optional v prefix', () {
       expect(UpdateService.compareVersions('v1.2.0', '1.1.0'), greaterThan(0));
       expect(UpdateService.isNewerVersion('v1.2.0', '1.1.0'), isTrue);
@@ -714,6 +793,133 @@ void main() {
 
       expect(await service.checkSilently(''), isNull);
       expect(await service.checkSilently('owner/repo'), isNull);
+    });
+
+    test('downloadVerifiedUpdate stages APK, cleans stale files, and fails closed without SHA-256', () async {
+      final service = UpdateService(tempDirProvider: () async => tempDir);
+
+      final unverifiedInfo = UpdateInfo(
+        hasUpdate: true,
+        latestVersion: '2.3.0',
+        downloadUrl: 'http://127.0.0.1:${server.port}/valid.apk',
+        assetName: 'app-arm64-v8a-release.apk',
+      );
+      expect(UpdateService.hasValidSha256(unverifiedInfo), isFalse);
+      await expectLater(
+        service.downloadVerifiedUpdate(unverifiedInfo),
+        throwsA(isA<StateError>()),
+      );
+
+      final updatesDir = Directory(p.join(tempDir.path, 'updates'));
+      await updatesDir.create(recursive: true);
+      final staleFile = File(p.join(updatesDir.path, 'old_1.0.0.apk'));
+      await staleFile.writeAsBytes(validApkBytes);
+
+      final verifiedInfo = UpdateInfo(
+        hasUpdate: true,
+        latestVersion: '2.3.0',
+        downloadUrl: 'http://127.0.0.1:${server.port}/valid.apk',
+        assetName: 'app-arm64-v8a-release.apk',
+        expectedSha256: 'sha256:$validApkSha256',
+      );
+      expect(UpdateService.hasValidSha256(verifiedInfo), isTrue);
+
+      final savedPath = await service.downloadVerifiedUpdate(verifiedInfo);
+      expect(File(savedPath).existsSync(), isTrue);
+      expect(staleFile.existsSync(), isFalse);
+      expect(p.basename(p.dirname(savedPath)), equals('updates'));
+      expect(savedPath.endsWith('app-arm64-v8a-release.apk'), isTrue);
+    });
+
+    test('getVerifiedCachedApkPath validates version, staging dir, PK bytes, and SHA-256', () async {
+      final service = UpdateService(tempDirProvider: () async => tempDir);
+      final latestInfo = UpdateInfo(
+        hasUpdate: true,
+        latestVersion: '2.4.0',
+        downloadUrl: 'http://127.0.0.1:${server.port}/valid.apk',
+        assetName: 'app-arm64-v8a-release.apk',
+        expectedSha256: validApkSha256,
+      );
+
+      final updatesDir = Directory(p.join(tempDir.path, 'updates'));
+      await updatesDir.create(recursive: true);
+      final cachedFile = File(p.join(updatesDir.path, 'cached_2.4.0.apk'));
+      await cachedFile.writeAsBytes(validApkBytes);
+
+      // Valid cached APK matches version + SHA-256 + staging dir.
+      expect(
+        await service.getVerifiedCachedApkPath(
+          filePath: cachedFile.path,
+          cachedVersion: 'v2.4.0',
+          cachedSha256: 'sha256:$validApkSha256',
+          latestInfo: latestInfo,
+        ),
+        equals(cachedFile.path),
+      );
+
+      // Version mismatch rejected.
+      expect(
+        await service.getVerifiedCachedApkPath(
+          filePath: cachedFile.path,
+          cachedVersion: '2.3.9',
+          cachedSha256: validApkSha256,
+          latestInfo: latestInfo,
+        ),
+        isNull,
+      );
+
+      // File outside updates/ staging dir rejected.
+      final outsideFile = File(p.join(tempDir.path, 'outside.apk'));
+      await outsideFile.writeAsBytes(validApkBytes);
+      expect(
+        await service.getVerifiedCachedApkPath(
+          filePath: outsideFile.path,
+          cachedVersion: '2.4.0',
+          cachedSha256: validApkSha256,
+          latestInfo: latestInfo,
+        ),
+        isNull,
+      );
+
+      // Unverified release info (no SHA-256) rejected.
+      final unverifiedLatest = UpdateInfo(
+        hasUpdate: true,
+        latestVersion: '2.4.0',
+        downloadUrl: 'http://127.0.0.1:${server.port}/valid.apk',
+      );
+      expect(
+        await service.getVerifiedCachedApkPath(
+          filePath: cachedFile.path,
+          cachedVersion: '2.4.0',
+          cachedSha256: validApkSha256,
+          latestInfo: unverifiedLatest,
+        ),
+        isNull,
+      );
+
+      // Tampered file bytes fail SHA-256 re-verification.
+      await cachedFile.writeAsBytes(<int>[...validApkBytes, 0xFF]);
+      expect(
+        await service.getVerifiedCachedApkPath(
+          filePath: cachedFile.path,
+          cachedVersion: '2.4.0',
+          cachedSha256: validApkSha256,
+          latestInfo: latestInfo,
+        ),
+        isNull,
+      );
+
+      // Missing file rejected.
+      await cachedFile.delete();
+      expect(
+        await service.getVerifiedCachedApkPath(
+          filePath: cachedFile.path,
+          cachedVersion: '2.4.0',
+          cachedSha256: validApkSha256,
+          latestInfo: latestInfo,
+        ),
+        isNull,
+      );
     });
   });
 }

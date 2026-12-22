@@ -1,4 +1,4 @@
-# YTM Terminal (`v1.3.1+6`)
+# YTM Terminal (`v1.3.2+7`)
 
 Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouTube & YouTube Music** oynatıcısı (Android Flutter + taşınabilir Windows PyQt5/PyInstaller).
 
@@ -18,7 +18,7 @@ En güncel hazır derlemeleri **[GitHub Releases](https://github.com/CagatayKoro
 
 ## Ekran Görüntüleri
 
-| Keşfet (`v1.3.1`) | Sanatçı Profili | Arama & Oynatma | Şimdi Çalıyor |
+| Keşfet (`v1.3.2`) | Sanatçı Profili | Arama & Oynatma | Şimdi Çalıyor |
 | :---: | :---: | :---: | :---: |
 | ![Keşfet](docs/screenshots/discover.png) | ![Sanatçı Profili](docs/screenshots/artist_profile.png) | ![Arama ve Oynatma](docs/screenshots/search_playing.png) | ![Şimdi Çalıyor](docs/screenshots/now_playing.png) |
 
@@ -27,7 +27,8 @@ En güncel hazır derlemeleri **[GitHub Releases](https://github.com/CagatayKoro
 - **Sanatçı Takip & Engelleme:** Düet/iş birliği destekli engelleme (`feat.`, `ft.`, `&`, `,`, `ve`, `x`), `Engelli` sekmesi ve tek dokunuşla geri alma.
 - **Sade Hover / Basılı Tut Arayüzü:** Şarkı ve sanatçı işlemleri üzerine gelince, basılı tutunca veya sağ tıkla açılır.
 - **Güvenli Google Eşitleme:** Yalnızca `drive.appdata`, OAuth 2.0 PKCE (`S256`), Android Keystore AES-256-GCM / Windows DPAPI ve isteğe bağlı E2E parola şifrelemesi.
-- **Tek Dokunuşla Güncelleme:** Açılışta sessiz kontrol, ABI seçimi, SHA-256 doğrulama ([GUNCELLEME_REHBERI.md](GUNCELLEME_REHBERI.md)).
+- **Hızlı Şarkı Başlangıcı (`v1.3.2+7`):** Kalıcı `keep-alive` bağlantılar, yapışkan `InnerTube` istemci seçimi (`VISIONOS` → `ANDROID_VR`), paralel aralık yoklaması, `chunk-0` RAM önbelleği / sonraki şarkı ön yüklemesi (prefetch) ve optimize edilmiş `ffplay` bayrakları.
+- **Doğrudan Otomatik Güncelleme (`v1.3.2+7`):** `CagatayKoroglu/Amoled-Player-yt-dlp` deposundan 6 saatlik otomatik kontrol, arka planda fail-closed SHA-256 doğrulamalı indirme ve tek dokunuşla **`Güncelle`** şeridi ([GUNCELLEME_REHBERI.md](GUNCELLEME_REHBERI.md)).
 
 ## Güvenlik
 Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamalar için [SECURITY.md](SECURITY.md) dosyasına bakın.
@@ -39,5 +40,5 @@ Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamal
 - **Android:** `flutter build apk --release --split-per-abi`
 - **Windows Taşınabilir:** `cd windows_tui; python build_portable.py` (çıktı: `dist_portable\YTM_Terminal.exe` + `SHA256SUMS.txt`)
 - **Testler & Analiz:**
-  - Flutter: `flutter analyze` ve `flutter test` (`track_test.dart`, `stream_proxy_test.dart`, `google_sync_test.dart`, `update_service_test.dart`, `app_test.dart`)
-  - Windows: `cd windows_tui; python -m unittest test_backend.py -v`
+  - Flutter: `flutter analyze` ve `flutter test` (**81** birim & widget testi: `track_test.dart`, `stream_proxy_test.dart`, `google_sync_test.dart`, `update_service_test.dart`, `app_test.dart`)
+  - Windows: `cd windows_tui; python -m unittest test_backend.py -v` (**25** birim testi)

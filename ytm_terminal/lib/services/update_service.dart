@@ -48,7 +48,20 @@ class _DigestSink implements Sink<Digest> {
 /// Checks GitHub Releases for newer APKs, verifies download integrity, and
 /// triggers Android in-app installation.
 class UpdateService {
-  static const String appVersion = '1.3.1';
+  static const String appVersion = '1.3.2';
+  static const int appBuildNumber = 7;
+  static const String appVersionFull = '$appVersion+$appBuildNumber';
+  static const String defaultGithubRepo =
+      'CagatayKoroglu/Amoled-Player-yt-dlp';
+  static const String prefGithubRepo = 'github_update_repo';
+  static const String prefAutoUpdateCheck = 'auto_update_check';
+  static const String prefAutoUpdateDownload = 'auto_update_download';
+  static const String prefLastUpdateCheckMs = 'last_update_check_ms';
+  static const String prefDownloadedApkPath = 'downloaded_update_apk_path';
+  static const String prefDownloadedApkVersion =
+      'downloaded_update_apk_version';
+  static const String prefDownloadedApkSha256 = 'downloaded_update_apk_sha256';
+  static const Duration autoCheckInterval = Duration(hours: 6);
   static const MethodChannel _channel = MethodChannel('com.ytmterminal/updater');
   static const int _maxRedirects = 5;
   static const int maxApkBytes = 250 * 1024 * 1024; // 250 MB
@@ -77,6 +90,177 @@ class UpdateService {
        _tempDirProvider = tempDirProvider,
        _abiProvider = abiProvider,
        _apkInstaller = apkInstaller;
+
+  /// Returns [savedRepo] trimmed when non-empty, otherwise [defaultGithubRepo].
+  static String resolveGithubRepo(String? savedRepo) {
+    final trimmed = (savedRepo ?? '').trim();
+    return trimmed.isEmpty ? defaultGithubRepo : trimmed;
+  }
+
+  /// Parses a string-stored boolean preference with a safe [defaultValue].
+  static bool parseBoolPref(String? raw, {bool defaultValue = true}) {
+    final cleaned = (raw ?? '').trim().toLowerCase();
+    if (cleaned.isEmpty) return defaultValue;
+    switch (cleaned) {
+      case 'true':
+      case '1':
+      case 'yes':
+      case 'on':
+        return true;
+      case 'false':
+      case '0':
+      case 'no':
+      case 'off':
+        return false;
+      default:
+        return defaultValue;
+    }
+  }
+
+  /// Returns `true` when an automatic background update check should run now.
+  ///
+  /// Checks are throttled to once per [interval] (default: 6 hours).
+  static bool shouldAutoCheck({
+    required bool enabled,
+    String? lastCheckMsRaw,
+    DateTime? now,
+    Duration interval = autoCheckInterval,
+  }) {
+    if (!enabled) return false;
+    final raw = (lastCheckMsRaw ?? '').trim();
+    if (raw.isEmpty) return true;
+    final lastMs = int.tryParse(raw);
+    if (lastMs == null || lastMs <= 0) return true;
+    final currentMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    if (currentMs < lastMs) return true;
+    return (currentMs - lastMs) >= interval.inMilliseconds;
+  }
+
+  /// Returns `true` when [info] carries a valid 64-hex SHA-256 checksum.
+  static bool hasValidSha256(UpdateInfo? info) {
+    if (info == null) return false;
+    return extractSha256FromDigest(info.expectedSha256) != null;
+  }
+
+  /// Downloads a SHA-256-verified release APK into `<temp/cacheDir>/updates/`
+  /// and removes older staged APKs. Fails closed with [StateError] when
+  /// [info] does not contain a valid SHA-256 checksum.
+  Future<String> downloadVerifiedUpdate(
+    UpdateInfo info, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final url = (info.downloadUrl ?? '').trim();
+    if (!info.hasUpdate || url.isEmpty) {
+      throw StateError('No downloadable update asset available.');
+    }
+    final expectedSha = extractSha256FromDigest(info.expectedSha256);
+    if (expectedSha == null) {
+      throw StateError(
+        'SHA-256 checksum is required for automatic verified update downloads.',
+      );
+    }
+    final filePath = await downloadApk(
+      url,
+      onProgress: onProgress,
+      expectedSha256: expectedSha,
+      fileName: info.assetName,
+      allowUnverified: false,
+    );
+    await cleanupOldUpdates(keepFilePath: filePath);
+    return filePath;
+  }
+
+  /// Validates that a previously downloaded APK in the `updates/` staging
+  /// directory still exists, matches [latestInfo]'s version, has valid PK/ZIP
+  /// magic bytes, and passes streaming SHA-256 verification.
+  ///
+  /// Returns the verified local file path, or `null` if missing/stale/invalid.
+  Future<String?> getVerifiedCachedApkPath({
+    required String? filePath,
+    required String? cachedVersion,
+    required String? cachedSha256,
+    required UpdateInfo latestInfo,
+  }) async {
+    if (!latestInfo.hasUpdate) return null;
+    final path = (filePath ?? '').trim();
+    final version = (cachedVersion ?? '').trim();
+    final storedSha = extractSha256FromDigest(cachedSha256);
+    final expectedSha = extractSha256FromDigest(latestInfo.expectedSha256);
+    if (path.isEmpty ||
+        version.isEmpty ||
+        storedSha == null ||
+        expectedSha == null) {
+      return null;
+    }
+    if (!_constantTimeEquals(storedSha, expectedSha)) {
+      return null;
+    }
+    try {
+      if (compareVersions(version, latestInfo.latestVersion) != 0) {
+        return null;
+      }
+    } on FormatException {
+      return null;
+    }
+    if (p.basename(p.dirname(path)).toLowerCase() != 'updates') {
+      return null;
+    }
+
+    final file = File(path);
+    try {
+      if (!await file.exists()) return null;
+      final stat = await file.stat();
+      if (stat.size < 4 || stat.size > maxApkBytes) return null;
+      final header = await file.openRead(0, 2).expand((c) => c).toList();
+      if (header.length < 2 || header[0] != 0x50 || header[1] != 0x4B) {
+        return null;
+      }
+      final actualSha = await computeFileSha256(file);
+      if (!_constantTimeEquals(actualSha, expectedSha)) {
+        return null;
+      }
+      return path;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Computes the lowercase hex SHA-256 digest of [file] using streaming I/O.
+  static Future<String> computeFileSha256(File file) async {
+    final digestSink = _DigestSink();
+    final hashInput = sha256.startChunkedConversion(digestSink);
+    try {
+      await for (final chunk in file.openRead()) {
+        if (chunk.isNotEmpty) {
+          hashInput.add(chunk);
+        }
+      }
+    } finally {
+      hashInput.close();
+    }
+    return digestSink.value?.toString().toLowerCase() ?? '';
+  }
+
+  /// Deletes stale staged APKs in `<temp/cacheDir>/updates/`, preserving
+  /// [keepFilePath] when provided.
+  Future<void> cleanupOldUpdates({String? keepFilePath}) async {
+    try {
+      final tempDir = _tempDirProvider != null
+          ? await _tempDirProvider()
+          : await getTemporaryDirectory();
+      final updatesDir = Directory(p.join(tempDir.path, 'updates'));
+      if (!await updatesDir.exists()) return;
+      final normalizedKeep = keepFilePath != null && keepFilePath.isNotEmpty
+          ? p.normalize(p.absolute(keepFilePath)).toLowerCase()
+          : null;
+      await for (final entity in updatesDir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final normalized = p.normalize(p.absolute(entity.path)).toLowerCase();
+        if (normalizedKeep != null && normalized == normalizedKeep) continue;
+        await _deleteQuietly(entity);
+      }
+    } catch (_) {}
+  }
 
   /// Returns the device's primary Android ABI (e.g. `arm64-v8a`, `armeabi-v7a`,
   /// `x86_64`), falling back safely to `arm64-v8a` on non-Android platforms or

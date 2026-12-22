@@ -605,5 +605,277 @@ void main() {
         extractor.dispose();
       }
     });
+
+    test('remembers last winning VISIONOS/ANDROID_VR client and tries it first on next track',
+        () async {
+      final attemptOrder = <String>[];
+      var callNum = 0;
+
+      final mockClient = MockClient((request) async {
+        final urlStr = request.url.toString();
+        if (urlStr.contains('sw.js_data')) {
+          return http.Response(
+            ")]}'\n[[null,null,[\"Cgs2bld3amF3eE11OCj4xO_YBjIKCgJUUhIEGgAg\"]]]",
+            200,
+          );
+        }
+        if (urlStr.contains('/youtubei/v1/player')) {
+          callNum++;
+          final ver = request.headers['X-YouTube-Client-Version'] ?? '';
+          attemptOrder.add(ver);
+          // First track: only ANDROID_VR 1.65.10 succeeds.
+          if (ver != '1.65.10') {
+            return http.Response(
+              jsonEncode(<String, Object>{
+                'playabilityStatus': <String, Object>{
+                  'status': 'LOGIN_REQUIRED',
+                },
+              }),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode(<String, Object>{
+              'playabilityStatus': <String, Object>{'status': 'OK'},
+              'streamingData': <String, Object>{
+                'adaptiveFormats': <Map<String, Object>>[
+                  <String, Object>{
+                    'itag': 140,
+                    'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+                    'bitrate': 128000,
+                    'contentLength': '3200000',
+                    'url': 'https://vr.googlevideo.com/videoplayback?itag=140&c=ANDROID_VR',
+                  },
+                ],
+              },
+            }),
+            200,
+          );
+        }
+        if (urlStr.contains('googlevideo.com/videoplayback')) {
+          return http.Response('ftypdash01234567', 206);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final extractor = InnerTubePlayerExtractor(httpClient: mockClient);
+      try {
+        final s1 = await extractor.extractStreams('trackOne1', lowDataMode: false);
+        expect(s1, isNotEmpty);
+        expect(extractor.debugLastWinningClient, 'ANDROID_VR/1.65.10');
+        expect(attemptOrder, ['1.02', '0.1', '1.65.10']);
+
+        attemptOrder.clear();
+        callNum = 0;
+        final s2 = await extractor.extractStreams('trackTwo2', lowDataMode: false);
+        expect(s2, isNotEmpty);
+        expect(callNum, 1);
+        expect(attemptOrder, ['1.65.10']);
+      } finally {
+        extractor.dispose();
+      }
+    });
+
+    test('parallel 2-offset probe short-circuits immediately when second offset fails',
+        () async {
+      final mockClient = MockClient((request) async {
+        final urlStr = request.url.toString();
+        if (urlStr.contains('sw.js_data')) {
+          return http.Response(
+            ")]}'\n[[null,null,[\"Cgs2bld3amF3eE11OCj4xO_YBjIKCgJUUhIEGgAg\"]]]",
+            200,
+          );
+        }
+        if (urlStr.contains('/youtubei/v1/player')) {
+          return http.Response(
+            jsonEncode(<String, Object>{
+              'playabilityStatus': <String, Object>{'status': 'OK'},
+              'streamingData': <String, Object>{
+                'adaptiveFormats': <Map<String, Object>>[
+                  <String, Object>{
+                    'itag': 140,
+                    'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+                    'bitrate': 128000,
+                    'contentLength': '3200000',
+                    'url': 'https://slow.googlevideo.com/videoplayback?itag=140&c=VISIONOS',
+                  },
+                ],
+              },
+            }),
+            200,
+          );
+        }
+        if (urlStr.contains('googlevideo.com/videoplayback')) {
+          final range = request.headers[HttpHeaders.rangeHeader];
+          if (range == 'bytes=0-15') {
+            await Future<void>.delayed(const Duration(milliseconds: 500));
+            return http.Response('ftypdash01234567', 206);
+          }
+          if (range == 'bytes=524288-524303') {
+            return http.Response('Forbidden', 403);
+          }
+        }
+        return http.Response('not found', 404);
+      });
+
+      final extractor = InnerTubePlayerExtractor(httpClient: mockClient);
+      try {
+        final sw = Stopwatch()..start();
+        final sources = await extractor.extractStreams('shortCirc1', lowDataMode: false);
+        sw.stop();
+        expect(sources, isEmpty);
+        // Would take >= 3000ms (6 clients * 500ms) if probes waited serially.
+        expect(sw.elapsedMilliseconds, lessThan(2000));
+      } finally {
+        extractor.dispose();
+      }
+    });
+
+    test('coalesces concurrent fetchVisitorData calls and caches for TTL',
+        () async {
+      var visitorCalls = 0;
+      final mockClient = MockClient((request) async {
+        if (request.url.toString().contains('sw.js_data')) {
+          visitorCalls++;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          return http.Response(
+            ")]}'\n[[null,null,[\"Cgs2bld3amF3eE11OCj4xO_YBjIKCgJUUhIEGgAg\"]]]",
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final extractor = InnerTubePlayerExtractor(httpClient: mockClient);
+      try {
+        final results = await Future.wait([
+          extractor.fetchVisitorData(),
+          extractor.fetchVisitorData(),
+          extractor.fetchVisitorData(),
+        ]);
+        expect(visitorCalls, 1);
+        expect(results.toSet(), {'Cgs2bld3amF3eE11OCj4xO_YBjIKCgJUUhIEGgAg'});
+
+        // Cached hit does not call network again.
+        final cached = await extractor.fetchVisitorData();
+        expect(cached, 'Cgs2bld3amF3eE11OCj4xO_YBjIKCgJUUhIEGgAg');
+        expect(visitorCalls, 1);
+      } finally {
+        extractor.dispose();
+      }
+    });
+  });
+
+  group('LocalStreamProxy chunk cache & StreamService coalescing', () {
+    test('prefetchFirstChunk serves chunk 0 from RAM without duplicate upstream fetch and enforces 2 MB cap',
+        () async {
+      const chunk = LocalStreamProxy.chunkSizeBytes;
+      final data = List<int>.generate(chunk, (i) => i % 251);
+      var upstreamHits = 0;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        upstreamHits++;
+        req.response.statusCode = HttpStatus.partialContent;
+        req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/mp4');
+        req.response.contentLength = data.length;
+        req.response.add(data);
+        await req.response.close();
+      });
+
+      final proxy = LocalStreamProxy((videoId,
+          {required lowDataMode, bool forceRefresh = false}) async {
+        return ProxyStreamSource(
+          url: Uri.parse('http://127.0.0.1:${server.port}/videoplayback?c=VISIONOS&id=$videoId'),
+          totalBytes: data.length,
+          mimeType: 'audio/mp4',
+        );
+      }, allowInsecureLoopbackUpstream: true);
+
+      final client = HttpClient();
+      try {
+        await proxy.prefetchFirstChunk('cache123');
+        expect(upstreamHits, 1);
+        expect(proxy.debugCachedChunkBytes, chunk);
+
+        final uri = await proxy.uriFor('cache123');
+        final req = await client.getUrl(uri);
+        final resp = await req.close();
+        final body = await resp.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+
+        expect(resp.statusCode, HttpStatus.ok);
+        expect(body, data);
+        expect(upstreamHits, 1); // Served straight from RAM cache!
+
+        // Prefetch 5 distinct 512 KB chunks (2.5 MB total) -> cap stays <= 2 MB.
+        for (var i = 0; i < 5; i++) {
+          await proxy.prefetchFirstChunk('captest$i');
+        }
+        expect(proxy.debugCachedChunkBytes, lessThanOrEqualTo(LocalStreamProxy.maxChunkCacheBytes));
+        expect(proxy.debugCachedChunkCount, 4);
+
+        // invalidateVideo evicts only that video's cached chunk.
+        proxy.invalidateVideo('captest4');
+        expect(proxy.debugCachedChunkCount, 3);
+      } finally {
+        client.close(force: true);
+        await proxy.close();
+        await server.close(force: true);
+      }
+    });
+
+    test('StreamService coalesces concurrent resolveAudioSources calls for same videoId',
+        () async {
+      var playerCalls = 0;
+      final mockClient = MockClient((request) async {
+        final urlStr = request.url.toString();
+        if (urlStr.contains('sw.js_data')) {
+          return http.Response(
+            ")]}'\n[[null,null,[\"Cgs2bld3amF3eE11OCj4xO_YBjIKCgJUUhIEGgAg\"]]]",
+            200,
+          );
+        }
+        if (urlStr.contains('/youtubei/v1/player')) {
+          playerCalls++;
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+          return http.Response(
+            jsonEncode(<String, Object>{
+              'playabilityStatus': <String, Object>{'status': 'OK'},
+              'streamingData': <String, Object>{
+                'adaptiveFormats': <Map<String, Object>>[
+                  <String, Object>{
+                    'itag': 140,
+                    'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+                    'bitrate': 128000,
+                    'contentLength': '3200000',
+                    'url': 'https://rr1.googlevideo.com/videoplayback?itag=140&c=VISIONOS',
+                  },
+                ],
+              },
+            }),
+            200,
+          );
+        }
+        if (urlStr.contains('googlevideo.com/videoplayback')) {
+          return http.Response('ftypdash01234567', 206);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final service = StreamService(
+        innerTube: InnerTubePlayerExtractor(httpClient: mockClient),
+      );
+      try {
+        final results = await Future.wait([
+          service.resolveAudioSources('coalesce1'),
+          service.resolveAudioSources('coalesce1'),
+          service.resolveAudioSources('coalesce1'),
+        ]);
+        expect(playerCalls, 1);
+        expect(results[0].first.url, results[1].first.url);
+        expect(results[1].first.url, results[2].first.url);
+      } finally {
+        service.dispose();
+      }
+    });
   });
 }

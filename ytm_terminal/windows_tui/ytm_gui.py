@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import threading
 from pathlib import Path
@@ -11,6 +12,7 @@ from PyQt5.QtCore import QObject, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -35,20 +37,29 @@ from PyQt5.QtWidgets import (
 
 from ytm_backend import (
     APP_VERSION,
+    DEFAULT_GITHUB_REPO,
     DISCOVER_GENRES,
+    PREF_AUTO_UPDATE_DOWNLOAD,
+    PREF_AUTO_UPDATE_ENABLED,
+    PREF_GITHUB_UPDATE_REPO,
     AudioPlayerProcess,
     LanSyncServer,
     LocalStore,
     Track,
     YtmBackend,
+    apply_staged_windows_update,
     check_latest_github_release,
     connect_google_sync,
     disconnect_google_sync,
     download_and_apply_windows_update,
+    download_and_verify_windows_update,
+    get_effective_update_repo,
     get_github_token,
     get_google_sync_status,
     get_local_lan_ip,
     has_github_token,
+    record_update_check,
+    should_auto_check_update,
     sync_with_github_gist,
     sync_with_google,
 )
@@ -423,6 +434,10 @@ class YtmDesktopApp(QMainWindow):
     artist_detail_loaded = pyqtSignal(dict)
     artist_follow_done = pyqtSignal()
     sync_received = pyqtSignal()
+    auto_update_found = pyqtSignal(dict)
+    auto_update_progress = pyqtSignal(int, str)
+    auto_update_ready = pyqtSignal(str, object, object, str)
+    auto_update_error = pyqtSignal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -463,6 +478,11 @@ class YtmDesktopApp(QMainWindow):
         self._buffering: bool = False
         self._play_generation: int = 0
         self._similar_fetching: bool = False
+        self._pending_update_info: dict | None = None
+        self._staged_update: tuple[str, Path, Path, str] | None = None
+        self._update_downloading: bool = False
+        self._update_applying: bool = False
+        self._update_dismissed_tag: str | None = None
 
         self.sync_server = LanSyncServer(
             store=self.store,
@@ -477,6 +497,7 @@ class YtmDesktopApp(QMainWindow):
         self._timer.start(500)
 
         self._load_discover_feed("Tümü")
+        QTimer.singleShot(1500, self._maybe_auto_check_update)
 
     @property
     def current_track(self) -> Track | None:
@@ -514,6 +535,33 @@ class YtmDesktopApp(QMainWindow):
         top.addWidget(self.btn_sync)
         top.addWidget(self.btn_update)
         main.addLayout(top)
+
+        # Non-blocking AMOLED auto-update banner (hidden until verified update exists)
+        self.update_bar = QFrame()
+        self.update_bar.setStyleSheet(
+            "QFrame { background-color: #05120A; border: 1px solid #00FF66; border-radius: 8px; }"
+        )
+        ub_lay = QHBoxLayout(self.update_bar)
+        ub_lay.setContentsMargins(10, 6, 8, 6)
+        ub_lay.setSpacing(6)
+        self.lbl_update_bar = QLabel("")
+        self.lbl_update_bar.setTextFormat(Qt.PlainText)
+        self.lbl_update_bar.setStyleSheet(
+            "border: none; color: #00FF66; font-family: Consolas; font-weight: bold; font-size: 11.5px;"
+        )
+        self.lbl_update_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.btn_update_bar_action = QPushButton("İndir & Güncelle")
+        self.btn_update_bar_action.setProperty("active", "true")
+        self.btn_update_bar_action.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+        self.btn_update_bar_action.clicked.connect(self._on_update_bar_action)
+        self.btn_update_bar_later = QPushButton("Sonra")
+        self.btn_update_bar_later.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        self.btn_update_bar_later.clicked.connect(self._dismiss_update_bar)
+        ub_lay.addWidget(self.lbl_update_bar, 1)
+        ub_lay.addWidget(self.btn_update_bar_action)
+        ub_lay.addWidget(self.btn_update_bar_later)
+        self.update_bar.hide()
+        main.addWidget(self.update_bar)
 
         # Navigation Tabs
         nav = QHBoxLayout()
@@ -880,6 +928,10 @@ class YtmDesktopApp(QMainWindow):
         self.artist_detail_loaded.connect(self._on_artist_detail_loaded)
         self.artist_follow_done.connect(self._refresh_artists_ui)
         self.sync_received.connect(self._on_sync_received)
+        self.auto_update_found.connect(self._on_auto_update_found)
+        self.auto_update_progress.connect(self._on_auto_update_progress)
+        self.auto_update_ready.connect(self._on_auto_update_ready)
+        self.auto_update_error.connect(self._on_auto_update_error)
 
     def _switch_tab(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
@@ -1547,6 +1599,15 @@ class YtmDesktopApp(QMainWindow):
         self.lbl_title.setText(track.title)
         self.lbl_artist.setText(track.artist)
         self.btn_play.setText("||")
+        self._prefetch_next_track()
+
+    def _prefetch_next_track(self) -> None:
+        next_idx = self.current_index + 1
+        if 0 <= next_idx < len(self.queue):
+            next_track = self.queue[next_idx]
+            self.backend.prefetch_audio_url(
+                next_track.video_id, low_data=self.low_data
+            )
 
     def _on_playback_error(self, err: str, gen: int) -> None:
         if gen != self._play_generation:
@@ -1564,8 +1625,11 @@ class YtmDesktopApp(QMainWindow):
             if t.video_id not in existing and not self.store.is_track_blocked(t)
         ][:10]
         if added:
+            was_at_end = self.current_index + 1 >= len(self.queue)
             self.queue.extend(added)
             self._render_queue()
+            if was_at_end and self.player.is_playing:
+                self._prefetch_next_track()
 
     def _toggle_play(self) -> None:
         if not self.current_track or self._buffering:
@@ -1994,34 +2058,225 @@ class YtmDesktopApp(QMainWindow):
         finally:
             self.sync_server.stop_lan_server()
 
+    def _cleanup_staged_update(self) -> None:
+        if self._staged_update is not None and not self._update_applying:
+            _, stage_dir, _, _ = self._staged_update
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            self._staged_update = None
+
+    def _maybe_auto_check_update(self) -> None:
+        if not should_auto_check_update(self.store):
+            return
+        repo = get_effective_update_repo(self.store)
+        record_update_check(self.store)
+
+        def worker() -> None:
+            try:
+                info = check_latest_github_release(repo)
+            except Exception:
+                return
+            if (
+                info.get("has_update")
+                and info.get("download_url")
+                and info.get("sha256")
+            ):
+                self.auto_update_found.emit(info)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_auto_update_found(self, info: dict) -> None:
+        tag = str(info.get("tag_name") or info.get("latest_version") or "")
+        latest = str(info.get("latest_version") or tag.lstrip("vV"))
+        if not info.get("has_update") or not info.get("download_url") or not info.get("sha256"):
+            return
+        self._pending_update_info = info
+        if self._update_dismissed_tag and self._update_dismissed_tag == tag:
+            return
+        if self._staged_update is not None and self._staged_update[0] == latest:
+            self.lbl_update_bar.setText(f"Yeni sürüm hazır: v{latest} (doğrulandı)")
+            self.btn_update_bar_action.setText("Yeniden Başlat & Güncelle")
+            self.btn_update_bar_action.setEnabled(True)
+            self.update_bar.show()
+            return
+        self.lbl_update_bar.setText(f"Yeni sürüm hazır: v{latest}")
+        self.btn_update_bar_action.setText("İndir & Güncelle")
+        self.btn_update_bar_action.setEnabled(True)
+        self.update_bar.show()
+        self.btn_update.setText(f"● v{latest}")
+
+        auto_dl = self.store.get_bool_pref(PREF_AUTO_UPDATE_DOWNLOAD, default=True)
+        if auto_dl and getattr(sys, "frozen", False) and not self._update_downloading:
+            self._start_background_update_download(info, apply_when_ready=False)
+
+    def _start_background_update_download(
+        self, info: dict, *, apply_when_ready: bool = False
+    ) -> None:
+        dl_url = info.get("download_url")
+        expected_sha = info.get("sha256")
+        latest = str(info.get("latest_version") or "")
+        if not dl_url or not expected_sha or self._update_downloading:
+            return
+        self._update_downloading = True
+        self.btn_update_bar_action.setEnabled(False)
+        self.btn_update_bar_action.setText("İndiriliyor...")
+        self.lbl_update_bar.setText(f"v{latest} indiriliyor (%0) — SHA-256")
+        self.update_bar.show()
+
+        def worker() -> None:
+            try:
+                stage_dir, tmp_exe, norm_sha = download_and_verify_windows_update(
+                    dl_url,
+                    progress_cb=lambda p: self.auto_update_progress.emit(
+                        int(p * 100), latest
+                    ),
+                    expected_sha256=expected_sha,
+                )
+                self.auto_update_ready.emit(latest, stage_dir, tmp_exe, norm_sha or "")
+            except Exception as exc:
+                self.auto_update_error.emit(str(exc))
+
+        self._apply_after_download = apply_when_ready
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_auto_update_progress(self, pct: int, latest: str) -> None:
+        self.lbl_update_bar.setText(f"v{latest} indiriliyor (%{pct}) — SHA-256")
+
+    def _on_auto_update_ready(
+        self, latest: str, stage_dir, tmp_exe, norm_sha: str
+    ) -> None:
+        self._update_downloading = False
+        self._cleanup_staged_update()
+        self._staged_update = (latest, Path(stage_dir), Path(tmp_exe), norm_sha)
+        self.lbl_update_bar.setText(f"Yeni sürüm hazır: v{latest} (SHA-256 doğrulandı)")
+        self.btn_update_bar_action.setText("Yeniden Başlat & Güncelle")
+        self.btn_update_bar_action.setEnabled(True)
+        self.update_bar.show()
+        self.btn_update.setText(f"● v{latest}")
+        if getattr(self, "_apply_after_download", False):
+            self._apply_after_download = False
+            self._apply_staged_update_and_close()
+
+    def _on_auto_update_error(self, err: str) -> None:
+        self._update_downloading = False
+        self._apply_after_download = False
+        self.lbl_update_bar.setText(f"Güncelleme hatası: {err}")
+        self.btn_update_bar_action.setText("İndir & Güncelle")
+        self.btn_update_bar_action.setEnabled(bool(self._pending_update_info))
+
+    def _apply_staged_update_and_close(self) -> None:
+        if self._staged_update is None:
+            return
+        _, stage_dir, tmp_exe, norm_sha = self._staged_update
+        try:
+            apply_staged_windows_update(
+                stage_dir,
+                tmp_exe,
+                expected_sha256=norm_sha,
+            )
+            self._update_applying = True
+            self.close()
+        except Exception as exc:
+            _show_plain_warning(self, "Güncelleme Hatası", str(exc))
+
+    def _on_update_bar_action(self) -> None:
+        if self._staged_update is not None:
+            self._apply_staged_update_and_close()
+            return
+        info = self._pending_update_info
+        if not info:
+            self._show_update_dialog()
+            return
+        if not getattr(sys, "frozen", False):
+            self._show_update_dialog()
+            return
+        self._start_background_update_download(info, apply_when_ready=True)
+
+    def _dismiss_update_bar(self) -> None:
+        if self._pending_update_info:
+            self._update_dismissed_tag = str(
+                self._pending_update_info.get("tag_name")
+                or self._pending_update_info.get("latest_version")
+                or ""
+            )
+        self.update_bar.hide()
+
     def _show_update_dialog(self) -> None:
-        saved_repo = self.store.get_pref("github_update_repo") or ""
+        effective_repo = get_effective_update_repo(self.store)
         dlg = QDialog(self)
         dlg.setWindowTitle("Uygulama Güncellemesi")
-        dlg.setMinimumWidth(420)
+        dlg.setMinimumWidth(440)
         lay = QVBoxLayout(dlg)
         lay.setSpacing(8)
 
         lbl_ver = QLabel(f"Mevcut Sürüm: v{APP_VERSION}")
+        lbl_ver.setTextFormat(Qt.PlainText)
         lbl_ver.setStyleSheet(
             "font-family: Consolas; color: #00FF66; font-weight: bold; font-size: 12px;"
         )
         lay.addWidget(lbl_ver)
 
-        lbl_repo = QLabel("GitHub Deposu (sahip/depo):")
-        lbl_repo.setStyleSheet("color: #78828A; font-size: 11.5px;")
-        lay.addWidget(lbl_repo)
+        lbl_active_repo = QLabel(f"GitHub Kaynağı: {effective_repo}")
+        lbl_active_repo.setTextFormat(Qt.PlainText)
+        lbl_active_repo.setStyleSheet("color: #78828A; font-size: 11px;")
+        lay.addWidget(lbl_active_repo)
 
-        repo_row = QHBoxLayout()
-        repo_input = QLineEdit(saved_repo)
-        repo_input.setPlaceholderText("kullanici/ytm-terminal")
-        btn_check = QPushButton("Kontrol Et")
+        chk_auto = QCheckBox("Otomatik güncelleme kontrolü (6 saatte bir)")
+        chk_auto.setChecked(
+            self.store.get_bool_pref(PREF_AUTO_UPDATE_ENABLED, default=True)
+        )
+        chk_auto.setStyleSheet("color: #ECEFF1; font-size: 11.5px;")
+        chk_auto.toggled.connect(
+            lambda v: self.store.set_bool_pref(PREF_AUTO_UPDATE_ENABLED, bool(v))
+        )
+        lay.addWidget(chk_auto)
+
+        chk_auto_dl = QCheckBox("Otomatik İndir & Hazırla (SHA-256 doğrulamalı)")
+        chk_auto_dl.setChecked(
+            self.store.get_bool_pref(PREF_AUTO_UPDATE_DOWNLOAD, default=True)
+        )
+        chk_auto_dl.setStyleSheet("color: #ECEFF1; font-size: 11.5px;")
+        chk_auto_dl.toggled.connect(
+            lambda v: self.store.set_bool_pref(PREF_AUTO_UPDATE_DOWNLOAD, bool(v))
+        )
+        lay.addWidget(chk_auto_dl)
+
+        # Collapsible Advanced repo override section
+        btn_adv = QPushButton("▸ Gelişmiş (Depo Ayarı)")
+        btn_adv.setStyleSheet(
+            "text-align: left; color: #78828A; font-size: 11px; padding: 4px 8px;"
+        )
+        lay.addWidget(btn_adv)
+
+        adv_box = QWidget()
+        adv_lay = QHBoxLayout(adv_box)
+        adv_lay.setContentsMargins(0, 0, 0, 0)
+        adv_lay.setSpacing(6)
+        repo_input = QLineEdit(effective_repo)
+        repo_input.setPlaceholderText(DEFAULT_GITHUB_REPO)
+        btn_reset_repo = QPushButton("Varsayılan")
+        btn_reset_repo.clicked.connect(lambda: repo_input.setText(DEFAULT_GITHUB_REPO))
+        adv_lay.addWidget(repo_input, 1)
+        adv_lay.addWidget(btn_reset_repo)
+        adv_box.hide()
+        lay.addWidget(adv_box)
+
+        def toggle_adv() -> None:
+            show = adv_box.isHidden()
+            adv_box.setVisible(show)
+            btn_adv.setText(
+                "▾ Gelişmiş (Depo Ayarı)" if show else "▸ Gelişmiş (Depo Ayarı)"
+            )
+
+        btn_adv.clicked.connect(toggle_adv)
+
+        top_action_row = QHBoxLayout()
+        btn_check = QPushButton("Şimdi Kontrol Et")
         btn_check.setProperty("active", "true")
-        repo_row.addWidget(repo_input, 1)
-        repo_row.addWidget(btn_check)
-        lay.addLayout(repo_row)
+        top_action_row.addWidget(btn_check)
+        top_action_row.addStretch()
+        lay.addLayout(top_action_row)
 
-        lbl_status = QLabel("Depo adını girip güncellemeleri kontrol edin.")
+        lbl_status = QLabel("Güncellemeleri kontrol etmek için butona tıklayın.")
         lbl_status.setTextFormat(Qt.PlainText)
         lbl_status.setWordWrap(True)
         lbl_status.setStyleSheet("color: #ECEFF1; font-size: 12px;")
@@ -2048,53 +2303,60 @@ class YtmDesktopApp(QMainWindow):
         btn_row.addWidget(btn_close)
         lay.addLayout(btn_row)
 
-        guide_box = QFrame()
-        guide_box.setStyleSheet(
-            "QFrame { background-color: #05080A; border: 1px solid #1E2830; border-radius: 6px; }"
-        )
-        guide_lay = QVBoxLayout(guide_box)
-        guide_lay.setContentsMargins(10, 8, 10, 8)
-        guide_lay.setSpacing(4)
-
-        guide_title = QLabel("Nasıl Çalışır?")
-        guide_title.setStyleSheet(
-            "border: none; font-family: Consolas; color: #00FF66; font-weight: bold; font-size: 11px;"
-        )
-        guide_lay.addWidget(guide_title)
-
-        guide_body = QLabel(
-            "<span style='color:#ECEFF1; font-weight:bold;'>1. GitHub Deposu:</span> "
-            "Kendi GitHub deponuzu <code>kullanici/depo</code> biçiminde girin (bir kez girmeniz yeterlidir, kaydedilir).<br>"
-            "<span style='color:#ECEFF1; font-weight:bold;'>2. Yeni Sürüm Yayınlama:</span> "
-            "Releases altına mevcut sürümden (<code>v1.0.0</code>) daha büyük bir etiketle (örn. <code>v1.0.1</code>) "
-            "<code>YTM_Terminal.exe</code> dosyasını yükleyin.<br>"
-            "<span style='color:#ECEFF1; font-weight:bold;'>3. Tek Tıkla Güncelleme:</span> "
-            "Kontrol Et &rarr; İndir ve Güncelle tıklandığında uygulama kapanıp <code>.exe</code> otomatik değiştirilir "
-            "ve <code>data/</code> verileriniz korunarak yeniden başlar."
-        )
-        guide_body.setWordWrap(True)
-        guide_body.setTextFormat(Qt.RichText)
-        guide_body.setStyleSheet("border: none; color: #78828A; font-size: 11px;")
-        guide_lay.addWidget(guide_body)
-        lay.addWidget(guide_box)
-
         signals = _UpdateDialogSignals(dlg)
-        state: dict[str, str | None] = {"download_url": None, "sha256": None}
+        state: dict[str, str | None] = {
+            "download_url": None,
+            "sha256": None,
+            "latest": None,
+        }
+
+        if self._pending_update_info:
+            info0 = self._pending_update_info
+            notes_box.setPlainText(
+                info0.get("release_notes") or "Sürüm notu belirtilmemiş."
+            )
+            state["download_url"] = info0.get("download_url")
+            state["sha256"] = info0.get("sha256")
+            state["latest"] = str(info0.get("latest_version") or "")
+            if self._staged_update is not None and self._staged_update[0] == state["latest"]:
+                lbl_status.setText(
+                    f"✓ v{state['latest']} indirildi ve SHA-256 doğrulandı. Kuruluma hazır!"
+                )
+                btn_apply.setText("Yeniden Başlat & Güncelle")
+                btn_apply.setEnabled(True)
+            elif state["download_url"] and state["sha256"]:
+                lbl_status.setText(
+                    f"✓ Yeni sürüm bulundu: v{state['latest']} (SHA-256 doğrulamalı, indirmeye hazır)"
+                )
+                btn_apply.setEnabled(True)
 
         def on_check_done(info: dict) -> None:
             btn_check.setEnabled(True)
-            latest = info.get("latest_version") or ""
+            latest = str(info.get("latest_version") or "")
             notes = info.get("release_notes") or "Sürüm notu belirtilmemiş."
             notes_box.setPlainText(notes)
             dl_url = info.get("download_url")
             sha256 = info.get("sha256")
             state["download_url"] = dl_url
             state["sha256"] = sha256
+            state["latest"] = latest
             if info.get("has_update"):
+                lbl_active_repo.setText(
+                    f"GitHub Kaynağı: {get_effective_update_repo(self.store)}"
+                )
+                record_update_check(self.store)
                 if dl_url and sha256:
-                    lbl_status.setText(
-                        f"✓ Yeni sürüm bulundu: v{latest} (SHA-256 doğrulamalı, indirmeye hazır)"
-                    )
+                    self._pending_update_info = info
+                    if self._staged_update is not None and self._staged_update[0] == latest:
+                        lbl_status.setText(
+                            f"✓ v{latest} indirildi ve SHA-256 doğrulandı. Kuruluma hazır!"
+                        )
+                        btn_apply.setText("Yeniden Başlat & Güncelle")
+                    else:
+                        lbl_status.setText(
+                            f"✓ Yeni sürüm bulundu: v{latest} (SHA-256 doğrulamalı, indirmeye hazır)"
+                        )
+                        btn_apply.setText("İndir ve Güncelle")
                     btn_apply.setEnabled(True)
                 elif dl_url and not sha256:
                     lbl_status.setText(
@@ -2119,6 +2381,7 @@ class YtmDesktopApp(QMainWindow):
             progress_bar.setValue(pct)
 
         def on_download_done() -> None:
+            self._update_applying = True
             lbl_status.setText("✓ Güncelleme indirildi. Uygulama yeniden başlatılıyor...")
             dlg.accept()
             self.close()
@@ -2136,18 +2399,18 @@ class YtmDesktopApp(QMainWindow):
         signals.download_error.connect(on_download_error)
 
         def do_check() -> None:
-            repo = repo_input.text().strip()
-            if not repo:
-                lbl_status.setText("Lütfen GitHub deposunu girin (örn: kullanici/depo).")
-                return
-            self.store.set_pref("github_update_repo", repo)
+            raw_repo = repo_input.text().strip() or DEFAULT_GITHUB_REPO
             btn_check.setEnabled(False)
             btn_apply.setEnabled(False)
             lbl_status.setText("GitHub kontrol ediliyor...")
 
             def worker() -> None:
                 try:
-                    info = check_latest_github_release(repo)
+                    info = check_latest_github_release(raw_repo)
+                    if raw_repo == DEFAULT_GITHUB_REPO:
+                        self.store.delete_pref(PREF_GITHUB_UPDATE_REPO)
+                    else:
+                        self.store.set_pref(PREF_GITHUB_UPDATE_REPO, raw_repo)
                     signals.check_done.emit(info)
                 except Exception as exc:
                     signals.check_error.emit(str(exc))
@@ -2155,6 +2418,21 @@ class YtmDesktopApp(QMainWindow):
             threading.Thread(target=worker, daemon=True).start()
 
         def do_apply() -> None:
+            if (
+                self._staged_update is not None
+                and self._staged_update[0] == state.get("latest")
+            ):
+                try:
+                    _, stage_dir, tmp_exe, norm_sha = self._staged_update
+                    apply_staged_windows_update(
+                        stage_dir, tmp_exe, expected_sha256=norm_sha
+                    )
+                    self._update_applying = True
+                    dlg.accept()
+                    self.close()
+                except Exception as exc:
+                    lbl_status.setText(f"Uygulama hatası: {exc}")
+                return
             dl_url = state.get("download_url")
             expected_sha = state.get("sha256")
             if not dl_url or not expected_sha:
@@ -2184,6 +2462,7 @@ class YtmDesktopApp(QMainWindow):
         dlg.exec_()
 
     def closeEvent(self, event) -> None:
+        self._cleanup_staged_update()
         self.sync_server.stop()
         self.player.stop()
         super().closeEvent(event)

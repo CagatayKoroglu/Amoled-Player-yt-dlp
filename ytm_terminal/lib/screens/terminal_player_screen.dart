@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -40,17 +42,351 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
   List<Track> _playlistTracks = [];
   String _lastSyncAddress = '';
 
+  // Automatic GitHub update state (persisted via _c.getSavedPref / savePref)
+  UpdateInfo? _detectedUpdate;
+  bool _autoUpdateCheckEnabled = true;
+  bool _autoUpdateDownloadEnabled = true;
+  bool _autoDownloadingUpdate = false;
+  double _autoDownloadProgress = 0.0;
+  String? _verifiedCachedApkPath;
+  String? _verifiedCachedApkVersion;
+  String? _verifiedCachedApkSha256;
+  String? _dismissedUpdateVersion;
+  bool _startupUpdateFlowStarted = false;
+  final Set<String> _autoDownloadAttemptedVersions = <String>{};
+
   PlayerController get _c => widget.controller;
+
+  UpdateInfo? get _effectiveUpdate {
+    final detected = _detectedUpdate;
+    if (detected != null && detected.hasUpdate) return detected;
+    final ctrlUpdate = _c.availableUpdate;
+    if (ctrlUpdate != null && ctrlUpdate.hasUpdate) return ctrlUpdate;
+    return detected ?? ctrlUpdate;
+  }
+
+  bool _isUpdateReadyToInstall(UpdateInfo? info) {
+    if (info == null || !info.hasUpdate) return false;
+    if (_verifiedCachedApkPath == null ||
+        _verifiedCachedApkVersion == null ||
+        _verifiedCachedApkSha256 == null) {
+      return false;
+    }
+    final expectedSha = UpdateService.extractSha256FromDigest(
+      info.expectedSha256,
+    );
+    if (expectedSha == null || expectedSha != _verifiedCachedApkSha256) {
+      return false;
+    }
+    try {
+      return UpdateService.compareVersions(
+            _verifiedCachedApkVersion!,
+            info.latestVersion,
+          ) ==
+          0;
+    } on FormatException {
+      return false;
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     _c.addListener(_onUpdate);
     _searchFocusNode.addListener(_onUpdate);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(_startAutoUpdateFlow());
+      }
+    });
   }
 
   void _onUpdate() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+    final ctrlUpdate = _c.availableUpdate;
+    if (_startupUpdateFlowStarted &&
+        ctrlUpdate != null &&
+        ctrlUpdate.hasUpdate &&
+        _detectedUpdate == null &&
+        _autoUpdateDownloadEnabled &&
+        UpdateService.hasValidSha256(ctrlUpdate) &&
+        !_autoDownloadingUpdate &&
+        !_autoDownloadAttemptedVersions.contains(ctrlUpdate.latestVersion)) {
+      unawaited(_maybeAutoDownloadUpdate(ctrlUpdate));
+    }
+  }
+
+  Future<void> _saveCachedApkPrefs({
+    required String path,
+    required String version,
+    required String sha256,
+  }) async {
+    final normalizedSha =
+        UpdateService.extractSha256FromDigest(sha256) ?? sha256.trim();
+    await _c.savePref(UpdateService.prefDownloadedApkPath, path);
+    await _c.savePref(UpdateService.prefDownloadedApkVersion, version);
+    await _c.savePref(UpdateService.prefDownloadedApkSha256, normalizedSha);
+    if (!mounted) return;
+    setState(() {
+      _verifiedCachedApkPath = path;
+      _verifiedCachedApkVersion = version;
+      _verifiedCachedApkSha256 = normalizedSha;
+    });
+  }
+
+  Future<void> _clearCachedApkPrefs() async {
+    await _c.savePref(UpdateService.prefDownloadedApkPath, '');
+    await _c.savePref(UpdateService.prefDownloadedApkVersion, '');
+    await _c.savePref(UpdateService.prefDownloadedApkSha256, '');
+    if (!mounted) return;
+    setState(() {
+      _verifiedCachedApkPath = null;
+      _verifiedCachedApkVersion = null;
+      _verifiedCachedApkSha256 = null;
+    });
+  }
+
+  Future<bool> _verifyCachedApkForInfo(UpdateInfo info) async {
+    final path = _verifiedCachedApkPath ??
+        await _c.getSavedPref(UpdateService.prefDownloadedApkPath);
+    final version = _verifiedCachedApkVersion ??
+        await _c.getSavedPref(UpdateService.prefDownloadedApkVersion);
+    final sha = _verifiedCachedApkSha256 ??
+        await _c.getSavedPref(UpdateService.prefDownloadedApkSha256);
+    if (path == null || path.trim().isEmpty) return false;
+
+    final verifiedPath = await _c.updateService.getVerifiedCachedApkPath(
+      filePath: path,
+      cachedVersion: version,
+      cachedSha256: sha,
+      latestInfo: info,
+    );
+    if (verifiedPath == null) {
+      await _clearCachedApkPrefs();
+      return false;
+    }
+    if (!mounted) return true;
+    setState(() {
+      _verifiedCachedApkPath = verifiedPath;
+      _verifiedCachedApkVersion = info.latestVersion;
+      _verifiedCachedApkSha256 =
+          UpdateService.extractSha256FromDigest(info.expectedSha256);
+    });
+    return true;
+  }
+
+  Future<void> _startAutoUpdateFlow() async {
+    if (_startupUpdateFlowStarted) return;
+    _startupUpdateFlowStarted = true;
+    try {
+      final savedAutoCheck =
+          await _c.getSavedPref(UpdateService.prefAutoUpdateCheck);
+      final savedAutoDownload =
+          await _c.getSavedPref(UpdateService.prefAutoUpdateDownload);
+      final savedRepo = await _c.getSavedPref(UpdateService.prefGithubRepo);
+      final lastCheckRaw =
+          await _c.getSavedPref(UpdateService.prefLastUpdateCheckMs);
+      final cachedPath =
+          await _c.getSavedPref(UpdateService.prefDownloadedApkPath);
+      final cachedVersion =
+          await _c.getSavedPref(UpdateService.prefDownloadedApkVersion);
+      final cachedSha =
+          await _c.getSavedPref(UpdateService.prefDownloadedApkSha256);
+
+      final autoCheck = UpdateService.parseBoolPref(
+        savedAutoCheck,
+        defaultValue: true,
+      );
+      final autoDownload = UpdateService.parseBoolPref(
+        savedAutoDownload,
+        defaultValue: true,
+      );
+      final repo = UpdateService.resolveGithubRepo(savedRepo);
+
+      if (!mounted) return;
+      setState(() {
+        _autoUpdateCheckEnabled = autoCheck;
+        _autoUpdateDownloadEnabled = autoDownload;
+        if (cachedPath != null && cachedPath.trim().isNotEmpty) {
+          _verifiedCachedApkPath = cachedPath.trim();
+          _verifiedCachedApkVersion = cachedVersion?.trim();
+          _verifiedCachedApkSha256 =
+              UpdateService.extractSha256FromDigest(cachedSha);
+        }
+      });
+
+      final current = _effectiveUpdate;
+      if (current != null && current.hasUpdate) {
+        final alreadyReady = await _verifyCachedApkForInfo(current);
+        if (alreadyReady && mounted) {
+          _dismissedUpdateVersion = null;
+          setState(() {});
+        }
+      }
+
+      if (UpdateService.shouldAutoCheck(
+        enabled: autoCheck,
+        lastCheckMsRaw: lastCheckRaw,
+      )) {
+        await _c.savePref(
+          UpdateService.prefLastUpdateCheckMs,
+          DateTime.now().millisecondsSinceEpoch.toString(),
+        );
+        final info = await _c.updateService.checkSilently(repo);
+        if (!mounted || info == null) return;
+        setState(() {
+          _detectedUpdate = info;
+        });
+        if (info.hasUpdate) {
+          final alreadyReady = await _verifyCachedApkForInfo(info);
+          if (!alreadyReady && mounted) {
+            await _maybeAutoDownloadUpdate(info);
+          }
+        }
+        return;
+      }
+
+      final fallback = _effectiveUpdate;
+      if (fallback != null &&
+          fallback.hasUpdate &&
+          !_isUpdateReadyToInstall(fallback)) {
+        await _maybeAutoDownloadUpdate(fallback);
+      }
+    } catch (_) {
+      // Background update checks must never interrupt startup or playback.
+    }
+  }
+
+  Future<void> _maybeAutoDownloadUpdate(UpdateInfo info) async {
+    if (!mounted) return;
+    if (!_autoUpdateDownloadEnabled || _autoDownloadingUpdate) return;
+    if (!info.hasUpdate) return;
+    final url = (info.downloadUrl ?? '').trim();
+    if (url.isEmpty || !UpdateService.hasValidSha256(info)) return;
+    if (_isUpdateReadyToInstall(info)) return;
+    if (_autoDownloadAttemptedVersions.contains(info.latestVersion)) return;
+
+    _autoDownloadAttemptedVersions.add(info.latestVersion);
+    final alreadyReady = await _verifyCachedApkForInfo(info);
+    if (alreadyReady || !mounted) return;
+
+    setState(() {
+      _autoDownloadingUpdate = true;
+      _autoDownloadProgress = 0.0;
+    });
+    try {
+      final path = await _c.updateService.downloadVerifiedUpdate(
+        info,
+        onProgress: (progress) {
+          if (!mounted) return;
+          setState(() {
+            _autoDownloadProgress = progress.clamp(0.0, 1.0);
+          });
+        },
+      );
+      final sha = UpdateService.extractSha256FromDigest(info.expectedSha256);
+      if (sha != null) {
+        await _saveCachedApkPrefs(
+          path: path,
+          version: info.latestVersion,
+          sha256: sha,
+        );
+      }
+      if (!mounted) return;
+      setState(() {
+        _autoDownloadingUpdate = false;
+        _autoDownloadProgress = 1.0;
+        _dismissedUpdateVersion = null;
+      });
+      _showUpdateReadySnack(info);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _autoDownloadingUpdate = false;
+      });
+    }
+  }
+
+  Future<void> _installReadyUpdate(UpdateInfo info) async {
+    final cachedPath = _verifiedCachedApkPath;
+    if (cachedPath == null || cachedPath.isEmpty) {
+      await _showUpdateDialog();
+      return;
+    }
+    try {
+      final verifiedPath = await _c.updateService.getVerifiedCachedApkPath(
+        filePath: cachedPath,
+        cachedVersion: _verifiedCachedApkVersion,
+        cachedSha256: _verifiedCachedApkSha256,
+        latestInfo: info,
+      );
+      if (verifiedPath == null) {
+        await _clearCachedApkPrefs();
+        if (!mounted) return;
+        _showSnack('Önbellekteki APK doğrulanamadı, tekrar indirilecek.');
+        await _showUpdateDialog();
+        return;
+      }
+      await _c.updateService.installApk(
+        verifiedPath,
+        expectedSha256: info.expectedSha256,
+      );
+      if (!mounted) return;
+      _showSnack(
+        'Android kurulum ekranı açıldı (güvenlik için 1 dokunuşla onaylayın).',
+      );
+    } catch (e) {
+      if (!mounted) return;
+      _showSnack(
+        'Kurulum başlatılamadı: ${PlayerController.sanitizeErrorMessage(e)}',
+      );
+    }
+  }
+
+  void _showUpdateReadySnack(UpdateInfo info) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Row(
+          children: [
+            const Icon(
+              Icons.verified_rounded,
+              color: TerminalTheme.accent,
+              size: 18,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'v${info.latestVersion} indirildi ve doğrulandı. Android onayı için dokunun.',
+                style: const TextStyle(
+                  color: TerminalTheme.textPrimary,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ],
+        ),
+        action: SnackBarAction(
+          label: 'Güncelle',
+          textColor: TerminalTheme.accent,
+          onPressed: () {
+            unawaited(_installReadyUpdate(info));
+          },
+        ),
+        backgroundColor: TerminalTheme.surfaceElevated,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+          side: BorderSide(
+            color: TerminalTheme.accent.withValues(alpha: 0.45),
+          ),
+        ),
+        duration: const Duration(seconds: 6),
+      ),
+    );
   }
 
   @override
@@ -139,7 +475,9 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
       builder: (ctx) => AnimatedBuilder(
         animation: _c,
         builder: (ctx, _) {
-          final hasUpdate = _c.availableUpdate?.hasUpdate == true;
+          final effectiveUpdate = _effectiveUpdate;
+          final hasUpdate = effectiveUpdate?.hasUpdate == true;
+          final isReady = _isUpdateReadyToInstall(effectiveUpdate);
           return SafeArea(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
@@ -177,7 +515,7 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
                           border: Border.all(color: TerminalTheme.border),
                         ),
                         child: const Text(
-                          'v${UpdateService.appVersion}',
+                          'v${UpdateService.appVersionFull}',
                           style: TextStyle(
                             fontFamily: TerminalTheme.monoFont,
                             color: TerminalTheme.textSecondary,
@@ -261,9 +599,11 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
                           : TerminalTheme.textSecondary,
                     ),
                     title: Text(
-                      hasUpdate
-                          ? 'Yeni Güncelleme Hazır (v${_c.availableUpdate!.latestVersion})'
-                          : 'Güncellemeleri Kontrol Et',
+                      isReady
+                          ? 'Güncelleme Kuruluma Hazır (v${effectiveUpdate!.latestVersion})'
+                          : hasUpdate
+                              ? 'Yeni Güncelleme Hazır (v${effectiveUpdate!.latestVersion})'
+                              : 'Güncellemeleri Kontrol Et',
                       style: TextStyle(
                         color: hasUpdate
                             ? TerminalTheme.accent
@@ -272,9 +612,13 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
                         fontSize: 14,
                       ),
                     ),
-                    subtitle: const Text(
-                      'GitHub Releases veya doğrudan APK ile tek dokunuş',
-                      style: TextStyle(
+                    subtitle: Text(
+                      isReady
+                          ? 'SHA-256 doğrulandı • Android 1 dokunuş onay ister'
+                          : 'Otomatik GitHub Releases kontrolü (${UpdateService.defaultGithubRepo})',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
                         color: TerminalTheme.textSecondary,
                         fontSize: 12,
                       ),
@@ -327,8 +671,27 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
 
   Future<void> _showUpdateDialog() async {
     HapticFeedback.selectionClick();
-    final savedRepo = await _c.getSavedPref('github_update_repo') ?? '';
+    final savedRepo = await _c.getSavedPref(UpdateService.prefGithubRepo) ?? '';
     final savedDirectUrl = await _c.getSavedPref('direct_apk_url') ?? '';
+    final savedAutoCheck =
+        await _c.getSavedPref(UpdateService.prefAutoUpdateCheck);
+    final savedAutoDownload =
+        await _c.getSavedPref(UpdateService.prefAutoUpdateDownload);
+    final cachedPath = _verifiedCachedApkPath ??
+        await _c.getSavedPref(UpdateService.prefDownloadedApkPath);
+    final cachedVersion = _verifiedCachedApkVersion ??
+        await _c.getSavedPref(UpdateService.prefDownloadedApkVersion);
+    final cachedSha = _verifiedCachedApkSha256 ??
+        await _c.getSavedPref(UpdateService.prefDownloadedApkSha256);
+
+    final autoCheck = UpdateService.parseBoolPref(
+      savedAutoCheck,
+      defaultValue: _autoUpdateCheckEnabled,
+    );
+    final autoDownload = UpdateService.parseBoolPref(
+      savedAutoDownload,
+      defaultValue: _autoUpdateDownloadEnabled,
+    );
     if (!mounted) return;
     await showDialog<void>(
       context: context,
@@ -336,9 +699,56 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
         updateService: _c.updateService,
         initialRepo: savedRepo,
         initialDirectUrl: savedDirectUrl,
-        initialUpdate: _c.availableUpdate,
-        onSaveRepo: (repo) => _c.savePref('github_update_repo', repo),
+        initialUpdate: _effectiveUpdate,
+        initialAutoCheck: autoCheck,
+        initialAutoDownload: autoDownload,
+        initialCachedApkPath: cachedPath,
+        initialCachedApkVersion: cachedVersion,
+        initialCachedApkSha256: cachedSha,
+        onSaveRepo: (repo) => _c.savePref(UpdateService.prefGithubRepo, repo),
         onSaveDirectUrl: (url) => _c.savePref('direct_apk_url', url),
+        onSaveAutoCheck: (enabled) async {
+          await _c.savePref(
+            UpdateService.prefAutoUpdateCheck,
+            enabled.toString(),
+          );
+          if (mounted) {
+            setState(() => _autoUpdateCheckEnabled = enabled);
+          }
+        },
+        onSaveAutoDownload: (enabled) async {
+          await _c.savePref(
+            UpdateService.prefAutoUpdateDownload,
+            enabled.toString(),
+          );
+          if (mounted) {
+            setState(() => _autoUpdateDownloadEnabled = enabled);
+          }
+          final current = _effectiveUpdate;
+          if (enabled && current != null && current.hasUpdate) {
+            unawaited(_maybeAutoDownloadUpdate(current));
+          }
+        },
+        onUpdateFound: (info) {
+          _c.savePref(
+            UpdateService.prefLastUpdateCheckMs,
+            DateTime.now().millisecondsSinceEpoch.toString(),
+          );
+          if (mounted) {
+            setState(() {
+              _detectedUpdate = info;
+              if (info.hasUpdate) {
+                _dismissedUpdateVersion = null;
+              }
+            });
+          }
+        },
+        onApkCached: (path, version, sha256) => _saveCachedApkPrefs(
+          path: path,
+          version: version,
+          sha256: sha256,
+        ),
+        onCacheInvalidated: _clearCachedApkPrefs,
       ),
     );
   }
@@ -877,6 +1287,7 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
         child: Column(
           children: [
             _buildTopBar(),
+            _buildUpdateBanner(),
             Expanded(child: _buildBody()),
             _buildMiniPlayer(),
             _buildBottomNav(),
@@ -886,8 +1297,156 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
     );
   }
 
+  Widget _buildUpdateBanner() {
+    final info = _effectiveUpdate;
+    if (info == null || !info.hasUpdate) return const SizedBox.shrink();
+    if (_dismissedUpdateVersion == info.latestVersion &&
+        !_autoDownloadingUpdate) {
+      return const SizedBox.shrink();
+    }
+    final isReady = _isUpdateReadyToInstall(info);
+    final hasSha = UpdateService.hasValidSha256(info);
+    final pct = (_autoDownloadProgress * 100).round();
+
+    return Container(
+      key: const Key('auto_update_banner'),
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      decoration: BoxDecoration(
+        color: isReady ? TerminalTheme.accentDim : TerminalTheme.surface,
+        borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+        border: Border.all(
+          color: isReady
+              ? TerminalTheme.accent.withValues(alpha: 0.65)
+              : TerminalTheme.border,
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(
+                isReady
+                    ? Icons.verified_rounded
+                    : _autoDownloadingUpdate
+                        ? Icons.downloading_rounded
+                        : Icons.system_update_alt_rounded,
+                color: TerminalTheme.accent,
+                size: 18,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: _showUpdateDialog,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        isReady
+                            ? 'v${info.latestVersion} kuruluma hazır'
+                            : _autoDownloadingUpdate
+                                ? 'v${info.latestVersion} indiriliyor (%$pct)'
+                                : 'Yeni sürüm hazır: v${info.latestVersion}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: TerminalTheme.textPrimary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        isReady
+                            ? 'SHA-256 doğrulandı • Android 1 dokunuş onay ister'
+                            : _autoDownloadingUpdate
+                                ? 'SHA-256 doğrulamasıyla arka planda indiriliyor'
+                                : hasSha
+                                    ? 'SHA-256 doğrulamalı GitHub güncellemesi'
+                                    : 'Doğrulama özeti eksik • Onay gerekir',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: TerminalTheme.textSecondary,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (!_autoDownloadingUpdate)
+                TextButton(
+                  key: const Key('auto_update_banner_cta'),
+                  style: TextButton.styleFrom(
+                    backgroundColor: TerminalTheme.accent,
+                    foregroundColor: TerminalTheme.bg,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    shape: const StadiumBorder(),
+                  ),
+                  onPressed: () {
+                    if (isReady) {
+                      unawaited(_installReadyUpdate(info));
+                    } else {
+                      _showUpdateDialog();
+                    }
+                  },
+                  child: const Text(
+                    'Güncelle',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+              if (!_autoDownloadingUpdate) ...[
+                const SizedBox(width: 2),
+                IconButton(
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 26,
+                    minHeight: 26,
+                  ),
+                  iconSize: 16,
+                  tooltip: 'Kapat',
+                  color: TerminalTheme.textMuted,
+                  icon: const Icon(Icons.close_rounded),
+                  onPressed: () {
+                    setState(() {
+                      _dismissedUpdateVersion = info.latestVersion;
+                    });
+                  },
+                ),
+              ],
+            ],
+          ),
+          if (_autoDownloadingUpdate) ...[
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: _autoDownloadProgress.clamp(0.05, 1.0),
+                backgroundColor: TerminalTheme.bg,
+                color: TerminalTheme.accent,
+                minHeight: 3.5,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildTopBar() {
-    final hasUpdate = _c.availableUpdate?.hasUpdate == true;
+    final hasUpdate = _effectiveUpdate?.hasUpdate == true;
     final syncConnected = _c.isGoogleSyncConnected;
     final hasError = !_c.isBuffering &&
         _c.statusMessage != null &&
@@ -5019,16 +5578,37 @@ class _UpdateDialog extends StatefulWidget {
   final String initialRepo;
   final String initialDirectUrl;
   final UpdateInfo? initialUpdate;
+  final bool initialAutoCheck;
+  final bool initialAutoDownload;
+  final String? initialCachedApkPath;
+  final String? initialCachedApkVersion;
+  final String? initialCachedApkSha256;
   final Future<void> Function(String repo) onSaveRepo;
   final Future<void> Function(String url) onSaveDirectUrl;
+  final Future<void> Function(bool enabled)? onSaveAutoCheck;
+  final Future<void> Function(bool enabled)? onSaveAutoDownload;
+  final void Function(UpdateInfo info)? onUpdateFound;
+  final Future<void> Function(String path, String version, String sha256)?
+      onApkCached;
+  final Future<void> Function()? onCacheInvalidated;
 
   const _UpdateDialog({
     required this.updateService,
     required this.initialRepo,
     required this.initialDirectUrl,
     this.initialUpdate,
+    this.initialAutoCheck = true,
+    this.initialAutoDownload = true,
+    this.initialCachedApkPath,
+    this.initialCachedApkVersion,
+    this.initialCachedApkSha256,
     required this.onSaveRepo,
     required this.onSaveDirectUrl,
+    this.onSaveAutoCheck,
+    this.onSaveAutoDownload,
+    this.onUpdateFound,
+    this.onApkCached,
+    this.onCacheInvalidated,
   });
 
   @override
@@ -5045,21 +5625,68 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   bool _checking = false;
   bool _downloading = false;
   bool _showGuide = false;
+  bool _showAdvancedRepo = false;
+  bool _autoCheck = true;
+  bool _autoDownload = true;
+  bool _cachedReady = false;
+  String? _cachedApkPath;
   double _progress = 0.0;
   UpdateInfo? _updateInfo;
   String? _statusText;
   String? _errorText;
 
+  bool get _hasCustomRepo {
+    final active = _repoCtrl.text.trim();
+    return active.isNotEmpty && active != UpdateService.defaultGithubRepo;
+  }
+
   @override
   void initState() {
     super.initState();
-    _repoCtrl = TextEditingController(text: widget.initialRepo);
+    final trimmedInitial = widget.initialRepo.trim();
+    final isCustom = trimmedInitial.isNotEmpty &&
+        trimmedInitial != UpdateService.defaultGithubRepo;
+    _repoCtrl = TextEditingController(
+      text: isCustom ? trimmedInitial : UpdateService.defaultGithubRepo,
+    );
+    _showAdvancedRepo = isCustom;
     _directUrlCtrl = TextEditingController(text: widget.initialDirectUrl);
+    _autoCheck = widget.initialAutoCheck;
+    _autoDownload = widget.initialAutoDownload;
     _updateInfo = widget.initialUpdate;
+    _cachedApkPath = widget.initialCachedApkPath;
     if (_updateInfo?.hasUpdate == true) {
       _statusText = 'Yeni sürüm hazır: v${_updateInfo!.latestVersion}';
+    } else if (_updateInfo != null && !_updateInfo!.hasUpdate) {
+      _statusText = 'Güncel (v${_updateInfo!.latestVersion})';
     }
     _loadDeviceAbi();
+    _verifyInitialCachedApk();
+  }
+
+  Future<void> _verifyInitialCachedApk() async {
+    final info = _updateInfo;
+    if (info == null || !info.hasUpdate) return;
+    final verified = await widget.updateService.getVerifiedCachedApkPath(
+      filePath: widget.initialCachedApkPath,
+      cachedVersion: widget.initialCachedApkVersion,
+      cachedSha256: widget.initialCachedApkSha256,
+      latestInfo: info,
+    );
+    if (!mounted) return;
+    if (verified != null) {
+      setState(() {
+        _cachedApkPath = verified;
+        _cachedReady = true;
+        _statusText = 'Kuruluma hazır (v${info.latestVersion} • SHA-256 doğrulandı)';
+      });
+    } else if ((widget.initialCachedApkPath ?? '').isNotEmpty) {
+      setState(() {
+        _cachedApkPath = null;
+        _cachedReady = false;
+      });
+      await widget.onCacheInvalidated?.call();
+    }
   }
 
   Future<void> _loadDeviceAbi() async {
@@ -5080,28 +5707,46 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   }
 
   Future<void> _checkUpdates() async {
-    final repo = _repoCtrl.text.trim();
-    if (repo.isEmpty) {
-      setState(() => _errorText = 'Lütfen owner/repo formatında depo girin.');
-      return;
+    final rawRepo = _repoCtrl.text.trim();
+    final repo = UpdateService.resolveGithubRepo(rawRepo);
+    if (rawRepo.isEmpty) {
+      _repoCtrl.text = repo;
     }
     setState(() {
       _checking = true;
       _errorText = null;
-      _statusText = null;
+      _statusText = 'Kontrol ediliyor...';
     });
     try {
-      await widget.onSaveRepo(repo);
+      final prefToSave =
+          repo == UpdateService.defaultGithubRepo ? '' : repo;
+      await widget.onSaveRepo(prefToSave);
       final info = await widget.updateService.checkLatestRelease(
         repo,
         preferredAbi: _deviceAbi,
       );
+      widget.onUpdateFound?.call(info);
+      String? verifiedPath;
+      if (info.hasUpdate) {
+        verifiedPath = await widget.updateService.getVerifiedCachedApkPath(
+          filePath: _cachedApkPath ?? widget.initialCachedApkPath,
+          cachedVersion: widget.initialCachedApkVersion ??
+              (_cachedReady ? _updateInfo?.latestVersion : null),
+          cachedSha256: widget.initialCachedApkSha256 ??
+              (_cachedReady ? _updateInfo?.expectedSha256 : null),
+          latestInfo: info,
+        );
+      }
       if (!mounted) return;
       setState(() {
         _updateInfo = info;
+        _cachedApkPath = verifiedPath;
+        _cachedReady = verifiedPath != null;
         _statusText = info.hasUpdate
-            ? 'Yeni sürüm mevcut: v${info.latestVersion}'
-            : 'Uygulama güncel (v${info.latestVersion}).';
+            ? (verifiedPath != null
+                ? 'Kuruluma hazır (v${info.latestVersion} • SHA-256 doğrulandı)'
+                : 'Yeni sürüm mevcut: v${info.latestVersion}')
+            : 'Güncel (v${info.latestVersion})';
       });
     } catch (e) {
       if (!mounted) return;
@@ -5192,10 +5837,49 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   Future<void> _installFromGithub() async {
     final info = _updateInfo;
     final url = info?.downloadUrl;
-    if (url == null || url.isEmpty) return;
+    if (info == null || url == null || url.isEmpty) return;
 
-    final hasSha =
-        info?.expectedSha256 != null && info!.expectedSha256!.trim().isNotEmpty;
+    final hasSha = UpdateService.hasValidSha256(info);
+
+    // If a SHA-256-verified APK is already cached for this version, install
+    // immediately without re-downloading.
+    if (_cachedReady && hasSha && _cachedApkPath != null) {
+      final verifiedPath = await widget.updateService.getVerifiedCachedApkPath(
+        filePath: _cachedApkPath,
+        cachedVersion: info.latestVersion,
+        cachedSha256: info.expectedSha256,
+        latestInfo: info,
+      );
+      if (verifiedPath != null) {
+        try {
+          await widget.updateService.installApk(
+            verifiedPath,
+            expectedSha256: info.expectedSha256,
+          );
+          if (!mounted) return;
+          setState(() {
+            _statusText =
+                'Android kurulum ekranı açıldı (güvenlik için 1 dokunuşla onaylayın).';
+            _errorText = null;
+          });
+          return;
+        } catch (e) {
+          if (!mounted) return;
+          setState(() {
+            _errorText =
+                'Kurulum hatası: ${PlayerController.sanitizeErrorMessage(e)}';
+          });
+          return;
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _cachedReady = false;
+        _cachedApkPath = null;
+      });
+      await widget.onCacheInvalidated?.call();
+    }
+
     if (!hasSha) {
       final confirmed = await _confirmUnverifiedInstall(
         url: url,
@@ -5209,34 +5893,63 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       _progress = 0.0;
       _errorText = null;
       _statusText = hasSha
-          ? 'APK indiriliyor ve SHA-256 doğrulanacak...'
+          ? 'İndiriliyor %0 (SHA-256 doğrulamalı)...'
           : 'Doğrulanmamış APK indiriliyor...';
     });
     try {
-      final path = await widget.updateService.downloadApk(
-        url,
-        onProgress: (p) {
+      final path = hasSha
+          ? await widget.updateService.downloadVerifiedUpdate(
+              info,
+              onProgress: (p) {
+                if (mounted) {
+                  setState(() {
+                    _progress = p.clamp(0.0, 1.0);
+                    _statusText = 'İndiriliyor %${(_progress * 100).round()}';
+                  });
+                }
+              },
+            )
+          : await widget.updateService.downloadApk(
+              url,
+              onProgress: (p) {
+                if (mounted) {
+                  setState(() {
+                    _progress = p.clamp(0.0, 1.0);
+                    _statusText = 'İndiriliyor %${(_progress * 100).round()}';
+                  });
+                }
+              },
+              expectedSha256: info.expectedSha256,
+              fileName: info.assetName,
+              allowUnverified: true,
+            );
+      if (hasSha && info.expectedSha256 != null) {
+        final sha = UpdateService.extractSha256FromDigest(info.expectedSha256);
+        if (sha != null) {
+          await widget.onApkCached?.call(path, info.latestVersion, sha);
           if (mounted) {
-            setState(() => _progress = p.clamp(0.0, 1.0));
+            setState(() {
+              _cachedApkPath = path;
+              _cachedReady = true;
+            });
           }
-        },
-        expectedSha256: info?.expectedSha256,
-        allowUnverified: !hasSha,
-      );
+        }
+      }
       if (!mounted) return;
       setState(() {
         _statusText = hasSha
-            ? 'SHA-256 doğrulandı • Yükleyici başlatılıyor...'
-            : 'Yükleyici başlatılıyor...';
+            ? 'SHA-256 doğrulandı • Android yükleyici açılıyor...'
+            : 'Android yükleyici açılıyor...';
       });
       await widget.updateService.installApk(
         path,
-        expectedSha256: info?.expectedSha256,
+        expectedSha256: info.expectedSha256,
       );
       if (!mounted) return;
       setState(() {
         _downloading = false;
-        _statusText = 'Android kurulum ekranı açıldı.';
+        _statusText =
+            'Android kurulum ekranı açıldı (güvenlik için 1 dokunuşla onaylayın).';
       });
     } catch (e) {
       if (!mounted) return;
@@ -5342,8 +6055,20 @@ class _UpdateDialogState extends State<_UpdateDialog> {
             spacing: 6,
             runSpacing: 4,
             children: [
-              _monoPill('v${UpdateService.appVersion}', TerminalTheme.accent),
+              _monoPill(
+                'v${UpdateService.appVersionFull}',
+                TerminalTheme.accent,
+              ),
               _monoPill(_deviceAbi, TerminalTheme.textSecondary),
+              if (_cachedReady && info?.hasUpdate == true)
+                _monoPill('Kuruluma hazır', TerminalTheme.accent)
+              else if (_downloading)
+                _monoPill(
+                  'İndiriliyor %${(_progress * 100).round()}',
+                  TerminalTheme.info,
+                )
+              else if (info != null && !info.hasUpdate)
+                _monoPill('Güncel', TerminalTheme.textSecondary),
             ],
           ),
         ],
@@ -5405,14 +6130,27 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                             color: TerminalTheme.accent,
                           ),
                           SizedBox(width: 5),
-                          Text(
-                            'SHA-256 bütünlük doğrulaması aktif',
-                            style: TextStyle(
-                              color: TerminalTheme.textPrimary,
-                              fontSize: 11,
+                          Expanded(
+                            child: Text(
+                              'SHA-256 bütünlük doğrulaması aktif',
+                              style: TextStyle(
+                                color: TerminalTheme.textPrimary,
+                                fontSize: 11,
+                              ),
                             ),
                           ),
                         ],
+                      ),
+                    ],
+                    if (_cachedReady) ...[
+                      const SizedBox(height: 4),
+                      const Text(
+                        'APK önbellekte hazır • Tekrar indirmeden kurulur. Android güvenliği için sistem kurulum ekranında 1 dokunuşla onay gerekir.',
+                        style: TextStyle(
+                          color: TerminalTheme.textSecondary,
+                          fontSize: 11,
+                          height: 1.3,
+                        ),
                       ),
                     ],
                     if (info.releaseNotes.isNotEmpty) ...[
@@ -5450,11 +6188,18 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                           ),
                         ),
                         onPressed: _downloading ? null : _installFromGithub,
-                        icon: const Icon(Icons.system_update_rounded, size: 18),
+                        icon: Icon(
+                          _cachedReady
+                              ? Icons.install_mobile_rounded
+                              : Icons.system_update_rounded,
+                          size: 18,
+                        ),
                         label: Text(
                           _downloading
-                              ? 'İndiriliyor...'
-                              : 'Tek Dokunuşla Güncelle (v${info.latestVersion})',
+                              ? 'İndiriliyor %${(_progress * 100).round()}'
+                              : _cachedReady
+                                  ? 'Kur (v${info.latestVersion})'
+                                  : 'Tek Dokunuşla Güncelle (v${info.latestVersion})',
                           style: const TextStyle(fontWeight: FontWeight.w700),
                         ),
                       )
@@ -5498,15 +6243,186 @@ class _UpdateDialogState extends State<_UpdateDialog> {
             ),
             const SizedBox(height: 12),
             if (_mode == 0) ...[
-              const _FieldLabel('GITHUB REPO (owner/repo)'),
-              const SizedBox(height: 6),
-              TextField(
-                controller: _repoCtrl,
-                enabled: !_checking && !_downloading,
-                style: const TextStyle(color: TerminalTheme.textPrimary),
-                cursorColor: TerminalTheme.accent,
-                decoration: _inputDecoration('örn: kullanici/ytm-terminal'),
+              Container(
+                decoration: BoxDecoration(
+                  color: TerminalTheme.bg,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: TerminalTheme.border),
+                ),
+                child: Column(
+                  children: [
+                    SwitchListTile.adaptive(
+                      key: const Key('auto_update_check_switch'),
+                      dense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 0,
+                      ),
+                      activeTrackColor: TerminalTheme.accent,
+                      title: const Text(
+                        'Otomatik Güncelleme Kontrolü',
+                        style: TextStyle(
+                          color: TerminalTheme.textPrimary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      subtitle: const Text(
+                        'Açılışta 6 saatte bir kontrol eder',
+                        style: TextStyle(
+                          color: TerminalTheme.textMuted,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                      value: _autoCheck,
+                      onChanged: _downloading
+                          ? null
+                          : (val) async {
+                              setState(() => _autoCheck = val);
+                              await widget.onSaveAutoCheck?.call(val);
+                            },
+                    ),
+                    const Divider(height: 1, color: TerminalTheme.border),
+                    SwitchListTile.adaptive(
+                      key: const Key('auto_update_download_switch'),
+                      dense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 0,
+                      ),
+                      activeTrackColor: TerminalTheme.accent,
+                      title: const Text(
+                        'Arka Planda Otomatik İndir (SHA-256)',
+                        style: TextStyle(
+                          color: TerminalTheme.textPrimary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      subtitle: const Text(
+                        'Sadece SHA-256 doğrulamalı sürümleri hazırlar',
+                        style: TextStyle(
+                          color: TerminalTheme.textMuted,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                      value: _autoDownload,
+                      onChanged: _downloading
+                          ? null
+                          : (val) async {
+                              setState(() => _autoDownload = val);
+                              await widget.onSaveAutoDownload?.call(val);
+                            },
+                    ),
+                  ],
+                ),
               ),
+              const SizedBox(height: 10),
+              InkWell(
+                key: const Key('toggle_advanced_repo_btn'),
+                borderRadius: BorderRadius.circular(10),
+                onTap: () =>
+                    setState(() => _showAdvancedRepo = !_showAdvancedRepo),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: TerminalTheme.bg,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: TerminalTheme.border),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.tune_rounded,
+                        size: 14,
+                        color: TerminalTheme.textSecondary,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Gelişmiş',
+                              style: TextStyle(
+                                color: TerminalTheme.textPrimary,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            Text(
+                              _showAdvancedRepo
+                                  ? 'Özel depo düzenleniyor'
+                                  : UpdateService.resolveGithubRepo(
+                                      _repoCtrl.text,
+                                    ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontFamily: TerminalTheme.monoFont,
+                                color: TerminalTheme.textMuted,
+                                fontSize: 10.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(
+                        _showAdvancedRepo
+                            ? Icons.expand_less_rounded
+                            : Icons.expand_more_rounded,
+                        size: 18,
+                        color: TerminalTheme.textMuted,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (_showAdvancedRepo) ...[
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    const Expanded(
+                      child: _FieldLabel('GITHUB REPO (owner/repo)'),
+                    ),
+                    if (_hasCustomRepo)
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          padding: EdgeInsets.zero,
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: (_checking || _downloading)
+                            ? null
+                            : () {
+                                setState(() {
+                                  _repoCtrl.text =
+                                      UpdateService.defaultGithubRepo;
+                                });
+                              },
+                        child: const Text(
+                          'Varsayılana Dön',
+                          style: TextStyle(
+                            color: TerminalTheme.accent,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                TextField(
+                  controller: _repoCtrl,
+                  enabled: !_checking && !_downloading,
+                  onChanged: (_) => setState(() {}),
+                  style: const TextStyle(color: TerminalTheme.textPrimary),
+                  cursorColor: TerminalTheme.accent,
+                  decoration: _inputDecoration(UpdateService.defaultGithubRepo),
+                ),
+              ],
               const SizedBox(height: 10),
               ElevatedButton(
                 style: ElevatedButton.styleFrom(
@@ -5659,8 +6575,9 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                     if (_showGuide) ...[
                       const SizedBox(height: 8),
                       const Text(
-                        '• GitHub Releases: SHA-256 bütünlük doğrulaması varsayılan olarak zorunludur; özet eksikse indirme engellenir (fail-closed) ve açık onay gerekir.\n'
-                        '• Doğrudan APK: HTTPS veya yerel Wi-Fi bağlantısından yükler; SHA-256 boş bırakılırsa yükleme öncesi güvenlik uyarısı gösterilir.\n'
+                        '• GitHub Releases: Varsayılan olarak doğrudan ${UpdateService.defaultGithubRepo} deposundan 6 saatte bir otomatik kontrol edilir.\n'
+                        '• Arka Plan İndirme: Yalnızca SHA-256 doğrulama özeti bulunan sürümler indirilir; özet eksikse indirme engellenir (fail-closed) ve açık onay gerekir.\n'
+                        '• Android güvenliği gereği sessiz kök (root) kurulum yapılmaz; sistem kurulum ekranında 1 dokunuşla onay gerekir.\n'
                         '• Favori ve listeleriniz güncelleme sırasında korunur.',
                         style: TextStyle(
                           color: TerminalTheme.textSecondary,

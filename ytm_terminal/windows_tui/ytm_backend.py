@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from contextlib import closing
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,7 +37,104 @@ from google_sync import (
     SecureVault,
 )
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
+DEFAULT_GITHUB_REPO = "CagatayKoroglu/Amoled-Player-yt-dlp"
+AUTO_UPDATE_CHECK_INTERVAL_SECONDS = 6 * 3600
+
+PREF_GITHUB_UPDATE_REPO = "github_update_repo"
+PREF_AUTO_UPDATE_ENABLED = "auto_update_enabled"
+PREF_AUTO_UPDATE_DOWNLOAD = "auto_update_download"
+PREF_LAST_UPDATE_CHECK_TS = "last_update_check_ts"
+
+_STREAM_CACHE_MAX_ENTRIES = 50
+_STREAM_CACHE_TTL_SECONDS = 1200  # 20 minutes
+_INNERTUBE_TIMEOUT_SECONDS = 4.0
+_ALLOWED_STREAM_HOST_SUFFIXES = (".googlevideo.com", ".youtube.com")
+_ALLOWED_STREAM_EXACT_HOSTS = frozenset({"googlevideo.com", "youtube.com"})
+
+_VISIONOS_UA_102 = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+)
+_VISIONOS_UA_01 = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/17.5 Safari/605.1.15"
+)
+_ANDROID_VR_UA_65 = (
+    "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; "
+    "eureka-user Build/SQ3A.220605.009.A1) gzip"
+)
+_ANDROID_VR_UA_43 = (
+    "com.google.android.apps.youtube.vr.oculus/1.43.32 (Linux; U; Android 12; "
+    "en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/107.0.5284.2)"
+)
+
+_INNERTUBE_CLIENTS: tuple[dict, ...] = (
+    {
+        "key": "VISIONOS:1.02",
+        "clientId": "101",
+        "clientName": "VISIONOS",
+        "clientVersion": "1.02",
+        "endpoint": "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
+        "origin": "https://music.youtube.com",
+        "userAgent": _VISIONOS_UA_102,
+        "extraContext": {
+            "osName": "visionOS",
+            "osVersion": "26.5.23O471",
+            "deviceMake": "Apple",
+            "deviceModel": "RealityDevice17,1",
+        },
+    },
+    {
+        "key": "ANDROID_VR:1.65.10",
+        "clientId": "28",
+        "clientName": "ANDROID_VR",
+        "clientVersion": "1.65.10",
+        "endpoint": "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
+        "origin": "https://music.youtube.com",
+        "userAgent": _ANDROID_VR_UA_65,
+        "extraContext": {
+            "osName": "Android",
+            "osVersion": "12L",
+            "deviceMake": "Oculus",
+            "deviceModel": "Quest 3",
+            "androidSdkVersion": 32,
+            "userAgent": _ANDROID_VR_UA_65,
+        },
+    },
+    {
+        "key": "VISIONOS:0.1",
+        "clientId": "101",
+        "clientName": "VISIONOS",
+        "clientVersion": "0.1",
+        "endpoint": "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
+        "origin": "https://music.youtube.com",
+        "userAgent": _VISIONOS_UA_01,
+        "extraContext": {
+            "osName": "VISION_OS",
+            "osVersion": "1.3",
+            "deviceMake": "Apple",
+            "deviceModel": "RealityDevice14,1",
+            "platform": "MOBILE",
+        },
+    },
+    {
+        "key": "ANDROID_VR:1.43.32",
+        "clientId": "28",
+        "clientName": "ANDROID_VR",
+        "clientVersion": "1.43.32",
+        "endpoint": "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        "origin": "https://www.youtube.com",
+        "userAgent": _ANDROID_VR_UA_43,
+        "extraContext": {
+            "osName": "Android",
+            "osVersion": "12",
+            "deviceMake": "Oculus",
+            "deviceModel": "Quest 3",
+            "androidSdkVersion": 32,
+        },
+    },
+)
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -67,6 +165,36 @@ _K_GITHUB_TOKEN = "github_token"
 
 def is_valid_video_id(video_id: object) -> bool:
     return isinstance(video_id, str) and bool(VIDEO_ID_RE.match(video_id))
+
+
+def is_allowed_stream_url(url: object) -> bool:
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned:
+        return False
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    return host in _ALLOWED_STREAM_EXACT_HOSTS or host.endswith(
+        _ALLOWED_STREAM_HOST_SUFFIXES
+    )
+
+
+def user_agent_for_stream_url(url: str) -> str | None:
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    except Exception:
+        return None
+    client = (qs.get("c") or [""])[0].strip().upper()
+    if client == "VISIONOS":
+        return _VISIONOS_UA_102
+    if client == "ANDROID_VR":
+        return _ANDROID_VR_UA_65
+    return None
 
 DISCOVER_GENRES: tuple[str, ...] = (
     "Tümü",
@@ -286,6 +414,20 @@ class LocalStore:
                 "DELETE FROM app_prefs WHERE key = ?",
                 (key,),
             )
+
+    def get_bool_pref(self, key: str, default: bool = True) -> bool:
+        raw = self.get_pref(key)
+        if raw is None:
+            return default
+        norm = raw.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+        return default
+
+    def set_bool_pref(self, key: str, value: bool) -> None:
+        self.set_pref(key, "1" if value else "0")
 
     def get_favorites(self) -> list[Track]:
         with self._lock, closing(self._connect()) as conn:
@@ -765,12 +907,19 @@ class LocalStore:
 
 
 class YtmBackend:
-    """Anonymous YouTube Music API + yt-dlp audio stream resolver."""
+    """Anonymous YouTube Music API + fast InnerTube extractor with yt-dlp fallback."""
 
     def __init__(self) -> None:
         self._ytm = YTMusic()
-        self._url_cache: dict[tuple[str, bool], tuple[str, float]] = {}
+        self._http = requests.Session()
+        self._url_cache: OrderedDict[tuple[str, bool], tuple[str, float]] = OrderedDict()
         self._cache_lock = threading.Lock()
+        self._inflight: dict[tuple[str, bool], threading.Event] = {}
+        self._inflight_results: dict[tuple[str, bool], tuple[str | None, Exception | None]] = {}
+        self._last_winning_client: str | None = None
+        self._client_lock = threading.Lock()
+        self._ydl_instances: dict[bool, yt_dlp.YoutubeDL] = {}
+        self._ydl_lock = threading.Lock()
 
     def _parse_item(self, item: dict, default_type: str = "SONG") -> Track | None:
         video_id = item.get("videoId")
@@ -828,7 +977,7 @@ class YtmBackend:
 
     def _browse_music(self, browse_id: str) -> dict | None:
         try:
-            resp = requests.post(
+            resp = self._http.post(
                 "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
                 json={
                     "context": {
@@ -1225,32 +1374,223 @@ class YtmBackend:
 
         return {"latest": latest, "popular": popular, "all": all_tracks}
 
+    def _get_cached_url(self, key: tuple[str, bool]) -> str | None:
+        now = time.time()
+        with self._cache_lock:
+            cached = self._url_cache.get(key)
+            if not cached:
+                return None
+            stream_url, cached_at = cached
+            if (now - cached_at) >= _STREAM_CACHE_TTL_SECONDS:
+                self._url_cache.pop(key, None)
+                return None
+            self._url_cache.move_to_end(key)
+            return stream_url
+
+    def _put_cached_url(self, key: tuple[str, bool], stream_url: str) -> None:
+        now = time.time()
+        with self._cache_lock:
+            self._url_cache[key] = (stream_url, now)
+            self._url_cache.move_to_end(key)
+            while len(self._url_cache) > _STREAM_CACHE_MAX_ENTRIES:
+                self._url_cache.popitem(last=False)
+
+    def _ordered_innertube_clients(self) -> list[dict]:
+        with self._client_lock:
+            winner = self._last_winning_client
+        if not winner:
+            return list(_INNERTUBE_CLIENTS)
+        preferred = [c for c in _INNERTUBE_CLIENTS if c["key"] == winner]
+        rest = [c for c in _INNERTUBE_CLIENTS if c["key"] != winner]
+        return preferred + rest
+
+    @staticmethod
+    def _select_innertube_audio_url(data: dict, low_data: bool) -> str | None:
+        playability = data.get("playabilityStatus")
+        if isinstance(playability, dict):
+            status = str(playability.get("status") or "").upper()
+            if status and status != "OK":
+                return None
+        streaming = data.get("streamingData")
+        if not isinstance(streaming, dict):
+            return None
+        candidates: list[tuple[int, int, str]] = []
+        for pool_name in ("adaptiveFormats", "formats"):
+            raw_list = streaming.get(pool_name)
+            if not isinstance(raw_list, list):
+                continue
+            for fmt in raw_list:
+                if not isinstance(fmt, dict):
+                    continue
+                mime = str(fmt.get("mimeType") or "").lower()
+                if not mime.startswith("audio/"):
+                    continue
+                raw_url = fmt.get("url")
+                if not is_allowed_stream_url(raw_url):
+                    continue
+                bitrate = fmt.get("averageBitrate") or fmt.get("bitrate") or 0
+                try:
+                    br = int(bitrate)
+                except (TypeError, ValueError):
+                    br = 0
+                # Slightly prefer mp4/m4a or webm/opus container compatibility.
+                pref_rank = 1 if ("audio/mp4" in mime or "audio/webm" in mime) else 0
+                candidates.append((pref_rank, br, raw_url.strip()))
+        if not candidates:
+            return None
+        if low_data:
+            candidates.sort(key=lambda item: (item[1] if item[1] > 0 else 10**9, -item[0]))
+        else:
+            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return candidates[0][2]
+
+    def _resolve_via_innertube(self, video_id: str, low_data: bool = False) -> str | None:
+        for client in self._ordered_innertube_clients():
+            payload = {
+                "context": {
+                    "client": {
+                        "clientName": client["clientName"],
+                        "clientVersion": client["clientVersion"],
+                        "hl": "en",
+                        "gl": "US",
+                        **client["extraContext"],
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": True,
+                "racyCheckOk": True,
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "Origin": client["origin"],
+                "Referer": f"{client['origin']}/",
+                "User-Agent": client["userAgent"],
+                "X-YouTube-Client-Name": client["clientId"],
+                "X-YouTube-Client-Version": client["clientVersion"],
+            }
+            try:
+                resp = self._http.post(
+                    client["endpoint"],
+                    json=payload,
+                    headers=headers,
+                    timeout=_INNERTUBE_TIMEOUT_SECONDS,
+                )
+                if resp.status_code != 200:
+                    continue
+                data = resp.json()
+                if not isinstance(data, dict):
+                    continue
+                stream_url = self._select_innertube_audio_url(data, low_data=low_data)
+                if stream_url:
+                    with self._client_lock:
+                        self._last_winning_client = client["key"]
+                    return stream_url
+            except Exception:
+                continue
+        return None
+
+    def _get_yt_dlp(self, low_data: bool) -> yt_dlp.YoutubeDL:
+        with self._ydl_lock:
+            ydl = self._ydl_instances.get(low_data)
+            if ydl is None:
+                fmt = "worstaudio/worst" if low_data else "bestaudio/best"
+                ydl_opts = {
+                    "format": fmt,
+                    "quiet": True,
+                    "no_warnings": True,
+                    "noplaylist": True,
+                    "skip_download": True,
+                    "extract_flat": False,
+                    "socket_timeout": 8,
+                    "retries": 1,
+                    "fragment_retries": 1,
+                    "cachedir": False,
+                }
+                ydl = yt_dlp.YoutubeDL(ydl_opts)
+                self._ydl_instances[low_data] = ydl
+            return ydl
+
+    def _resolve_via_yt_dlp(self, video_id: str, low_data: bool = False) -> str:
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        ydl = self._get_yt_dlp(low_data)
+        with self._ydl_lock:
+            info = ydl.extract_info(url, download=False)
+        stream_url = info.get("url") if isinstance(info, dict) else None
+        if not stream_url or not is_allowed_stream_url(stream_url):
+            raise RuntimeError(f"No valid audio stream URL for {video_id}")
+        return stream_url.strip()
+
     def resolve_audio_url(self, video_id: str, low_data: bool = False) -> str:
         if not is_valid_video_id(video_id):
             raise ValueError(f"Geçersiz video kimliği: {video_id!r}")
         key = (video_id, low_data)
-        with self._cache_lock:
-            cached = self._url_cache.get(key)
-        if cached and (time.time() - cached[1]) < 1800:
-            return cached[0]
+        cached = self._get_cached_url(key)
+        if cached:
+            return cached
 
-        fmt = "worstaudio/worst" if low_data else "bestaudio/best"
-        ydl_opts = {
-            "format": fmt,
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "extract_flat": False,
-        }
-        url = f"https://www.youtube.com/watch?v={video_id}"
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            stream_url = info.get("url")
-            if not stream_url:
-                raise RuntimeError(f"No audio stream URL for {video_id}")
+        with self._cache_lock:
+            cached_entry = self._url_cache.get(key)
+            if cached_entry and (time.time() - cached_entry[1]) < _STREAM_CACHE_TTL_SECONDS:
+                self._url_cache.move_to_end(key)
+                return cached_entry[0]
+            event = self._inflight.get(key)
+            is_owner = event is None
+            if is_owner:
+                event = threading.Event()
+                self._inflight[key] = event
+
+        if not is_owner:
+            event.wait(timeout=30.0)
             with self._cache_lock:
-                self._url_cache[key] = (stream_url, time.time())
+                res_url, res_exc = self._inflight_results.get(key, (None, None))
+            if res_url:
+                return res_url
+            if res_exc is not None:
+                raise res_exc
+            cached_after = self._get_cached_url(key)
+            if cached_after:
+                return cached_after
+            raise RuntimeError(f"Audio stream resolution timed out for {video_id}")
+
+        stream_url: str | None = None
+        err: Exception | None = None
+        try:
+            stream_url = self._resolve_via_innertube(video_id, low_data=low_data)
+            if not stream_url:
+                stream_url = self._resolve_via_yt_dlp(video_id, low_data=low_data)
+            self._put_cached_url(key, stream_url)
             return stream_url
+        except Exception as exc:
+            err = exc
+            raise
+        finally:
+            with self._cache_lock:
+                self._inflight_results[key] = (stream_url, err)
+                self._inflight.pop(key, None)
+                event.set()
+                if len(self._inflight_results) > _STREAM_CACHE_MAX_ENTRIES:
+                    oldest_key = next(iter(self._inflight_results))
+                    if oldest_key != key:
+                        self._inflight_results.pop(oldest_key, None)
+
+    def prefetch_audio_url(self, video_id: str, low_data: bool = False) -> None:
+        """Warm the in-memory stream URL cache in a background daemon thread."""
+        if not is_valid_video_id(video_id):
+            return
+        key = (video_id, low_data)
+        if self._get_cached_url(key) is not None:
+            return
+        with self._cache_lock:
+            if key in self._inflight:
+                return
+
+        def worker() -> None:
+            try:
+                self.resolve_audio_url(video_id, low_data=low_data)
+            except Exception:
+                return
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def get_google_sync_status(
         self, service: GoogleSyncService | None = None
@@ -1299,6 +1639,7 @@ class AudioPlayerProcess:
         self._proc: subprocess.Popen | None = None
         self._on_complete = on_complete
         self._url: str | None = None
+        self._user_agent: str | None = None
         self._start_offset: float = 0.0
         self._started_at: float = 0.0
         self._paused: bool = False
@@ -1325,11 +1666,21 @@ class AudioPlayerProcess:
                 return int(self._start_offset)
             return max(0, int(self._start_offset + (time.monotonic() - self._started_at)))
 
-    def play_url(self, url: str, start_seconds: float = 0.0) -> None:
+    def play_url(
+        self,
+        url: str,
+        start_seconds: float = 0.0,
+        user_agent: str | None = None,
+    ) -> None:
         parsed = urllib.parse.urlparse(url.strip())
         if parsed.scheme.lower() not in ("https", "http") or not parsed.netloc:
             raise ValueError("Yalnızca geçerli http/https ses akışları oynatılabilir.")
         clean_url = url.strip()
+
+        raw_ua = user_agent if user_agent is not None else user_agent_for_stream_url(clean_url)
+        safe_ua: str | None = None
+        if raw_ua and "\r" not in raw_ua and "\n" not in raw_ua and "\x00" not in raw_ua:
+            safe_ua = raw_ua.strip() or None
 
         ffplay = find_ffplay()
         if not ffplay:
@@ -1340,6 +1691,7 @@ class AudioPlayerProcess:
             self._generation += 1
             gen = self._generation
             self._url = clean_url
+            self._user_agent = safe_ua
             self._start_offset = max(0.0, start_seconds)
             self._started_at = time.monotonic()
             self._paused = False
@@ -1349,15 +1701,27 @@ class AudioPlayerProcess:
                 ffplay,
                 "-nodisp",
                 "-autoexit",
+                "-vn",
                 "-loglevel",
                 "quiet",
+                "-probesize",
+                "131072",
+                "-analyzeduration",
+                "500000",
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "2",
                 "-protocol_whitelist",
                 "file,http,https,tcp,tls,crypto",
-                "-ss",
-                f"{self._start_offset:.1f}",
-                "-i",
-                clean_url,
             ]
+            if safe_ua:
+                cmd.extend(["-user_agent", safe_ua])
+            if self._start_offset > 0.0:
+                cmd.extend(["-ss", f"{self._start_offset:.1f}"])
+            cmd.extend(["-i", clean_url])
             creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             self._proc = subprocess.Popen(
                 cmd,
@@ -1394,14 +1758,16 @@ class AudioPlayerProcess:
                 return False
             url = self._url
             offset = self._start_offset
-        self.play_url(url, start_seconds=offset)
+            ua = self._user_agent
+        self.play_url(url, start_seconds=offset, user_agent=ua)
         return True
 
     def seek(self, seconds: float) -> None:
         with self._lock:
             url = self._url
+            ua = self._user_agent
         if url:
-            self.play_url(url, start_seconds=max(0.0, seconds))
+            self.play_url(url, start_seconds=max(0.0, seconds), user_agent=ua)
 
     def stop(self) -> None:
         with self._lock:
@@ -2016,9 +2382,44 @@ def _parse_sha256_for_asset(text: str, asset_name: str, *, allow_bare: bool = Fa
     return None
 
 
-def check_latest_github_release(repo: str) -> dict:
+def get_effective_update_repo(store: LocalStore | None = None) -> str:
+    if store is not None:
+        raw = (store.get_pref(PREF_GITHUB_UPDATE_REPO) or "").strip()
+        if raw:
+            try:
+                return _normalize_github_repo(raw)
+            except ValueError:
+                pass
+    return DEFAULT_GITHUB_REPO
+
+
+def should_auto_check_update(
+    store: LocalStore,
+    *,
+    now_ts: float | None = None,
+    min_interval_seconds: int = AUTO_UPDATE_CHECK_INTERVAL_SECONDS,
+) -> bool:
+    if not store.get_bool_pref(PREF_AUTO_UPDATE_ENABLED, default=True):
+        return False
+    now = time.time() if now_ts is None else now_ts
+    raw_last = store.get_pref(PREF_LAST_UPDATE_CHECK_TS)
+    if not raw_last:
+        return True
+    try:
+        last_ts = float(raw_last)
+    except ValueError:
+        return True
+    return (now - last_ts) >= min_interval_seconds
+
+
+def record_update_check(store: LocalStore, *, now_ts: float | None = None) -> None:
+    now = time.time() if now_ts is None else now_ts
+    store.set_pref(PREF_LAST_UPDATE_CHECK_TS, str(int(now)))
+
+
+def check_latest_github_release(repo: str | None = None) -> dict:
     """Query GitHub Releases API for the latest release and compare against APP_VERSION."""
-    slug = _normalize_github_repo(repo)
+    slug = _normalize_github_repo(repo if repo and repo.strip() else DEFAULT_GITHUB_REPO)
     url = f"https://api.github.com/repos/{slug}/releases/latest"
     headers = {
         "Accept": "application/vnd.github+json",
@@ -2111,15 +2512,21 @@ def check_latest_github_release(repo: str) -> dict:
     }
 
 
-def download_and_apply_windows_update(
-    url: str,
-    progress_cb: Callable[[float], None] | None = None,
-    target_exe: Path | None = None,
-    expected_sha256: str | None = None,
+def _resolve_update_target_exe(target_exe: Path | None = None) -> Path:
+    if target_exe is not None:
+        return Path(target_exe).resolve()
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve()
+    raise RuntimeError(
+        "Otomatik güncelleme yalnızca derlenmiş YTM_Terminal.exe içinde çalışır."
+    )
+
+
+def _validate_sha256_requirement(
+    expected_sha256: str | None,
+    *,
     allow_unverified: bool = False,
-) -> Path:
-    """Download the updated Windows executable to a private temp dir, verify SHA-256 + PE header, and swap safely."""
-    clean_url = _validate_update_url(url)
+) -> str | None:
     norm_sha: str | None = None
     if expected_sha256 is not None and expected_sha256.strip():
         cand = expected_sha256.strip().lower()
@@ -2128,15 +2535,20 @@ def download_and_apply_windows_update(
         norm_sha = cand
     if not allow_unverified and not norm_sha:
         raise ValueError("Güncelleme için doğrulanmış SHA-256 özeti gerekli.")
+    return norm_sha
 
-    if target_exe is not None:
-        exe_path = Path(target_exe).resolve()
-    elif getattr(sys, "frozen", False):
-        exe_path = Path(sys.executable).resolve()
-    else:
-        raise RuntimeError(
-            "Otomatik güncelleme yalnızca derlenmiş YTM_Terminal.exe içinde çalışır."
-        )
+
+def download_and_verify_windows_update(
+    url: str,
+    progress_cb: Callable[[float], None] | None = None,
+    expected_sha256: str | None = None,
+    allow_unverified: bool = False,
+) -> tuple[Path, Path, str | None]:
+    """Download the updated Windows executable to a private temp dir and verify PE + SHA-256."""
+    clean_url = _validate_update_url(url)
+    norm_sha = _validate_sha256_requirement(
+        expected_sha256, allow_unverified=allow_unverified
+    )
 
     stage_dir = Path(tempfile.mkdtemp(prefix="ytm_upd_"))
     tmp_exe = stage_dir / f"ytm_terminal_update_{secrets.token_hex(16)}.exe"
@@ -2192,6 +2604,36 @@ def download_and_apply_windows_update(
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
 
+    return stage_dir, tmp_exe, norm_sha
+
+
+def apply_staged_windows_update(
+    stage_dir: Path,
+    tmp_exe: Path,
+    expected_sha256: str | None = None,
+    target_exe: Path | None = None,
+    allow_unverified: bool = False,
+) -> Path:
+    """Re-verify a staged PE file and spawn the detached PowerShell swap+relaunch helper."""
+    norm_sha = _validate_sha256_requirement(
+        expected_sha256, allow_unverified=allow_unverified
+    )
+    exe_path = _resolve_update_target_exe(target_exe)
+    staged_path = Path(tmp_exe).resolve()
+    if not staged_path.is_file():
+        raise RuntimeError("Hazırlanan güncelleme dosyası bulunamadı.")
+
+    hasher = hashlib.sha256()
+    with open(staged_path, "rb") as f:
+        magic = f.read(2)
+        if magic != b"MZ":
+            raise RuntimeError("İndirilen dosya geçerli bir Windows çalıştırılabilir (PE/MZ) dosyası değil.")
+        hasher.update(magic)
+        for chunk in iter(lambda: f.read(65536), b""):
+            hasher.update(chunk)
+    if norm_sha is not None and not hmac.compare_digest(hasher.hexdigest().lower(), norm_sha):
+        raise RuntimeError("Güncelleme SHA-256 doğrulaması başarısız oldu.")
+
     ps_command = (
         "$ErrorActionPreference = 'Stop'; "
         "$pidToWait = [int]$env:YTM_PID; "
@@ -2224,10 +2666,10 @@ def download_and_apply_windows_update(
 
     ps_env = os.environ.copy()
     ps_env["YTM_OLD_EXE"] = str(exe_path)
-    ps_env["YTM_NEW_EXE"] = str(tmp_exe)
+    ps_env["YTM_NEW_EXE"] = str(staged_path)
     ps_env["YTM_PID"] = str(os.getpid())
     ps_env["YTM_SHA256"] = norm_sha or ""
-    ps_env["YTM_STAGE_DIR"] = str(stage_dir)
+    ps_env["YTM_STAGE_DIR"] = str(Path(stage_dir).resolve())
 
     creationflags = 0
     if os.name == "nt":
@@ -2252,4 +2694,34 @@ def download_and_apply_windows_update(
         close_fds=True,
         creationflags=creationflags,
     )
-    return tmp_exe
+    return staged_path
+
+
+def download_and_apply_windows_update(
+    url: str,
+    progress_cb: Callable[[float], None] | None = None,
+    target_exe: Path | None = None,
+    expected_sha256: str | None = None,
+    allow_unverified: bool = False,
+) -> Path:
+    """Download the updated Windows executable to a private temp dir, verify SHA-256 + PE header, and swap safely."""
+    _validate_update_url(url)
+    _validate_sha256_requirement(expected_sha256, allow_unverified=allow_unverified)
+    exe_path = _resolve_update_target_exe(target_exe)
+    stage_dir, tmp_exe, norm_sha = download_and_verify_windows_update(
+        url,
+        progress_cb=progress_cb,
+        expected_sha256=expected_sha256,
+        allow_unverified=allow_unverified,
+    )
+    try:
+        return apply_staged_windows_update(
+            stage_dir,
+            tmp_exe,
+            expected_sha256=norm_sha,
+            target_exe=exe_path,
+            allow_unverified=allow_unverified,
+        )
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise

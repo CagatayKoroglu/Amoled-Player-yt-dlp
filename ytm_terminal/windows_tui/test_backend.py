@@ -32,11 +32,18 @@ from google_sync import (
 )
 from ytm_backend import (
     APP_VERSION,
+    AUTO_UPDATE_CHECK_INTERVAL_SECONDS,
+    DEFAULT_GITHUB_REPO,
+    PREF_AUTO_UPDATE_DOWNLOAD,
+    PREF_AUTO_UPDATE_ENABLED,
+    PREF_GITHUB_UPDATE_REPO,
     AudioPlayerProcess,
     LanSyncServer,
     LocalStore,
     Track,
     YtmBackend,
+    _STREAM_CACHE_MAX_ENTRIES,
+    _STREAM_CACHE_TTL_SECONDS,
     _get_with_github_redirects,
     _merge_sync_payload,
     _normalize_github_repo,
@@ -44,14 +51,21 @@ from ytm_backend import (
     _parse_sha256_for_asset,
     _validate_gist_id,
     _validate_update_url,
+    apply_staged_windows_update,
     compare_versions,
     download_and_apply_windows_update,
+    download_and_verify_windows_update,
+    get_effective_update_repo,
     get_github_token,
     has_github_token,
+    is_allowed_stream_url,
     is_newer_version,
     is_valid_video_id,
+    record_update_check,
+    should_auto_check_update,
     sync_with_github_gist,
     sync_with_google,
+    user_agent_for_stream_url,
 )
 
 
@@ -150,7 +164,8 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(snap["playlists"][0]["name"], "Gece")
 
     def test_version_comparison_and_repo_normalization(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.1")
+        self.assertEqual(APP_VERSION, "1.3.2")
+        self.assertEqual(DEFAULT_GITHUB_REPO, "CagatayKoroglu/Amoled-Player-yt-dlp")
         self.assertEqual(compare_versions("1.0.0", "1.0.0"), 0)
         self.assertEqual(compare_versions("v1.0.1", "1.0.0"), 1)
         self.assertEqual(compare_versions("1.2", "1.2.0"), 0)
@@ -896,6 +911,266 @@ class SecurityRemediationTests(unittest.TestCase):
             not_pe.write_bytes(b"PK123456")
             with self.assertRaises(RuntimeError):
                 _verify_pe_header(not_pe)
+
+
+class PerformanceAndAutoUpdateTests(unittest.TestCase):
+    def test_default_github_repo_and_auto_update_throttle_prefs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(db_path=Path(tmp) / "upd_prefs.db")
+            self.assertEqual(get_effective_update_repo(store), DEFAULT_GITHUB_REPO)
+            self.assertTrue(store.get_bool_pref(PREF_AUTO_UPDATE_ENABLED, default=True))
+            self.assertTrue(store.get_bool_pref(PREF_AUTO_UPDATE_DOWNLOAD, default=True))
+            self.assertTrue(should_auto_check_update(store, now_ts=1_000_000.0))
+
+            # Throttled within 6 hours after recording a check
+            record_update_check(store, now_ts=1_000_000.0)
+            self.assertFalse(
+                should_auto_check_update(
+                    store, now_ts=1_000_000.0 + AUTO_UPDATE_CHECK_INTERVAL_SECONDS - 10
+                )
+            )
+            # Allowed again once 6 hours have passed
+            self.assertTrue(
+                should_auto_check_update(
+                    store, now_ts=1_000_000.0 + AUTO_UPDATE_CHECK_INTERVAL_SECONDS + 1
+                )
+            )
+            # Disabled when user turns off auto_update_enabled
+            store.set_bool_pref(PREF_AUTO_UPDATE_ENABLED, False)
+            self.assertFalse(
+                should_auto_check_update(
+                    store, now_ts=1_000_000.0 + AUTO_UPDATE_CHECK_INTERVAL_SECONDS + 100
+                )
+            )
+
+            # Invalid custom repo falls back to DEFAULT_GITHUB_REPO
+            store.set_pref(PREF_GITHUB_UPDATE_REPO, "bad/repo?x=1")
+            self.assertEqual(get_effective_update_repo(store), DEFAULT_GITHUB_REPO)
+            store.set_pref(PREF_GITHUB_UPDATE_REPO, "customOwner/customRepo")
+            self.assertEqual(get_effective_update_repo(store), "customOwner/customRepo")
+
+    def test_innertube_fast_extractor_remembers_winner_and_rejects_bad_urls(self) -> None:
+        self.assertTrue(is_allowed_stream_url("https://rr1---sn.googlevideo.com/videoplayback?c=VISIONOS"))
+        self.assertTrue(is_allowed_stream_url("https://www.youtube.com/audio.m4a"))
+        self.assertFalse(is_allowed_stream_url("http://rr1.googlevideo.com/videoplayback"))
+        self.assertFalse(is_allowed_stream_url("https://evil.example.com/audio.m4a"))
+        self.assertFalse(is_allowed_stream_url("https://user:pass@rr1.googlevideo.com/videoplayback"))
+        self.assertIn("Safari", user_agent_for_stream_url("https://rr1.googlevideo.com/v?c=VISIONOS") or "")
+        self.assertIn("oculus", user_agent_for_stream_url("https://rr1.googlevideo.com/v?c=ANDROID_VR") or "")
+
+        backend = YtmBackend()
+        calls: list[str] = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            cname = headers.get("X-YouTube-Client-Name")
+            cver = headers.get("X-YouTube-Client-Version")
+            calls.append(f"{cname}:{cver}")
+            resp = mock.Mock(status_code=200)
+            if cname == "101":
+                # Simulate VISIONOS returning an untrusted URL (must be rejected)
+                resp.json.return_value = {
+                    "playabilityStatus": {"status": "OK"},
+                    "streamingData": {
+                        "adaptiveFormats": [
+                            {
+                                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                "bitrate": 128000,
+                                "url": "https://evil.example.com/steal",
+                            }
+                        ]
+                    },
+                }
+                return resp
+            # ANDROID_VR succeeds with two valid bitrates
+            resp.json.return_value = {
+                "playabilityStatus": {"status": "OK"},
+                "streamingData": {
+                    "adaptiveFormats": [
+                        {
+                            "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                            "bitrate": 48000,
+                            "url": "https://rr2---sn.googlevideo.com/videoplayback?c=ANDROID_VR&itag=139",
+                        },
+                        {
+                            "mimeType": "audio/webm; codecs=\"opus\"",
+                            "bitrate": 160000,
+                            "url": "https://rr2---sn.googlevideo.com/videoplayback?c=ANDROID_VR&itag=251",
+                        },
+                    ]
+                },
+            }
+            return resp
+
+        with mock.patch.object(backend._http, "post", side_effect=fake_post), \
+             mock.patch("ytm_backend.yt_dlp.YoutubeDL") as m_ydl:
+            high_url = backend.resolve_audio_url("dQw4w9WgXcQ", low_data=False)
+            self.assertIn("itag=251", high_url)
+            self.assertEqual(m_ydl.call_count, 0)
+            self.assertEqual(backend._last_winning_client, "ANDROID_VR:1.65.10")
+
+            # Next uncached track should try ANDROID_VR:1.65.10 FIRST (1 HTTP call!)
+            calls.clear()
+            low_url = backend.resolve_audio_url("aqz-KE-bpKQ", low_data=True)
+            self.assertIn("itag=139", low_url)
+            self.assertEqual(calls, ["28:1.65.10"])
+            self.assertEqual(m_ydl.call_count, 0)
+
+    def test_stream_url_cache_ttl_lru_and_inflight_coalescing(self) -> None:
+        import threading as _th
+
+        backend = YtmBackend()
+        extract_calls = 0
+        extract_lock = _th.Lock()
+
+        def slow_innertube(video_id: str, low_data: bool = False) -> str:
+            nonlocal extract_calls
+            with extract_lock:
+                extract_calls += 1
+            import time as _t
+            _t.sleep(0.15)
+            return f"https://rr1---sn.googlevideo.com/videoplayback?id={video_id}&c=VISIONOS"
+
+        with mock.patch.object(backend, "_resolve_via_innertube", side_effect=slow_innertube):
+            results: list[str] = []
+            threads = [
+                _th.Thread(
+                    target=lambda: results.append(backend.resolve_audio_url("vid_coal1", low_data=False))
+                )
+                for _ in range(5)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+            self.assertEqual(len(results), 5)
+            self.assertEqual(len(set(results)), 1)
+            self.assertEqual(extract_calls, 1)
+
+            # Warm cache hit adds no new extraction
+            cached = backend.resolve_audio_url("vid_coal1", low_data=False)
+            self.assertEqual(cached, results[0])
+            self.assertEqual(extract_calls, 1)
+
+            # Expire cache entry -> forces fresh extraction
+            with backend._cache_lock:
+                old_url, _ = backend._url_cache[("vid_coal1", False)]
+                backend._url_cache[("vid_coal1", False)] = (
+                    old_url,
+                    0.0,
+                )
+            backend.resolve_audio_url("vid_coal1", low_data=False)
+            self.assertEqual(extract_calls, 2)
+
+        # LRU bounded size
+        for i in range(_STREAM_CACHE_MAX_ENTRIES + 15):
+            backend._put_cached_url((f"vid_{i:04d}", False), f"https://rr1.googlevideo.com/{i}")
+        self.assertEqual(len(backend._url_cache), _STREAM_CACHE_MAX_ENTRIES)
+        self.assertNotIn(("vid_0000", False), backend._url_cache)
+        self.assertIn((f"vid_{_STREAM_CACHE_MAX_ENTRIES + 14:04d}", False), backend._url_cache)
+        self.assertEqual(_STREAM_CACHE_TTL_SECONDS, 1200)
+
+    def test_innertube_failure_falls_back_to_yt_dlp(self) -> None:
+        backend = YtmBackend()
+        fake_ydl = mock.Mock()
+        fake_ydl.extract_info.return_value = {
+            "url": "https://rr3---sn.googlevideo.com/videoplayback?fallback=1"
+        }
+        with mock.patch.object(backend, "_resolve_via_innertube", return_value=None), \
+             mock.patch("ytm_backend.yt_dlp.YoutubeDL", return_value=fake_ydl) as m_cls:
+            url = backend.resolve_audio_url("fb_vid123", low_data=False)
+            self.assertIn("fallback=1", url)
+            self.assertEqual(m_cls.call_count, 1)
+            self.assertEqual(fake_ydl.extract_info.call_count, 1)
+            opts = m_cls.call_args.args[0]
+            self.assertTrue(opts["noplaylist"])
+            self.assertTrue(opts["skip_download"])
+
+    def test_ffplay_tuned_flags_and_user_agent(self) -> None:
+        player = AudioPlayerProcess()
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+        fake_proc.wait.return_value = 0
+
+        stream_url = "https://rr1---sn.googlevideo.com/videoplayback?c=VISIONOS"
+        with mock.patch("ytm_backend.find_ffplay", return_value="ffplay.exe"), \
+             mock.patch("ytm_backend.subprocess.Popen", return_value=fake_proc) as m_popen:
+            player.play_url(stream_url)
+            cmd = m_popen.call_args.args[0]
+            for flag in (
+                "-nodisp",
+                "-autoexit",
+                "-vn",
+                "-probesize",
+                "131072",
+                "-analyzeduration",
+                "500000",
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "2",
+                "-protocol_whitelist",
+                "file,http,https,tcp,tls,crypto",
+                "-user_agent",
+                "-i",
+                stream_url,
+            ):
+                self.assertIn(flag, cmd)
+            self.assertNotIn("-ss", cmd)
+            player.stop()
+
+    def test_staged_update_verify_and_apply_security(self) -> None:
+        import shutil as _sh
+
+        pe_bytes = b"MZ" + b"\x00" * 128
+        good_sha = hashlib.sha256(pe_bytes).hexdigest()
+        good_resp = mock.Mock(
+            status_code=200,
+            ok=True,
+            headers={"Content-Length": str(len(pe_bytes))},
+        )
+        good_resp.iter_content.return_value = [pe_bytes]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "YTM_Terminal.exe"
+            with mock.patch("ytm_backend.requests.get", return_value=good_resp):
+                stage_dir, tmp_exe, norm_sha = download_and_verify_windows_update(
+                    "https://github.com/CagatayKoroglu/Amoled-Player-yt-dlp/releases/download/v1.3.3/YTM_Terminal.exe",
+                    expected_sha256=good_sha,
+                )
+            try:
+                self.assertEqual(norm_sha, good_sha)
+                self.assertTrue(tmp_exe.is_file())
+
+                # Tamper staged file -> apply_staged_windows_update must reject BEFORE spawning PowerShell
+                tmp_exe.write_bytes(b"MZ" + b"\xff" * 128)
+                with mock.patch("ytm_backend.subprocess.Popen") as m_popen:
+                    with self.assertRaises(RuntimeError):
+                        apply_staged_windows_update(
+                            stage_dir,
+                            tmp_exe,
+                            expected_sha256=good_sha,
+                            target_exe=fake_exe,
+                        )
+                    self.assertEqual(m_popen.call_count, 0)
+
+                # Restore valid staged bytes -> launches PowerShell with env vars
+                tmp_exe.write_bytes(pe_bytes)
+                with mock.patch("ytm_backend.subprocess.Popen") as m_popen:
+                    apply_staged_windows_update(
+                        stage_dir,
+                        tmp_exe,
+                        expected_sha256=good_sha,
+                        target_exe=fake_exe,
+                    )
+                    self.assertEqual(m_popen.call_count, 1)
+                    ps_env = m_popen.call_args.kwargs["env"]
+                    self.assertEqual(ps_env["YTM_SHA256"], good_sha)
+                    self.assertEqual(ps_env["YTM_NEW_EXE"], str(tmp_exe.resolve()))
+                    self.assertEqual(ps_env["YTM_OLD_EXE"], str(fake_exe.resolve()))
+            finally:
+                _sh.rmtree(stage_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
