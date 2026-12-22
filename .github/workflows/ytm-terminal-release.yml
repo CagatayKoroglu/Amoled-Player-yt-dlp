@@ -81,29 +81,39 @@ jobs:
       # ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD.
       # `ytm_terminal/android/app/build.gradle.kts` reads ANDROID_KEYSTORE_* env vars directly;
       # the keystore is decoded outside the repository workspace and removed with `if: always()`.
-      - name: Decode optional Android release keystore
+      - name: Decode and validate Android release keystore
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          IS_RELEASE_RUN: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
         run: |
+          ANY_PARTIAL=false
+          if [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || [ -n "$ANDROID_KEY_ALIAS" ] || [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            ANY_PARTIAL=true
+          fi
           if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; release APKs will fall back to debug signing (not recommended for production)."
+            if [ "$IS_RELEASE_RUN" = "true" ] || [ "$ANY_PARTIAL" = "true" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is required for release builds (and whenever any ANDROID_KEY_* secret is set) to prevent incompatible debug-signed APKs." >&2
+              exit 1
+            fi
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; non-release master build will use debug signing."
             exit 0
           fi
           if [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
-            echo "All Android signing secrets (PASSWORD, ALIAS, KEY_PASSWORD) are required when ANDROID_KEYSTORE_BASE64 is set." >&2
+            echo "::error::All Android signing secrets (PASSWORD, ALIAS, KEY_PASSWORD) are required when ANDROID_KEYSTORE_BASE64 is set." >&2
             exit 1
           fi
           KEYSTORE_PATH="$RUNNER_TEMP/ytm-release.jks"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
           chmod 600 "$KEYSTORE_PATH"
           if [ ! -s "$KEYSTORE_PATH" ]; then
-            echo "Decoded Android keystore is empty." >&2
+            echo "::error::Decoded Android keystore is empty." >&2
             exit 1
           fi
+          keytool -list -keystore "$KEYSTORE_PATH" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" >/dev/null
           echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
           echo "RELEASE_REQUIRE_SIGNING=true" >> "$GITHUB_ENV"
 
@@ -113,6 +123,24 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: flutter build apk --release --split-per-abi --suppress-analytics
+
+      - name: Verify release APK signing certificate
+        if: env.RELEASE_REQUIRE_SIGNING == 'true'
+        shell: bash
+        run: |
+          APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in Android SDK build-tools." >&2
+            exit 1
+          fi
+          for apk in build/app/outputs/flutter-apk/app-*-release.apk; do
+            OUT="$("$APKSIGNER" verify --print-certs "$apk")"
+            if echo "$OUT" | grep -q "CN=Android Debug"; then
+              echo "::error::$apk is signed with CN=Android Debug instead of the release keystore!" >&2
+              exit 1
+            fi
+            echo "Verified release cert for $(basename "$apk"): $(echo "$OUT" | grep 'SHA-256 digest' | head -n 1)"
+          done
 
       - name: Clean up temporary Android keystore
         if: always()
