@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -27,8 +28,11 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   @override
   GoogleSyncService get googleSyncService => throw UnimplementedError();
 
+  UpdateService _updateService = const UpdateService();
+
   @override
-  UpdateService get updateService => const UpdateService();
+  UpdateService get updateService => _updateService;
+  set updateService(UpdateService value) => _updateService = value;
 
   List<Track> _queue = [];
   int _currentIndex = -1;
@@ -56,6 +60,8 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   String? _currentAudioQualityLabel;
   UpdateInfo? _availableUpdate;
   GoogleSyncStatus? _googleSyncStatus;
+  bool _hasPendingBackupRestore = false;
+  bool _autoBackupAvailable = false;
 
   Duration? lastSeek;
   Track? lastPlayedTrack;
@@ -68,6 +74,11 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   int retryCalls = 0;
   int googleSyncCalls = 0;
   int googleDisconnectCalls = 0;
+  int backupLibraryCalls = 0;
+  int restoreLibraryCalls = 0;
+  int dismissBackupBannerCalls = 0;
+  int stubRestoreCount = 3;
+  Future<void> Function()? onBackupLibrary;
   int _nextPlaylistId = 1;
   final Map<int, List<Track>> _playlistTracks = {};
   final Map<String, String> savedPrefs = {};
@@ -209,6 +220,32 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   GoogleSyncStatus? get googleSyncStatus => _googleSyncStatus;
   @override
   bool get isGoogleSyncConnected => _googleSyncStatus?.isConnected ?? false;
+  @override
+  bool get hasPendingBackupRestore => _hasPendingBackupRestore;
+  @override
+  bool get autoBackupAvailable => _autoBackupAvailable;
+
+  @override
+  void dismissPendingBackupRestore() {
+    dismissBackupBannerCalls++;
+    _hasPendingBackupRestore = false;
+    notifyListeners();
+  }
+
+  @override
+  Future<bool> backupLibraryNow() async {
+    backupLibraryCalls++;
+    await onBackupLibrary?.call();
+    return true;
+  }
+
+  @override
+  Future<int> restoreLibraryFromDevice() async {
+    restoreLibraryCalls++;
+    _hasPendingBackupRestore = false;
+    notifyListeners();
+    return stubRestoreCount;
+  }
 
   @override
   Future<void> checkForUpdatesSilently() async {}
@@ -297,6 +334,8 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
     String? currentAudioQualityLabel,
     UpdateInfo? availableUpdate,
     GoogleSyncStatus? googleSyncStatus,
+    bool? hasPendingBackupRestore,
+    bool? autoBackupAvailable,
   }) {
     if (recommendations != null) {
       _recommendations = List<Track>.from(recommendations);
@@ -325,6 +364,12 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
     _currentAudioQualityLabel = currentAudioQualityLabel;
     _availableUpdate = availableUpdate;
     _googleSyncStatus = googleSyncStatus;
+    if (hasPendingBackupRestore != null) {
+      _hasPendingBackupRestore = hasPendingBackupRestore;
+    }
+    if (autoBackupAvailable != null) {
+      _autoBackupAvailable = autoBackupAvailable;
+    }
     notifyListeners();
   }
 
@@ -661,6 +706,39 @@ void main() {
       expect(await ctrl.hasSavedGithubToken(), isTrue);
       expect(await vault.read(GoogleSyncService.githubTokenKey), 'ghp_legacytoken123');
       expect(await store.getPref('github_token'), isNull);
+    });
+
+    test('auto-backup fires safely without throwing when native channel unavailable', () async {
+      final store = LocalStore(dbPath: inMemoryDatabasePath);
+      final ctrl = PlayerController(localStore: store);
+      addTearDown(ctrl.dispose);
+
+      const track = Track(
+        videoId: 'dQw4w9WgXcQ',
+        title: 'Backup Safe Track',
+        artist: 'Artist',
+        durationSeconds: 180,
+      );
+      await ctrl.toggleFavorite(track);
+      await ctrl.followArtist(
+        const FollowedArtist(artistId: 'UCtest1', name: 'Test Artist'),
+      );
+      await ctrl.blockArtist(artistId: 'UCblk1', artistName: 'Blocked Artist');
+      final pid = await ctrl.createPlaylist('Auto Backup Mix');
+      await ctrl.addTrackToPlaylist(pid, track);
+      await ctrl.removeTrackFromPlaylist(pid, track.videoId);
+      await ctrl.deletePlaylist(pid);
+
+      expect(await ctrl.backupLibraryNow(), isFalse);
+      expect(await ctrl.restoreLibraryFromDevice(), equals(0));
+      expect(ctrl.hasPendingBackupRestore, isFalse);
+
+      // Verify snapshot itself contains only non-sensitive library data.
+      final snap = jsonDecode(await ctrl.exportSyncJson()) as Map<String, dynamic>;
+      expect(
+        snap.keys.toSet(),
+        equals({'favorites', 'followedArtists', 'blockedArtists', 'playlists'}),
+      );
     });
   });
 
@@ -1214,5 +1292,178 @@ void main() {
       expect(btn.onPressed, isNull);
       expect(ctrl.playTrackCalls, 0);
     });
+
+    testWidgets(
+        'pending device backup banner is visible and 1-tap restore triggers restoreLibraryFromDevice',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 740);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()
+        ..stubRestoreCount = 4
+        ..seed(hasPendingBackupRestore: true);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('backup_restore_banner')), findsOneWidget);
+      expect(
+        find.text(
+          'Önceki yedeğiniz bulundu — takip ettiğiniz sanatçılar ve listeler',
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const Key('backup_restore_cta')));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.restoreLibraryCalls, 1);
+      expect(ctrl.hasPendingBackupRestore, isFalse);
+      expect(find.byKey(const Key('backup_restore_banner')), findsNothing);
+      expect(
+        find.text('4 öğe cihaz yedeğinden geri yüklendi'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+        'Sync sheet shows device backup buttons and non-sensitive path note',
+        (tester) async {
+      final ctrl = FakePlayerController();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('header_sync_btn')));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Cihaza Yedekle'), findsOneWidget);
+      expect(find.text('Cihaz Yedeğinden Geri Yükle'), findsOneWidget);
+      expect(
+        find.textContaining('Downloads/YTM_Terminal/ytm_library_backup.json'),
+        findsOneWidget,
+      );
+
+      await tester.ensureVisible(find.byKey(const Key('device_backup_save_btn')));
+      await tester.tap(find.byKey(const Key('device_backup_save_btn')));
+      await tester.pumpAndSettle();
+      expect(ctrl.backupLibraryCalls, 1);
+
+      await tester.ensureVisible(
+        find.byKey(const Key('device_backup_restore_btn')),
+      );
+      await tester.tap(find.byKey(const Key('device_backup_restore_btn')));
+      await tester.pumpAndSettle();
+      expect(ctrl.restoreLibraryCalls, 1);
+    });
+
+    testWidgets(
+        'signature-mismatch warning dialog triggers backupLibraryNow before installApk',
+        (tester) async {
+      final apkSha = 'a' * 64;
+      final callOrder = <String>[];
+      final ctrl = FakePlayerController()
+        ..updateService = _StubSignatureUpdateService(
+          cachedPath: '/cache/updates/ytm_1.4.0.apk',
+          signatureResult: const ApkSignatureCheck(
+            matches: false,
+            packageMatches: true,
+            installedCert: '1111222233334444',
+            apkCert: 'aaaabbbbccccdddd',
+          ),
+          onInstall: () async {
+            callOrder.add('install');
+          },
+        )
+        ..onBackupLibrary = () async {
+          callOrder.add('backup');
+        }
+        ..savedPrefs[UpdateService.prefAutoUpdateCheck] = 'false'
+        ..savedPrefs[UpdateService.prefAutoUpdateDownload] = 'false'
+        ..savedPrefs[UpdateService.prefDownloadedApkPath] =
+            '/cache/updates/ytm_1.4.0.apk'
+        ..savedPrefs[UpdateService.prefDownloadedApkVersion] = '1.4.0'
+        ..savedPrefs[UpdateService.prefDownloadedApkSha256] = apkSha
+        ..seed(
+          availableUpdate: UpdateInfo(
+            hasUpdate: true,
+            latestVersion: '1.4.0',
+            downloadUrl: 'https://example.com/app-arm64-v8a-release.apk',
+            expectedSha256: apkSha,
+          ),
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('auto_update_banner_cta')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.textContaining('Farklı imza anahtarı tespit edildi!'),
+        findsOneWidget,
+      );
+      expect(find.text('Şimdi Yedekle & Devam Et'), findsOneWidget);
+      expect(find.text('İptal'), findsOneWidget);
+      expect(ctrl.backupLibraryCalls, 0);
+      expect(callOrder, isEmpty);
+
+      await tester.tap(find.byKey(const Key('sig_mismatch_backup_continue_btn')));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.backupLibraryCalls, 1);
+      expect(callOrder, equals(['backup', 'install']));
+    });
   });
+}
+
+class _StubSignatureUpdateService extends UpdateService {
+  final String cachedPath;
+  final ApkSignatureCheck signatureResult;
+  final Future<void> Function() onInstall;
+
+  const _StubSignatureUpdateService({
+    required this.cachedPath,
+    required this.signatureResult,
+    required this.onInstall,
+  });
+
+  @override
+  Future<String?> getVerifiedCachedApkPath({
+    required String? filePath,
+    required String? cachedVersion,
+    required String? cachedSha256,
+    required UpdateInfo latestInfo,
+  }) async {
+    return filePath == cachedPath ? cachedPath : null;
+  }
+
+  @override
+  Future<ApkSignatureCheck> checkApkSignatureMatch(String apkPath) async {
+    return signatureResult;
+  }
+
+  @override
+  Future<void> installApk(String filePath, {String? expectedSha256}) async {
+    await onInstall();
+  }
 }

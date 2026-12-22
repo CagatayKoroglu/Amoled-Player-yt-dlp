@@ -33,6 +33,27 @@ class UpdateInfo {
   String? get apkName => assetName;
 }
 
+/// Result of comparing a downloaded APK's signing certificate against the
+/// currently installed app signature.
+class ApkSignatureCheck {
+  final bool? matches;
+  final bool? packageMatches;
+  final String? installedCert;
+  final String? apkCert;
+  final String? error;
+
+  const ApkSignatureCheck({
+    this.matches,
+    this.packageMatches,
+    this.installedCert,
+    this.apkCert,
+    this.error,
+  });
+
+  bool get isMismatch => matches == false;
+  bool get isKnown => matches != null;
+}
+
 class _DigestSink implements Sink<Digest> {
   Digest? value;
 
@@ -48,8 +69,8 @@ class _DigestSink implements Sink<Digest> {
 /// Checks GitHub Releases for newer APKs, verifies download integrity, and
 /// triggers Android in-app installation.
 class UpdateService {
-  static const String appVersion = '1.3.3';
-  static const int appBuildNumber = 8;
+  static const String appVersion = '1.3.4';
+  static const int appBuildNumber = 9;
   static const String appVersionFull = '$appVersion+$appBuildNumber';
   static const String defaultGithubRepo =
       'CagatayKoroglu/Amoled-Player-yt-dlp';
@@ -82,16 +103,19 @@ class UpdateService {
   final Future<Directory> Function()? _tempDirProvider;
   final Future<String> Function()? _abiProvider;
   final Future<void> Function(String filePath)? _apkInstaller;
+  final Future<ApkSignatureCheck> Function(String filePath)? _signatureChecker;
 
   const UpdateService({
     Uri Function(String repo)? releaseApiUriBuilder,
     Future<Directory> Function()? tempDirProvider,
     Future<String> Function()? abiProvider,
     Future<void> Function(String filePath)? apkInstaller,
+    Future<ApkSignatureCheck> Function(String filePath)? signatureChecker,
   }) : _releaseApiUriBuilder = releaseApiUriBuilder,
        _tempDirProvider = tempDirProvider,
        _abiProvider = abiProvider,
-       _apkInstaller = apkInstaller;
+       _apkInstaller = apkInstaller,
+       _signatureChecker = signatureChecker;
 
   /// Returns [savedRepo] trimmed when non-empty, otherwise [defaultGithubRepo].
   static String resolveGithubRepo(String? savedRepo) {
@@ -581,6 +605,49 @@ class UpdateService {
       expectedSha256: expectedSha256,
       allowUnverified: allowUnverified,
     );
+  }
+
+  /// Checks whether the signing certificate of a downloaded APK inside
+  /// `cacheDir/updates/` matches the currently installed app.
+  ///
+  /// Returns an unknown [ApkSignatureCheck] (`matches == null`) gracefully on
+  /// non-Android platforms, unit tests, or if the native channel is unavailable.
+  Future<ApkSignatureCheck> checkApkSignatureMatch(String apkPath) async {
+    if (_signatureChecker != null) {
+      return _signatureChecker(apkPath);
+    }
+    if (apkPath.trim().isEmpty || _controlCharsPattern.hasMatch(apkPath)) {
+      return const ApkSignatureCheck(error: 'Invalid APK file path.');
+    }
+    if (!Platform.isAndroid) {
+      return const ApkSignatureCheck();
+    }
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'checkApkSignatureMatch',
+        {'path': apkPath},
+      );
+      if (raw == null) {
+        return const ApkSignatureCheck();
+      }
+      final matches = raw['matches'] is bool ? raw['matches'] as bool : null;
+      final packageMatches =
+          raw['packageMatches'] is bool ? raw['packageMatches'] as bool : null;
+      final installedCert = raw['installedCert'] as String?;
+      final apkCert = raw['apkCert'] as String?;
+      return ApkSignatureCheck(
+        matches: matches,
+        packageMatches: packageMatches,
+        installedCert: installedCert,
+        apkCert: apkCert,
+      );
+    } on MissingPluginException {
+      return const ApkSignatureCheck();
+    } on PlatformException catch (e) {
+      return ApkSignatureCheck(error: e.message ?? e.code);
+    } catch (e) {
+      return ApkSignatureCheck(error: e.toString());
+    }
   }
 
   /// Triggers the native Android installer for an already-downloaded APK file.

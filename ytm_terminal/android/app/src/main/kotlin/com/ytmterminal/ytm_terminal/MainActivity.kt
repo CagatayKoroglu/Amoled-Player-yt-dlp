@@ -1,9 +1,16 @@
 package com.ytmterminal.ytm_terminal
 
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -12,8 +19,11 @@ import androidx.core.content.FileProvider
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -26,11 +36,15 @@ import javax.crypto.spec.GCMParameterSpec
 class MainActivity : AudioServiceActivity() {
     private val updaterChannel = "com.ytmterminal/updater"
     private val securityChannel = "com.ytmterminal/security"
+    private val backupChannel = "com.ytmterminal/backup"
 
     private val keystoreProvider = "AndroidKeyStore"
     private val keyAlias = "ytm_terminal_google_sync_key"
     private val prefsName = "ytm_secure_vault"
     private val gcmTagLengthBits = 128
+    private val maxBackupBytes = 5 * 1024 * 1024
+    private val backupFileName = "ytm_library_backup.json"
+    private val backupSubDir = "YTM_Terminal"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -57,6 +71,55 @@ class MainActivity : AudioServiceActivity() {
                         val abi = Build.SUPPORTED_ABIS.firstOrNull()?.takeIf { it.isNotBlank() }
                             ?: "arm64-v8a"
                         result.success(abi)
+                    }
+
+                    "checkApkSignatureMatch" -> {
+                        val path = call.argument<String>("path")
+                        if (path.isNullOrBlank()) {
+                            result.error("INVALID_ARGS", "Missing APK file path", null)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            result.success(checkApkSignatureMatch(path))
+                        } catch (e: Exception) {
+                            result.error("SIG_CHECK_ERROR", e.message, null)
+                        }
+                    }
+
+                    else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, backupChannel)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "saveLibraryBackup" -> {
+                        val jsonText = call.argument<String>("jsonText")
+                        if (jsonText == null) {
+                            result.error("INVALID_ARGS", "Missing jsonText", null)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            result.success(saveLibraryBackup(jsonText))
+                        } catch (e: Exception) {
+                            result.error("BACKUP_WRITE_ERROR", e.message, null)
+                        }
+                    }
+
+                    "readLibraryBackup" -> {
+                        try {
+                            result.success(readLibraryBackup())
+                        } catch (e: Exception) {
+                            result.error("BACKUP_READ_ERROR", e.message, null)
+                        }
+                    }
+
+                    "hasLibraryBackup" -> {
+                        try {
+                            result.success(hasLibraryBackup())
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
                     }
 
                     else -> result.notImplemented()
@@ -228,20 +291,7 @@ class MainActivity : AudioServiceActivity() {
         startActivity(intent)
     }
 
-    private fun installApk(filePath: String, expectedSha256: String? = null): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !packageManager.canRequestPackageInstalls()
-        ) {
-            val settingsIntent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:$packageName")
-            ).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(settingsIntent)
-            return false
-        }
-
+    private fun resolveConfinedApkFile(filePath: String): File {
         val updatesDir = File(cacheDir, "updates").canonicalFile
         val updatesDirPrefix = if (updatesDir.path.endsWith(File.separator)) {
             updatesDir.path
@@ -256,8 +306,333 @@ class MainActivity : AudioServiceActivity() {
             throw IllegalArgumentException("APK file not found or not a regular file")
         }
         if (!apkFile.name.lowercase(Locale.ROOT).endsWith(".apk")) {
-            throw IllegalArgumentException("Only .apk files may be installed")
+            throw IllegalArgumentException("Only .apk files may be processed")
         }
+        return apkFile
+    }
+
+    private fun checkApkSignatureMatch(filePath: String): Map<String, Any> {
+        val apkFile = resolveConfinedApkFile(filePath)
+        val installedCerts = getInstalledSigningCerts()
+        val (archivePackage, apkCerts) = getArchiveSigningCerts(apkFile.path)
+        val packageMatches = archivePackage == packageName
+        val matches = packageMatches &&
+            installedCerts.isNotEmpty() &&
+            apkCerts.isNotEmpty() &&
+            installedCerts.intersect(apkCerts).isNotEmpty()
+        val installedPrefix = installedCerts.firstOrNull()?.take(16) ?: ""
+        val apkPrefix = apkCerts.firstOrNull()?.take(16) ?: ""
+        return mapOf(
+            "matches" to matches,
+            "installedCert" to installedPrefix,
+            "apkCert" to apkPrefix,
+            "packageMatches" to packageMatches
+        )
+    }
+
+    private fun getInstalledSigningCerts(): Set<String> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = packageManager.getPackageInfo(
+                packageName,
+                PackageManager.GET_SIGNING_CERTIFICATES
+            )
+            val certs = extractSigningCertsApi28(info)
+            if (certs.isNotEmpty()) return certs
+        }
+        return getLegacyInstalledSigningCerts()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getLegacyInstalledSigningCerts(): Set<String> {
+        val info = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+        return hashSignatures(info.signatures)
+    }
+
+    private fun getArchiveSigningCerts(apkPath: String): Pair<String?, Set<String>> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = packageManager.getPackageArchiveInfo(
+                apkPath,
+                PackageManager.GET_SIGNING_CERTIFICATES
+            ) ?: throw SecurityException("Unable to parse APK archive metadata")
+            val certs = extractSigningCertsApi28(info)
+            if (certs.isNotEmpty()) {
+                return Pair(info.packageName, certs)
+            }
+            @Suppress("DEPRECATION")
+            val legacyInfo = packageManager.getPackageArchiveInfo(
+                apkPath,
+                PackageManager.GET_SIGNATURES
+            ) ?: info
+            @Suppress("DEPRECATION")
+            return Pair(legacyInfo.packageName, hashSignatures(legacyInfo.signatures))
+        }
+        @Suppress("DEPRECATION")
+        val legacyInfo = packageManager.getPackageArchiveInfo(
+            apkPath,
+            PackageManager.GET_SIGNATURES
+        ) ?: throw SecurityException("Unable to parse APK archive metadata")
+        @Suppress("DEPRECATION")
+        return Pair(legacyInfo.packageName, hashSignatures(legacyInfo.signatures))
+    }
+
+    private fun extractSigningCertsApi28(info: PackageInfo): Set<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return emptySet()
+        val signingInfo = info.signingInfo ?: return emptySet()
+        val signers = if (signingInfo.hasMultipleSigners()) {
+            signingInfo.apkContentsSigners
+        } else {
+            signingInfo.signingCertificateHistory
+        }
+        return hashSignatures(signers)
+    }
+
+    private fun hashSignatures(signatures: Array<Signature>?): Set<String> {
+        if (signatures.isNullOrEmpty()) return emptySet()
+        val result = LinkedHashSet<String>()
+        for (sig in signatures) {
+            val digest = MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
+            result.add(bytesToHex(digest))
+        }
+        return result
+    }
+
+    private fun saveLibraryBackup(jsonText: String): Boolean {
+        val bytes = jsonText.toByteArray(StandardCharsets.UTF_8)
+        if (bytes.size > maxBackupBytes) {
+            throw IllegalArgumentException("Backup payload exceeds 5 MiB limit")
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            saveLibraryBackupMediaStore(bytes)
+        } else {
+            saveLibraryBackupLegacy(bytes)
+        }
+    }
+
+    private fun readLibraryBackup(): String? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            readLibraryBackupMediaStore()
+        } else {
+            readLibraryBackupLegacy()
+        }
+    }
+
+    private fun hasLibraryBackup(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            hasLibraryBackupMediaStore()
+        } else {
+            val file = legacyBackupFile() ?: return false
+            file.exists() && file.isFile && file.length() <= maxBackupBytes
+        }
+    }
+
+    private fun backupRelativePathWithSlash(): String =
+        "${Environment.DIRECTORY_DOWNLOADS}/$backupSubDir/"
+
+    private fun backupRelativePathNoSlash(): String =
+        "${Environment.DIRECTORY_DOWNLOADS}/$backupSubDir"
+
+    private fun queryBackupUrisMediaStore(): List<Uri> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
+        val uris = mutableListOf<Uri>()
+        val projection = arrayOf(MediaStore.MediaColumns._ID)
+        val selection =
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND (" +
+                "${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR " +
+                "${MediaStore.MediaColumns.RELATIVE_PATH} = ?)"
+        val selectionArgs = arrayOf(
+            backupFileName,
+            backupRelativePathWithSlash(),
+            backupRelativePathNoSlash()
+        )
+        val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+        contentResolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            selectionArgs,
+            sortOrder
+        )?.use { cursor ->
+            val idIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(idIdx)
+                uris.add(
+                    ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                )
+            }
+        }
+        return uris
+    }
+
+    private fun saveLibraryBackupMediaStore(bytes: ByteArray): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        val existingUris = try {
+            queryBackupUrisMediaStore()
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        // Prefer updating our existing entry cleanly to avoid (1), (2) duplicates.
+        if (existingUris.isNotEmpty()) {
+            val primaryUri = existingUris.first()
+            try {
+                val stream = contentResolver.openOutputStream(primaryUri, "wt")
+                if (stream != null) {
+                    stream.use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    }
+                    // Best-effort cleanup of any duplicate entries owned by this app.
+                    for (dup in existingUris.drop(1)) {
+                        try {
+                            contentResolver.delete(dup, null, null)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    return true
+                }
+            } catch (_: Exception) {
+                // Could not overwrite (e.g., owned by a different app UID after reinstall).
+                try {
+                    contentResolver.delete(primaryUri, null, null)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, backupFileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "application/json")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, backupRelativePathNoSlash())
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: return false
+        return try {
+            val stream = contentResolver.openOutputStream(uri, "wt")
+                ?: throw IllegalStateException("Unable to open MediaStore backup output stream")
+            stream.use { out ->
+                out.write(bytes)
+                out.flush()
+            }
+            val commitValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            contentResolver.update(uri, commitValues, null, null)
+            true
+        } catch (e: Exception) {
+            try {
+                contentResolver.delete(uri, null, null)
+            } catch (_: Exception) {
+            }
+            throw e
+        }
+    }
+
+    private fun readLibraryBackupMediaStore(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val uris = try {
+            queryBackupUrisMediaStore()
+        } catch (_: Exception) {
+            return null
+        }
+        for (uri in uris) {
+            try {
+                val stream = contentResolver.openInputStream(uri) ?: continue
+                return stream.use { readBoundedUtf8(it) }
+            } catch (e: IllegalStateException) {
+                throw e
+            } catch (_: Exception) {
+                continue
+            }
+        }
+        return null
+    }
+
+    private fun hasLibraryBackupMediaStore(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        val uris = try {
+            queryBackupUrisMediaStore()
+        } catch (_: Exception) {
+            return false
+        }
+        for (uri in uris) {
+            try {
+                contentResolver.openInputStream(uri)?.use { return true }
+            } catch (_: Exception) {
+                continue
+            }
+        }
+        return false
+    }
+
+    private fun legacyBackupFile(): File? {
+        val baseDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return null
+        return File(File(baseDir, backupSubDir), backupFileName)
+    }
+
+    private fun saveLibraryBackupLegacy(bytes: ByteArray): Boolean {
+        val target = legacyBackupFile() ?: return false
+        val dir = target.parentFile ?: return false
+        if (!dir.exists() && !dir.mkdirs()) {
+            return false
+        }
+        val tmp = File(dir, "$backupFileName.tmp")
+        FileOutputStream(tmp).use { out ->
+            out.write(bytes)
+            out.flush()
+        }
+        if (target.exists() && !target.delete()) {
+            tmp.delete()
+            return false
+        }
+        return if (tmp.renameTo(target)) {
+            true
+        } else {
+            tmp.delete()
+            false
+        }
+    }
+
+    private fun readLibraryBackupLegacy(): String? {
+        val file = legacyBackupFile() ?: return null
+        if (!file.exists() || !file.isFile) return null
+        if (file.length() > maxBackupBytes) {
+            throw IllegalStateException("Backup payload exceeds 5 MiB limit")
+        }
+        return FileInputStream(file).use { readBoundedUtf8(it) }
+    }
+
+    private fun readBoundedUtf8(input: InputStream): String {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            total += read
+            if (total > maxBackupBytes) {
+                throw IllegalStateException("Backup payload exceeds 5 MiB limit")
+            }
+            out.write(buffer, 0, read)
+        }
+        return String(out.toByteArray(), StandardCharsets.UTF_8)
+    }
+
+    private fun installApk(filePath: String, expectedSha256: String? = null): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(settingsIntent)
+            return false
+        }
+
+        val apkFile = resolveConfinedApkFile(filePath)
 
         if (!expectedSha256.isNullOrBlank()) {
             val normalizedExpected = expectedSha256
@@ -311,6 +686,17 @@ class MainActivity : AudioServiceActivity() {
             }
         }
         return digest.digest()
+    }
+
+    private fun bytesToHex(bytes: ByteArray): String {
+        val hexChars = CharArray(bytes.size * 2)
+        val digits = "0123456789abcdef"
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            hexChars[i * 2] = digits[v ushr 4]
+            hexChars[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return String(hexChars)
     }
 
     private fun hexToBytes(hex: String): ByteArray {

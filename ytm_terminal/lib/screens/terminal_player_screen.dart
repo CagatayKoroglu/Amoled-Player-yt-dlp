@@ -167,6 +167,8 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
       _c.isGoogleSyncConnected,
       _c.googleSyncStatus?.accountEmail,
       _c.googleSyncStatus?.lastSyncedAt,
+      _c.hasPendingBackupRestore,
+      _c.autoBackupAvailable,
       trackListSig(_c.queue),
       trackListSig(_c.recommendations),
       trackListSig(_c.discoverTrending),
@@ -415,6 +417,14 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
         await _showUpdateDialog();
         return;
       }
+      if (!mounted) return;
+      final canProceed = await _confirmSignatureMismatchIfNeeded(
+        context: context,
+        updateService: _c.updateService,
+        apkPath: verifiedPath,
+        onBackupNow: _c.backupLibraryNow,
+      );
+      if (!canProceed || !mounted) return;
       await _c.updateService.installApk(
         verifiedPath,
         expectedSha256: info.expectedSha256,
@@ -836,6 +846,7 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
           sha256: sha256,
         ),
         onCacheInvalidated: _clearCachedApkPrefs,
+        onBackupLibraryNow: _c.backupLibraryNow,
       ),
     );
   }
@@ -1374,12 +1385,102 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
         child: Column(
           children: [
             _buildTopBar(),
+            _buildBackupRestoreBanner(),
             _buildUpdateBanner(),
             Expanded(child: _buildBody()),
             _buildMiniPlayer(),
             _buildBottomNav(),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildBackupRestoreBanner() {
+    if (!_c.hasPendingBackupRestore) return const SizedBox.shrink();
+    return Container(
+      key: const Key('backup_restore_banner'),
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      decoration: BoxDecoration(
+        color: TerminalTheme.accentDim,
+        borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+        border: Border.all(
+          color: TerminalTheme.accent.withValues(alpha: 0.6),
+        ),
+      ),
+      child: Row(
+        children: [
+          const Icon(
+            Icons.restore_rounded,
+            color: TerminalTheme.accent,
+            size: 18,
+          ),
+          const SizedBox(width: 10),
+          const Expanded(
+            child: Text(
+              'Önceki yedeğiniz bulundu — takip ettiğiniz sanatçılar ve listeler',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: TerminalTheme.textPrimary,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                height: 1.3,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton(
+            key: const Key('backup_restore_cta'),
+            style: TextButton.styleFrom(
+              backgroundColor: TerminalTheme.accent,
+              foregroundColor: TerminalTheme.bg,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              shape: const StadiumBorder(),
+            ),
+            onPressed: () async {
+              try {
+                final count = await _c.restoreLibraryFromDevice();
+                if (!mounted) return;
+                _showSnack(
+                  count > 0
+                      ? '$count öğe cihaz yedeğinden geri yüklendi'
+                      : 'Yedek geri yüklendi',
+                );
+              } catch (e) {
+                if (!mounted) return;
+                _showSnack(
+                  'Geri yükleme hatası: ${PlayerController.sanitizeErrorMessage(e)}',
+                );
+              }
+            },
+            child: const Text(
+              'Geri Yükle',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          TextButton(
+            key: const Key('backup_restore_dismiss'),
+            style: TextButton.styleFrom(
+              foregroundColor: TerminalTheme.textSecondary,
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: _c.dismissPendingBackupRestore,
+            child: const Text(
+              'Kapat',
+              style: TextStyle(fontSize: 11.5),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -5661,6 +5762,139 @@ class _SyncSheetState extends State<_SyncSheet> {
                 ],
                 const SizedBox(height: 16),
                 const Divider(height: 1, color: TerminalTheme.border),
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: TerminalTheme.bg,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: TerminalTheme.border),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const Row(
+                        children: [
+                          Icon(
+                            Icons.save_alt_rounded,
+                            color: TerminalTheme.accent,
+                            size: 16,
+                          ),
+                          SizedBox(width: 7),
+                          Expanded(
+                            child: Text(
+                              'Cihaz Yedeği (Otomatik)',
+                              style: TextStyle(
+                                color: TerminalTheme.textPrimary,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 5),
+                      const Text(
+                        'Downloads/YTM_Terminal/ytm_library_backup.json — token/şifre içermez, uygulama kaldırılsa da silinmez.',
+                        style: TextStyle(
+                          color: TerminalTheme.textSecondary,
+                          fontSize: 11,
+                          height: 1.35,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          OutlinedButton.icon(
+                            key: const Key('device_backup_save_btn'),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: TerminalTheme.accent,
+                              side: const BorderSide(color: TerminalTheme.border),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                            ),
+                            onPressed: _busy
+                                ? null
+                                : () async {
+                                    setState(() => _busy = true);
+                                    try {
+                                      final ok = await _c.backupLibraryNow();
+                                      if (!mounted) return;
+                                      setState(() {
+                                        _isError = !ok;
+                                        _feedback = ok
+                                            ? 'Kütüphane yedeği cihaza kaydedildi.'
+                                            : 'Bu platformda cihaz yedeği kullanılamıyor.';
+                                      });
+                                      widget.onMessage(_feedback!);
+                                    } finally {
+                                      if (mounted) {
+                                        setState(() => _busy = false);
+                                      }
+                                    }
+                                  },
+                            icon: const Icon(Icons.backup_rounded, size: 15),
+                            label: const Text(
+                              'Cihaza Yedekle',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                          ),
+                          OutlinedButton.icon(
+                            key: const Key('device_backup_restore_btn'),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: TerminalTheme.textPrimary,
+                              side: const BorderSide(color: TerminalTheme.border),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                            ),
+                            onPressed: _busy
+                                ? null
+                                : () async {
+                                    setState(() => _busy = true);
+                                    try {
+                                      final count =
+                                          await _c.restoreLibraryFromDevice();
+                                      if (!mounted) return;
+                                      setState(() {
+                                        _isError = false;
+                                        _feedback = count > 0
+                                            ? '$count öğe cihaz yedeğinden geri yüklendi.'
+                                            : 'Yeni öğe bulunamadı veya yedek dosyası boş.';
+                                      });
+                                      widget.onMessage(_feedback!);
+                                    } catch (e) {
+                                      if (!mounted) return;
+                                      setState(() {
+                                        _isError = true;
+                                        _feedback =
+                                            'Geri yükleme hatası: ${PlayerController.sanitizeErrorMessage(e)}';
+                                      });
+                                      widget.onMessage(_feedback!);
+                                    } finally {
+                                      if (mounted) {
+                                        setState(() => _busy = false);
+                                      }
+                                    }
+                                  },
+                            icon: const Icon(Icons.restore_rounded, size: 15),
+                            label: const Text(
+                              'Cihaz Yedeğinden Geri Yükle',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                const Divider(height: 1, color: TerminalTheme.border),
                 const SizedBox(height: 10),
                 InkWell(
                   borderRadius: BorderRadius.circular(10),
@@ -5863,6 +6097,90 @@ class _SyncSheetState extends State<_SyncSheet> {
   }
 }
 
+Future<bool> _confirmSignatureMismatchIfNeeded({
+  required BuildContext context,
+  required UpdateService updateService,
+  required String apkPath,
+  required Future<bool> Function() onBackupNow,
+}) async {
+  final sigCheck = await updateService.checkApkSignatureMatch(apkPath);
+  if (sigCheck.matches != false) {
+    return true;
+  }
+  if (!context.mounted) return false;
+  final certDetail =
+      (sigCheck.installedCert != null || sigCheck.apkCert != null)
+          ? '\n\nMevcut imza: ${sigCheck.installedCert ?? "-"}\n'
+              'Yeni APK imzası: ${sigCheck.apkCert ?? "-"}'
+          : '';
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      backgroundColor: TerminalTheme.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(TerminalTheme.radiusLg),
+        side: const BorderSide(color: TerminalTheme.warning),
+      ),
+      title: const Row(
+        children: [
+          Icon(
+            Icons.key_off_rounded,
+            color: TerminalTheme.warning,
+            size: 20,
+          ),
+          SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Farklı İmza Anahtarı',
+              style: TextStyle(
+                color: TerminalTheme.textPrimary,
+                fontSize: 15.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+      content: Text(
+        'Farklı imza anahtarı tespit edildi! Güncellemek için eski uygulamayı '
+        'kaldırmanız gerekebilir. Verileriniz cihaz yedeğine kaydedildi — '
+        'kurulumdan sonra tek dokunuşla geri yükleyebilirsiniz.$certDetail',
+        style: const TextStyle(
+          color: TerminalTheme.textSecondary,
+          fontSize: 12.5,
+          height: 1.45,
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(ctx).pop(false),
+          child: const Text(
+            'İptal',
+            style: TextStyle(color: TerminalTheme.textSecondary),
+          ),
+        ),
+        ElevatedButton(
+          key: const Key('sig_mismatch_backup_continue_btn'),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: TerminalTheme.accent,
+            foregroundColor: TerminalTheme.bg,
+            elevation: 0,
+            shape: const StadiumBorder(),
+          ),
+          onPressed: () => Navigator.of(ctx).pop(true),
+          child: const Text(
+            'Şimdi Yedekle & Devam Et',
+            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5),
+          ),
+        ),
+      ],
+    ),
+  );
+  if (confirmed != true) return false;
+  await onBackupNow();
+  return true;
+}
+
 class _FieldLabel extends StatelessWidget {
   final String text;
 
@@ -5901,6 +6219,7 @@ class _UpdateDialog extends StatefulWidget {
   final Future<void> Function(String path, String version, String sha256)?
       onApkCached;
   final Future<void> Function()? onCacheInvalidated;
+  final Future<bool> Function()? onBackupLibraryNow;
 
   const _UpdateDialog({
     required this.updateService,
@@ -5919,6 +6238,7 @@ class _UpdateDialog extends StatefulWidget {
     this.onUpdateFound,
     this.onApkCached,
     this.onCacheInvalidated,
+    this.onBackupLibraryNow,
   });
 
   @override
@@ -6162,6 +6482,15 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       );
       if (verifiedPath != null) {
         try {
+          if (!mounted) return;
+          final canProceed = await _confirmSignatureMismatchIfNeeded(
+            context: context,
+            updateService: widget.updateService,
+            apkPath: verifiedPath,
+            onBackupNow: () async =>
+                (await widget.onBackupLibraryNow?.call()) ?? false,
+          );
+          if (!canProceed || !mounted) return;
           await widget.updateService.installApk(
             verifiedPath,
             expectedSha256: info.expectedSha256,
@@ -6246,6 +6575,22 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         }
       }
       if (!mounted) return;
+      final canProceed = await _confirmSignatureMismatchIfNeeded(
+        context: context,
+        updateService: widget.updateService,
+        apkPath: path,
+        onBackupNow: () async =>
+            (await widget.onBackupLibraryNow?.call()) ?? false,
+      );
+      if (!canProceed || !mounted) {
+        if (mounted) {
+          setState(() {
+            _downloading = false;
+            _statusText = 'Kurulum iptal edildi.';
+          });
+        }
+        return;
+      }
       setState(() {
         _statusText = hasSha
             ? 'SHA-256 doğrulandı • Android yükleyici açılıyor...'
@@ -6308,6 +6653,22 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         allowUnverified: isUnverified,
       );
       if (!mounted) return;
+      final canProceed = await _confirmSignatureMismatchIfNeeded(
+        context: context,
+        updateService: widget.updateService,
+        apkPath: path,
+        onBackupNow: () async =>
+            (await widget.onBackupLibraryNow?.call()) ?? false,
+      );
+      if (!canProceed || !mounted) {
+        if (mounted) {
+          setState(() {
+            _downloading = false;
+            _statusText = 'Kurulum iptal edildi.';
+          });
+        }
+        return;
+      }
       setState(() {
         _statusText = isUnverified
             ? 'Yükleyici başlatılıyor...'

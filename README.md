@@ -1,4 +1,4 @@
-# YTM Terminal (`v1.3.3+8`)
+# YTM Terminal (`v1.3.4+9`)
 
 Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouTube & YouTube Music** oynatıcısı — hem **Android** (Flutter) hem de **taşınabilir Windows** (Python + PyQt5 / PyInstaller) için.
 
@@ -19,7 +19,7 @@ Her platform için dosyalar **[GitHub Releases](https://github.com/CagatayKorogl
 
 - **Doğrulama (SHA-256):** [SHA256SUMS.txt](https://github.com/CagatayKoroglu/Amoled-Player-yt-dlp/releases/latest/download/SHA256SUMS.txt) (tüm dosyalar), [SHA256SUMS-android.txt](https://github.com/CagatayKoroglu/Amoled-Player-yt-dlp/releases/latest/download/SHA256SUMS-android.txt), [SHA256SUMS-windows.txt](https://github.com/CagatayKoroglu/Amoled-Player-yt-dlp/releases/latest/download/SHA256SUMS-windows.txt) ve tekil `.sha256` dosyaları.
 
-> **İmzalama Notu:** GitHub depo ayarlarında `ANDROID_KEYSTORE_*` gizli anahtarları tanımlanana kadar CI üzerinden üretilen APK'lar debug anahtarıyla imzalanır. İleride özel anahtarla imzalanmış bir sürüme geçilirse, yeni sürümü kurmadan önce eski APK'yı bir kez kaldırın.
+> **⚠ İmzalama Notu (Önemli):** GitHub depo ayarlarında `ANDROID_KEYSTORE_*` gizli anahtarları (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) tanımlanana kadar CI üzerinden üretilen APK'lar her derlemede yeni bir geçici debug anahtarıyla imzalanır. Bu durum Android'de doğrudan üzerine kurulumu engeller (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`) ve kaldırma/yeniden kurma gerektirir. **Uygulamayı kaldırmadan sorunsuz Android güncellemeleri için GitHub Secrets altında kalıcı `ANDROID_KEYSTORE_*` anahtarlarını mutlaka tanımlayın.**
 
 ---
 
@@ -46,6 +46,10 @@ Her platform için dosyalar **[GitHub Releases](https://github.com/CagatayKorogl
 - **Düşük RAM / CPU / Pil Tüketimi (`v1.3.3+8`):** `maxBufferDuration: 35s`, yalıtılmış `positionListenable` + `RepaintBoundary`, `ffplay -vn -sn -dn -threads 1` ve boşta kalma (idle) zamanlayıcısı.
 - **Ek Güvenlik Korumaları (`v1.3.3+8`):** `expectedSha256` regex doğrulaması, symlink kontrolü ve `ffplay` URL / User-Agent enjeksiyon koruması.
 - **Sanatçı Profili `Karıştır` (`v1.3.3+8`):** Tekilleştirilmiş, engellenen sanatçılardan arındırılmış ve CSPRNG Fisher-Yates ile karıştırılan sanatçı çalma sırası.
+- **Veri Koruma & Otomatik Yedekleme (`v1.3.4+9`):**
+  - Kurulum öncesi **APK imza uyuşmazlığı uyarısı** (`checkApkSignatureMatch`): yeni APK farklı bir anahtarla imzalanmışsa kurulumdan önce uyarır ve tek dokunuşla yedekleme sunar.
+  - **Sıfır gizli bilgi içeren** otomatik yerel kütüphane yedeği ve tek dokunuşla geri yükleme şeridi (yalnızca favoriler, takip/engelli sanatçılar ve çalma listeleri; token, şifre veya DPAPI verisi içermez).
+  - Android'de `Downloads/YTM_Terminal/ytm_library_backup.json` (kütüphane boşsa tek dokunuşla **`Geri Yükle`** şeridi); Windows'ta atomik `data/backups/ytm_library_backup.json` (`.exe` güncellemelerinde `./data/` korunur).
 - **Doğrudan Otomatik Güncelleme (`v1.3.2+7`):** `CagatayKoroglu/Amoled-Player-yt-dlp` deposundan 6 saatlik otomatik sürüm kontrolü, arka planda **fail-closed SHA-256** doğrulamalı indirme ve tek dokunuşla **`Güncelle`** şeridi; ABI seçimi, ZIP/APK veya PE `MZ` başlık doğrulaması ve SHA-sabitlenmiş GitHub Actions sürüm iş akışı ([GUNCELLEME_REHBERI.md](ytm_terminal/GUNCELLEME_REHBERI.md)).
 
 ---
@@ -67,7 +71,7 @@ cd ytm_terminal/windows_tui
 python -m unittest test_backend.py -v
 python build_portable.py
 ```
-Taşınabilir paket (`YTM_Terminal.exe` + `ffplay.exe` + `SHA256SUMS.txt`) `ytm_terminal/windows_tui/dist_portable/` altında oluşturulur. Veriler `./data/ytm_terminal.db` ve DPAPI korumalı `./data/google_sync.dpapi` / `./data/app_secrets.dpapi` içinde tutulur.
+Taşınabilir paket (`YTM_Terminal.exe` + `ffplay.exe` + `SHA256SUMS.txt`) `ytm_terminal/windows_tui/dist_portable/` altında oluşturulur. Veriler `./data/ytm_terminal.db`, atomik otomatik kütüphane yedeği `./data/backups/ytm_library_backup.json` ve DPAPI korumalı `./data/google_sync.dpapi` / `./data/app_secrets.dpapi` içinde tutulur.
 
 ---
 
@@ -99,8 +103,8 @@ Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamal
 ├── ytm_terminal/
 │   ├── lib/                        # Flutter Android uygulaması
 │   ├── android/                    # Android native (Keystore & APK yükleyici)
-│   ├── test/                       # 89 Flutter birim & widget testi
-│   ├── windows_tui/                # Taşınabilir Windows (PyQt5 + PyInstaller, 28 Windows birim testi)
+│   ├── test/                       # 98 Flutter birim & widget testi
+│   ├── windows_tui/                # Taşınabilir Windows (PyQt5 + PyInstaller, 30 Windows birim testi)
 │   ├── .github/workflows/release.yml
 │   ├── DESIGN.md
 │   ├── GUNCELLEME_REHBERI.md

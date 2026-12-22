@@ -1,4 +1,4 @@
-# YTM Terminal (`v1.3.3+8`)
+# YTM Terminal (`v1.3.4+9`)
 
 Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouTube & YouTube Music** oynatıcısı (Android Flutter + taşınabilir Windows PyQt5/PyInstaller).
 
@@ -14,7 +14,7 @@ En güncel hazır derlemeleri **[GitHub Releases](https://github.com/CagatayKoro
   - `YTM_Terminal.exe` — taşınabilir tek dosya *(ses çıkışı için `ffplay.exe` aynı klasörde veya `PATH` içinde olmalıdır)*
 - **Doğrulama:** `SHA256SUMS.txt` (tüm dosyalar), `SHA256SUMS-android.txt`, `SHA256SUMS-windows.txt` ve tekil `.sha256` dosyaları.
 
-> **İmzalama Notu:** GitHub depo ayarlarında `ANDROID_KEYSTORE_*` gizli anahtarları tanımlanana kadar CI üzerinden üretilen APK'lar debug anahtarıyla imzalanır. İleride özel anahtarla imzalanmış bir sürüme geçilirse, yeni sürümü kurmadan önce eski APK'yı bir kez kaldırın.
+> **⚠ İmzalama Notu (Önemli):** GitHub depo ayarlarında `ANDROID_KEYSTORE_*` gizli anahtarları (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) tanımlanana kadar CI üzerinden üretilen APK'lar her derlemede yeni bir geçici debug anahtarıyla imzalanır. Bu durum Android'de doğrudan üzerine kurulumu engeller (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`) ve kaldırma/yeniden kurma gerektirir. **Uygulamayı kaldırmadan sorunsuz Android güncellemeleri için GitHub Secrets altında kalıcı `ANDROID_KEYSTORE_*` anahtarlarını mutlaka tanımlayın.**
 
 ## Ekran Görüntüleri
 
@@ -32,6 +32,7 @@ En güncel hazır derlemeleri **[GitHub Releases](https://github.com/CagatayKoro
 - **Düşük RAM / CPU / Pil (`v1.3.3+8`):** `maxBufferDuration: 35s`, yalıtılmış `positionListenable` + `RepaintBoundary`, `ffplay -vn -sn -dn -threads 1` ve boşta kalma (idle) zamanlayıcısı.
 - **Ek Güvenlik Korumaları (`v1.3.3+8`):** `expectedSha256` regex doğrulaması, symlink kontrolü ve `ffplay` URL / User-Agent enjeksiyon koruması.
 - **Sanatçı Profili `Karıştır` (`v1.3.3+8`):** Tekilleştirilmiş, engellenen sanatçılardan arındırılmış ve CSPRNG Fisher-Yates ile karıştırılan çalma sırası.
+- **Veri Koruma & Otomatik Yedekleme (`v1.3.4+9`):** Kurulum öncesi **APK imza uyuşmazlığı uyarısı** (`checkApkSignatureMatch`), token/şifre **içermeyen** otomatik yerel kütüphane yedeği ve tek dokunuşla geri yükleme şeridi (Android: `Downloads/YTM_Terminal/ytm_library_backup.json`; Windows: atomik `data/backups/ytm_library_backup.json`).
 - **Doğrudan Otomatik Güncelleme (`v1.3.2+7`):** `CagatayKoroglu/Amoled-Player-yt-dlp` deposundan 6 saatlik otomatik kontrol, arka planda fail-closed SHA-256 doğrulamalı indirme ve tek dokunuşla **`Güncelle`** şeridi ([GUNCELLEME_REHBERI.md](GUNCELLEME_REHBERI.md)).
 
 ## Güvenlik
@@ -44,5 +45,5 @@ Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamal
 - **Android:** `flutter build apk --release --split-per-abi`
 - **Windows Taşınabilir:** `cd windows_tui; python build_portable.py` (çıktı: `dist_portable\YTM_Terminal.exe` + `SHA256SUMS.txt`)
 - **Testler & Analiz:**
-  - Flutter: `flutter analyze` ve `flutter test` (**89** Flutter birim & widget testi: `track_test.dart`, `stream_proxy_test.dart`, `google_sync_test.dart`, `update_service_test.dart`, `app_test.dart`)
-  - Windows: `cd windows_tui; python -m unittest test_backend.py -v` (**28** Windows birim testi)
+  - Flutter: `flutter analyze` ve `flutter test` (**98** Flutter birim & widget testi: `track_test.dart`, `stream_proxy_test.dart`, `google_sync_test.dart`, `update_service_test.dart`, `local_store_test.dart`, `app_test.dart`)
+  - Windows: `cd windows_tui; python -m unittest test_backend.py -v` (**30** Windows birim testi)

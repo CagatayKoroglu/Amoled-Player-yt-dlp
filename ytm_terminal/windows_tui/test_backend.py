@@ -166,7 +166,7 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(snap["playlists"][0]["name"], "Gece")
 
     def test_version_comparison_and_repo_normalization(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.3")
+        self.assertEqual(APP_VERSION, "1.3.4")
         self.assertEqual(DEFAULT_GITHUB_REPO, "CagatayKoroglu/Amoled-Player-yt-dlp")
         self.assertEqual(compare_versions("1.0.0", "1.0.0"), 0)
         self.assertEqual(compare_versions("v1.0.1", "1.0.0"), 1)
@@ -1391,6 +1391,134 @@ class PerformanceAndAutoUpdateTests(unittest.TestCase):
                     self.assertEqual(ps_env["YTM_SHA256"], good_sha)
                     self.assertEqual(ps_env["YTM_NEW_EXE"], str(tmp_exe.resolve()))
                     self.assertEqual(ps_env["YTM_OLD_EXE"], str(fake_exe.resolve()))
+            finally:
+                _sh.rmtree(stage_dir, ignore_errors=True)
+
+    def test_local_library_auto_backup_restore_and_zero_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            db_path = data_dir / "ytm_terminal.db"
+            store = LocalStore(db_path=db_path)
+
+            self.assertTrue(store.is_library_empty())
+            self.assertFalse(store.has_local_backup())
+
+            # Mutate library across followed, blocked, favorites, and playlists
+            store.follow_artist("UCart1", "Mor ve Ötesi")
+            expected_backup = data_dir / "backups" / "ytm_library_backup.json"
+            self.assertEqual(store.backup_path, expected_backup)
+            self.assertTrue(expected_backup.is_file())
+            self.assertTrue(store.has_local_backup())
+
+            # Store a fake preference/legacy secret name in app_prefs to verify it never leaks
+            store.set_pref("github_token", "ghp_TOP_SECRET_SHOULD_NEVER_BACKUP")
+            store.set_pref("google_refresh_token", "1//REFRESH_SECRET_NEVER_BACKUP")
+            store.block_artist("UCbad1", "Noise Artist")
+            fav_track = Track("fav_vid_1", "Favorite Song", "Good Artist", 210)
+            store.toggle_favorite(fav_track)
+            pid = store.create_playlist("Yol Listesi")
+            pl_track = Track("pl_vid_1", "Road Track", "Band", 195)
+            store.add_track_to_playlist(pid, pl_track)
+
+            self.assertFalse(store.is_library_empty())
+            raw_text = expected_backup.read_text(encoding="utf-8")
+            self.assertNotIn("TOP_SECRET", raw_text)
+            self.assertNotIn("REFRESH_SECRET", raw_text)
+            self.assertNotIn("github_token", raw_text)
+            self.assertNotIn("refresh_token", raw_text)
+            parsed = json.loads(raw_text)
+            self.assertEqual(
+                set(parsed.keys()),
+                {"favorites", "followedArtists", "blockedArtists", "playlists"},
+            )
+
+            # Simulate wiping/recreating DB (e.g., fresh install or lost DB) while backup survives
+            db_path.unlink()
+            fresh_store = LocalStore(db_path=db_path)
+            self.assertTrue(fresh_store.is_library_empty())
+            self.assertTrue(fresh_store.has_local_backup())
+
+            restored_count = fresh_store.restore_local_backup()
+            self.assertEqual(restored_count, 4)
+            self.assertFalse(fresh_store.is_library_empty())
+            self.assertEqual(fresh_store.get_followed_artists(), [("UCart1", "Mor ve Ötesi")])
+            self.assertEqual(len(fresh_store.get_blocked_artists()), 1)
+            self.assertEqual(fresh_store.get_blocked_artists()[0][2], "Noise Artist")
+            self.assertEqual([t.video_id for t in fresh_store.get_favorites()], ["fav_vid_1"])
+            playlists = fresh_store.get_playlists()
+            self.assertEqual(len(playlists), 1)
+            self.assertEqual(playlists[0][1], "Yol Listesi")
+            self.assertEqual(
+                [t.video_id for t in fresh_store.get_playlist_tracks(playlists[0][0])],
+                ["pl_vid_1"],
+            )
+
+            # Enforce 5 MiB cap on restore_local_backup() and has_local_backup()
+            expected_backup.write_bytes(b"{" + b" " * (5 * 1024 * 1024 + 10) + b"}")
+            self.assertFalse(fresh_store.has_local_backup())
+            with self.assertRaises(ValueError):
+                fresh_store.restore_local_backup()
+
+    def test_frozen_data_path_and_update_preserves_data_dir(self) -> None:
+        import shutil as _sh
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "YTM_Portable"
+            app_dir.mkdir(parents=True, exist_ok=True)
+            fake_exe = app_dir / "YTM_Terminal.exe"
+            pe_bytes = b"MZ" + b"\x00" * 128
+            good_sha = hashlib.sha256(pe_bytes).hexdigest()
+            fake_exe.write_bytes(pe_bytes)
+
+            # Frozen LocalStore must strictly resolve ./data/ beside sys.executable
+            with mock.patch("ytm_backend.sys.frozen", True, create=True), \
+                 mock.patch("ytm_backend.sys.executable", str(fake_exe)):
+                frozen_store = LocalStore()
+                self.assertEqual(
+                    frozen_store.db_path.resolve(),
+                    (app_dir / "data" / "ytm_terminal.db").resolve(),
+                )
+                self.assertEqual(
+                    frozen_store.backup_path.resolve(),
+                    (app_dir / "data" / "backups" / "ytm_library_backup.json").resolve(),
+                )
+                frozen_store.follow_artist("UCfroz1", "Frozen Artist")
+
+            # Reject staging dir equal to or ancestor of exe/data dir
+            with mock.patch("ytm_backend.subprocess.Popen") as m_popen:
+                with self.assertRaises(RuntimeError):
+                    apply_staged_windows_update(
+                        app_dir,
+                        fake_exe,
+                        expected_sha256=good_sha,
+                        target_exe=fake_exe,
+                    )
+                self.assertEqual(m_popen.call_count, 0)
+
+            # Real temp staging dir leaves ./data/ and backup untouched
+            stage_dir = Path(tempfile.mkdtemp(prefix="ytm_upd_test_"))
+            staged_exe = stage_dir / "new.exe"
+            staged_exe.write_bytes(pe_bytes)
+            try:
+                with mock.patch("ytm_backend.subprocess.Popen") as m_popen:
+                    apply_staged_windows_update(
+                        stage_dir,
+                        staged_exe,
+                        expected_sha256=good_sha,
+                        target_exe=fake_exe,
+                    )
+                    self.assertEqual(m_popen.call_count, 1)
+                    ps_env = m_popen.call_args.kwargs["env"]
+                    self.assertEqual(Path(ps_env["YTM_STAGE_DIR"]).resolve(), stage_dir.resolve())
+                    self.assertNotEqual(Path(ps_env["YTM_STAGE_DIR"]).resolve(), app_dir.resolve())
+                    ps_cmd = m_popen.call_args.args[0][-1]
+                    self.assertNotIn("ytm_terminal.db", ps_cmd.lower())
+                    self.assertNotIn("backups", ps_cmd.lower())
+                    self.assertTrue((app_dir / "data" / "ytm_terminal.db").is_file())
+                    self.assertTrue(
+                        (app_dir / "data" / "backups" / "ytm_library_backup.json").is_file()
+                    )
             finally:
                 _sh.rmtree(stage_dir, ignore_errors=True)
 

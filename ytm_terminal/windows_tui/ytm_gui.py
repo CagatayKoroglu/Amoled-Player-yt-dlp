@@ -499,6 +499,7 @@ class YtmDesktopApp(QMainWindow):
         self._timer.timeout.connect(self._update_progress)
 
         self._load_discover_feed("Tümü")
+        self._check_local_backup_restore()
         QTimer.singleShot(1500, self._maybe_auto_check_update)
 
     @property
@@ -564,6 +565,35 @@ class YtmDesktopApp(QMainWindow):
         ub_lay.addWidget(self.btn_update_bar_later)
         self.update_bar.hide()
         main.addWidget(self.update_bar)
+
+        # Non-blocking AMOLED local backup restore banner (shown only if library is empty and backup exists)
+        self.backup_bar = QFrame()
+        self.backup_bar.setStyleSheet(
+            "QFrame { background-color: #05120A; border: 1px solid #00FF66; border-radius: 8px; }"
+        )
+        bb_lay = QHBoxLayout(self.backup_bar)
+        bb_lay.setContentsMargins(10, 6, 8, 6)
+        bb_lay.setSpacing(6)
+        self.lbl_backup_bar = QLabel(
+            "Önceki yedeğiniz bulundu — sanatçılar, favoriler ve listeler"
+        )
+        self.lbl_backup_bar.setTextFormat(Qt.PlainText)
+        self.lbl_backup_bar.setStyleSheet(
+            "border: none; color: #00FF66; font-family: Consolas; font-weight: bold; font-size: 11.5px;"
+        )
+        self.lbl_backup_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.btn_backup_restore = QPushButton("Yedeği Geri Yükle")
+        self.btn_backup_restore.setProperty("active", "true")
+        self.btn_backup_restore.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+        self.btn_backup_restore.clicked.connect(self._restore_backup_from_banner)
+        self.btn_backup_dismiss = QPushButton("Kapat")
+        self.btn_backup_dismiss.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        self.btn_backup_dismiss.clicked.connect(self.backup_bar.hide)
+        bb_lay.addWidget(self.lbl_backup_bar, 1)
+        bb_lay.addWidget(self.btn_backup_restore)
+        bb_lay.addWidget(self.btn_backup_dismiss)
+        self.backup_bar.hide()
+        main.addWidget(self.backup_bar)
 
         # Navigation Tabs
         nav = QHBoxLayout()
@@ -1782,7 +1812,30 @@ class YtmDesktopApp(QMainWindow):
         self.btn_quality.style().unpolish(self.btn_quality)
         self.btn_quality.style().polish(self.btn_quality)
 
+    def _check_local_backup_restore(self) -> None:
+        if self.store.is_library_empty() and self.store.has_local_backup():
+            self.backup_bar.show()
+
+    def _restore_backup_from_banner(self) -> None:
+        try:
+            restored = self.store.restore_local_backup()
+            self.backup_bar.hide()
+            self._on_sync_received()
+            msg = QMessageBox(self)
+            msg.setIcon(QMessageBox.Information)
+            msg.setWindowTitle("Yedek Geri Yüklendi")
+            msg.setTextFormat(Qt.PlainText)
+            msg.setText(
+                f"Yerel yedekten {restored} öğe geri yüklendi "
+                "(takip/engelli sanatçılar, favoriler ve listeler)."
+            )
+            msg.exec_()
+        except Exception as exc:
+            _show_plain_warning(self, "Geri Yükleme Hatası", str(exc))
+
     def _on_sync_received(self) -> None:
+        if not self.store.is_library_empty():
+            self.backup_bar.hide()
         self._render_discover()
         self._refresh_artists_ui()
         self._render_playlists_overview()
@@ -2106,6 +2159,26 @@ class YtmDesktopApp(QMainWindow):
         lbl_lan_info.setWordWrap(True)
         lbl_lan_info.setStyleSheet("font-family: Consolas; color: #78828A; font-size: 12px;")
         lay.addWidget(lbl_lan_info)
+
+        backup_box = QFrame()
+        backup_box.setStyleSheet(
+            "QFrame { background-color: #05120A; border: 1px solid #0E3A20; border-radius: 8px; }"
+        )
+        backup_lay = QVBoxLayout(backup_box)
+        backup_lay.setContentsMargins(10, 8, 10, 8)
+        backup_lay.setSpacing(4)
+        lbl_backup_note = QLabel(
+            "💾 Otomatik Yerel Yedek: Kütüphaneniz (takip edilen/engellenen sanatçılar, "
+            "favoriler, listeler) her değişiklikte './data/ytm_terminal.db' ve "
+            "'./data/backups/ytm_library_backup.json' konumlarına otomatik yedeklenir.\n"
+            "'.exe' güncellemeleri './data/' klasörüne dokunmaz; verileriniz korunur. "
+            "(Token veya şifre içermez.)"
+        )
+        lbl_backup_note.setTextFormat(Qt.PlainText)
+        lbl_backup_note.setWordWrap(True)
+        lbl_backup_note.setStyleSheet("border: none; color: #9FD8B4; font-size: 11px;")
+        backup_lay.addWidget(lbl_backup_note)
+        lay.addWidget(backup_box)
 
         file_row = QHBoxLayout()
         btn_export = QPushButton("JSON Dışa Aktar")

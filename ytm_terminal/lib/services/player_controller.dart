@@ -136,7 +136,12 @@ class PlayerController extends ChangeNotifier {
   StreamSubscription<PlayerState>? _stateSub;
   StreamSubscription<PlaybackEvent>? _eventSub;
 
+  static const Duration backupDebounceDuration = Duration(seconds: 2);
+
   bool _disposed = false;
+  Timer? _backupDebounceTimer;
+  bool _hasPendingBackupRestore = false;
+  bool _autoBackupAvailable = DeviceBackupService.isSupported;
   int _playGeneration = 0;
   int _completedGeneration = -1;
   int _recoveredGeneration = -1;
@@ -273,6 +278,8 @@ class PlayerController extends ChangeNotifier {
   UpdateInfo? get availableUpdate => _availableUpdate;
   GoogleSyncStatus? get googleSyncStatus => _googleSyncStatus;
   bool get isGoogleSyncConnected => _googleSyncStatus?.isConnected ?? false;
+  bool get hasPendingBackupRestore => _hasPendingBackupRestore;
+  bool get autoBackupAvailable => _autoBackupAvailable;
 
   Future<void> init() async {
     try {
@@ -354,11 +361,82 @@ class PlayerController extends ChangeNotifier {
     // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
     unawaited(streamService.warmUp());
     await refreshLibrary();
+    await _checkPendingDeviceBackup();
     await _migrateLegacyGithubToken();
     await loadRecommendations();
     unawaited(loadDiscoverFeed());
     unawaited(_refreshGoogleSyncStatusSilently());
     unawaited(checkForUpdatesSilently());
+  }
+
+  Future<void> _checkPendingDeviceBackup() async {
+    try {
+      _autoBackupAvailable = DeviceBackupService.isSupported;
+      if (!_autoBackupAvailable) return;
+      final isEmpty = await localStore.isLibraryEmpty();
+      if (!isEmpty) return;
+      final hasBackup = await DeviceBackupService.hasLibraryBackup();
+      if (_disposed) return;
+      if (hasBackup) {
+        _hasPendingBackupRestore = true;
+        notifyListeners();
+      }
+    } catch (_) {
+      // Non-fatal: device backup channel may be unavailable in tests or older Android.
+    }
+  }
+
+  void dismissPendingBackupRestore() {
+    if (!_hasPendingBackupRestore) return;
+    _hasPendingBackupRestore = false;
+    notifyListeners();
+  }
+
+  void _scheduleDeviceBackup() {
+    if (_disposed) return;
+    _backupDebounceTimer?.cancel();
+    _backupDebounceTimer = Timer(backupDebounceDuration, () {
+      if (_disposed) return;
+      unawaited(backupLibraryNow());
+    });
+  }
+
+  /// Exports strictly non-sensitive library data (favorites, followed/blocked
+  /// artists, and playlists) to the Android Downloads backup file.
+  /// Never includes tokens, Google credentials, or passphrases.
+  Future<bool> backupLibraryNow() async {
+    if (_disposed) return false;
+    try {
+      final snapshot = await localStore.exportSyncSnapshot();
+      final rawJson = jsonEncode(snapshot);
+      return await DeviceBackupService.saveLibraryBackup(rawJson);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Reads the non-sensitive device backup JSON, merges it into local SQLite,
+  /// reloads library collections into memory, and returns the count of newly
+  /// restored items (favorites + followed/blocked artists + playlists + tracks).
+  Future<int> restoreLibraryFromDevice() async {
+    final rawJson = await DeviceBackupService.readLibraryBackup();
+    if (rawJson == null || rawJson.trim().isEmpty) {
+      return 0;
+    }
+    int totalItems() =>
+        _favorites.length +
+        _followedArtists.length +
+        _blockedArtists.length +
+        _playlists.length +
+        _playlists.fold<int>(0, (sum, p) => sum + p.trackCount);
+
+    final beforeCount = totalItems();
+    await localStore.importSyncJson(rawJson);
+    await refreshLibrary();
+    _hasPendingBackupRestore = false;
+    notifyListeners();
+    final delta = totalItems() - beforeCount;
+    return delta > 0 ? delta : 0;
   }
 
   Future<void> _refreshGoogleSyncStatusSilently() async {
@@ -421,6 +499,7 @@ class PlayerController extends ChangeNotifier {
     );
     await localStore.mergeSyncSnapshot(result.mergedPayload);
     await refreshLibrary();
+    _scheduleDeviceBackup();
     try {
       _googleSyncStatus = await googleSyncService.getStatus();
     } catch (_) {}
@@ -598,6 +677,7 @@ class PlayerController extends ChangeNotifier {
     }
 
     notifyListeners();
+    _scheduleDeviceBackup();
     return blocked;
   }
 
@@ -608,6 +688,7 @@ class PlayerController extends ChangeNotifier {
       name: artist.name,
     );
     await refreshLibrary();
+    _scheduleDeviceBackup();
   }
 
   bool isFollowingArtist(String? artistId, String artistName) {
@@ -629,6 +710,7 @@ class PlayerController extends ChangeNotifier {
     if (existing.isNotEmpty) {
       await localStore.unfollowArtist(existing.first.artistId);
       await refreshLibrary();
+      _scheduleDeviceBackup();
       return false;
     }
 
@@ -642,18 +724,21 @@ class PlayerController extends ChangeNotifier {
     }
     await localStore.followArtist(resolvedId, resolvedName);
     await refreshLibrary();
+    _scheduleDeviceBackup();
     return true;
   }
 
   Future<void> followArtist(FollowedArtist artist) async {
     await localStore.followArtist(artist.artistId, artist.name);
     await refreshLibrary();
+    _scheduleDeviceBackup();
   }
 
   Future<void> unfollowArtist(String artistId) async {
     await localStore.unfollowArtist(artistId);
     _followedLatestTracks.removeWhere((t) => t.artistId == artistId);
     await refreshLibrary();
+    _scheduleDeviceBackup();
   }
 
   Future<void> searchArtists(String query) async {
@@ -872,6 +957,7 @@ class PlayerController extends ChangeNotifier {
       if (merged is Map) {
         await localStore.mergeSyncSnapshot(Map<String, dynamic>.from(merged));
         await refreshLibrary();
+        _scheduleDeviceBackup();
       }
       return 'Senkronizasyon tamamlandı';
     } finally {
@@ -891,6 +977,7 @@ class PlayerController extends ChangeNotifier {
   Future<void> importSyncJson(String rawJson) async {
     await localStore.importSyncJson(rawJson);
     await refreshLibrary();
+    _scheduleDeviceBackup();
   }
 
   /// Cross-network bidirectional sync via a private GitHub Gist (`ytm_terminal_sync.json`).
@@ -1014,6 +1101,7 @@ class PlayerController extends ChangeNotifier {
                   Map<String, dynamic>.from(remote),
                 );
                 await refreshLibrary();
+                _scheduleDeviceBackup();
               }
             }
           }
@@ -1072,12 +1160,14 @@ class PlayerController extends ChangeNotifier {
   Future<int> createPlaylist(String name) async {
     final id = await localStore.createPlaylist(name);
     await refreshLibrary();
+    _scheduleDeviceBackup();
     return id;
   }
 
   Future<void> deletePlaylist(int playlistId) async {
     await localStore.deletePlaylist(playlistId);
     await refreshLibrary();
+    _scheduleDeviceBackup();
   }
 
   Future<List<Track>> getPlaylistTracks(int playlistId) =>
@@ -1086,11 +1176,13 @@ class PlayerController extends ChangeNotifier {
   Future<void> addTrackToPlaylist(int playlistId, Track track) async {
     await localStore.addTrackToPlaylist(playlistId, track);
     await refreshLibrary();
+    _scheduleDeviceBackup();
   }
 
   Future<void> removeTrackFromPlaylist(int playlistId, String videoId) async {
     await localStore.removeTrackFromPlaylist(playlistId, videoId);
     await refreshLibrary();
+    _scheduleDeviceBackup();
   }
 
   bool isFavorite(String videoId) =>
@@ -1099,6 +1191,7 @@ class PlayerController extends ChangeNotifier {
   Future<void> toggleFavorite(Track track) async {
     await localStore.toggleFavorite(track);
     await refreshLibrary();
+    _scheduleDeviceBackup();
   }
 
   Future<void> loadDiscoverFeed({
@@ -1548,6 +1641,8 @@ class PlayerController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _backupDebounceTimer?.cancel();
+    _backupDebounceTimer = null;
     _posSub?.cancel();
     _durSub?.cancel();
     _stateSub?.cancel();

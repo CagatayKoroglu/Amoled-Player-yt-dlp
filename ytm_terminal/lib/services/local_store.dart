@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -521,6 +522,22 @@ class LocalStore {
     }
   }
 
+  Future<bool> isLibraryEmpty() async {
+    final db = await _database();
+    for (final table in const [
+      'favorites',
+      'followed_artists',
+      'blocked_artists',
+      'playlists',
+    ]) {
+      final rows = await db.rawQuery('SELECT 1 FROM $table LIMIT 1');
+      if (rows.isNotEmpty) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   Future<Map<String, dynamic>> exportSyncSnapshot() async {
     final favs = await getFavorites();
     final artists = await getFollowedArtists();
@@ -750,5 +767,73 @@ class LocalStore {
   Future<void> close() async {
     await _db?.close();
     _db = null;
+  }
+}
+
+/// Platform channel wrapper for non-sensitive on-device library backups stored
+/// in `Downloads/YTM_Terminal/ytm_library_backup.json` on Android (API 29+).
+///
+/// Only library metadata (favorites, followed/blocked artists, playlists) may
+/// be passed here — never tokens, credentials, or secrets. Enforces a 5 MiB
+/// UTF-8 cap on both write and read.
+class DeviceBackupService {
+  static const String channelName = 'com.ytmterminal/backup';
+  static const int maxBackupBytes = LocalStore.maxSyncJsonBytes;
+  static const MethodChannel _channel = MethodChannel(channelName);
+
+  static bool get isSupported => Platform.isAndroid;
+
+  static Future<bool> saveLibraryBackup(String jsonText) async {
+    if (!isSupported) return false;
+    if (jsonText.length > maxBackupBytes ||
+        utf8.encode(jsonText).length > maxBackupBytes) {
+      return false;
+    }
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'saveLibraryBackup',
+        {'jsonText': jsonText},
+      );
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<String?> readLibraryBackup() async {
+    if (!isSupported) return null;
+    try {
+      final raw = await _channel.invokeMethod<String>('readLibraryBackup');
+      if (raw == null || raw.isEmpty) return null;
+      if (raw.length > maxBackupBytes ||
+          utf8.encode(raw).length > maxBackupBytes) {
+        return null;
+      }
+      return raw;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<bool> hasLibraryBackup() async {
+    if (!isSupported) return false;
+    try {
+      final exists = await _channel.invokeMethod<bool>('hasLibraryBackup');
+      return exists ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    } catch (_) {
+      return false;
+    }
   }
 }

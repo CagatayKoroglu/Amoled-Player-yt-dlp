@@ -38,7 +38,7 @@ from google_sync import (
     SecureVault,
 )
 
-APP_VERSION = "1.3.3"
+APP_VERSION = "1.3.4"
 DEFAULT_GITHUB_REPO = "CagatayKoroglu/Amoled-Player-yt-dlp"
 AUTO_UPDATE_CHECK_INTERVAL_SECONDS = 6 * 3600
 
@@ -162,6 +162,7 @@ _GITHUB_UPDATE_HOSTS = frozenset(
 _MAX_UPDATE_BYTES = 200 * 1024 * 1024
 _MAX_UPDATE_REDIRECTS = 5
 _MAX_GIST_BYTES = 5 * 1024 * 1024
+_MAX_LOCAL_BACKUP_BYTES = 5 * 1024 * 1024
 _MAX_LAN_BODY_BYTES = 2 * 1024 * 1024
 _LAN_MAX_CONCURRENT = 4
 _LAN_SOCKET_TIMEOUT = 10
@@ -400,13 +401,22 @@ def _app_base_dir() -> Path:
 class LocalStore:
     """Portable SQLite store kept in ./data/ytm_terminal.db next to the app."""
 
-    def __init__(self, db_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        backup_path: Path | None = None,
+    ) -> None:
         if db_path is None:
             data_dir = _app_base_dir() / "data"
             data_dir.mkdir(parents=True, exist_ok=True)
             db_path = data_dir / "ytm_terminal.db"
-        self.db_path = db_path
+        self.db_path = Path(db_path)
+        if backup_path is None:
+            self.backup_path = self.db_path.parent / "backups" / "ytm_library_backup.json"
+        else:
+            self.backup_path = Path(backup_path)
         self._lock = threading.Lock()
+        self._backup_lock = threading.Lock()
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -564,7 +574,9 @@ class LocalStore:
                 "INSERT INTO playlists (name, created_at) VALUES (?, ?)",
                 (clean_name, int(time.time())),
             )
-            return int(cur.lastrowid)
+            pid = int(cur.lastrowid)
+        self._auto_backup()
+        return pid
 
     def delete_playlist(self, playlist_id: int) -> None:
         with self._lock, closing(self._connect()) as conn, conn:
@@ -573,6 +585,7 @@ class LocalStore:
                 (playlist_id,),
             )
             conn.execute("DELETE FROM playlists WHERE id = ?", (playlist_id,))
+        self._auto_backup()
 
     def get_playlist_tracks(self, playlist_id: int) -> list[Track]:
         with self._lock, closing(self._connect()) as conn:
@@ -610,6 +623,7 @@ class LocalStore:
                     int(time.time()),
                 ),
             )
+        self._auto_backup()
 
     def remove_track_from_playlist(self, playlist_id: int, video_id: str) -> None:
         with self._lock, closing(self._connect()) as conn, conn:
@@ -617,6 +631,7 @@ class LocalStore:
                 "DELETE FROM playlist_tracks WHERE playlist_id = ? AND video_id = ?",
                 (playlist_id, video_id),
             )
+        self._auto_backup()
 
     def get_followed_artists(self) -> list[tuple[str, str]]:
         with self._lock, closing(self._connect()) as conn:
@@ -641,6 +656,7 @@ class LocalStore:
                 """,
                 (artist_id, name.strip(), int(time.time())),
             )
+        self._auto_backup()
 
     def unfollow_artist(self, artist_id: str) -> None:
         with self._lock, closing(self._connect()) as conn, conn:
@@ -648,6 +664,7 @@ class LocalStore:
                 "DELETE FROM followed_artists WHERE artist_id = ?",
                 (artist_id,),
             )
+        self._auto_backup()
 
     @staticmethod
     def _blocked_key(artist_id: str | None, name: str) -> str:
@@ -715,6 +732,7 @@ class LocalStore:
                 "DELETE FROM followed_artists WHERE LOWER(name) = LOWER(?)",
                 (clean_name,),
             )
+        self._auto_backup()
         return (key, clean_id, clean_name)
 
     def unblock_artist(
@@ -729,19 +747,20 @@ class LocalStore:
                     "DELETE FROM blocked_artists WHERE artist_key = ?",
                     (artist_key.strip(),),
                 )
-                return
-            if artist_id and artist_id.strip():
-                cid = artist_id.strip()
-                conn.execute(
-                    "DELETE FROM blocked_artists WHERE artist_id = ? OR artist_key = ?",
-                    (cid, cid),
-                )
-            if name and name.strip():
-                cname = name.strip()
-                conn.execute(
-                    "DELETE FROM blocked_artists WHERE LOWER(name) = LOWER(?) OR artist_key = ?",
-                    (cname, f"name:{cname.lower()}"),
-                )
+            else:
+                if artist_id and artist_id.strip():
+                    cid = artist_id.strip()
+                    conn.execute(
+                        "DELETE FROM blocked_artists WHERE artist_id = ? OR artist_key = ?",
+                        (cid, cid),
+                    )
+                if name and name.strip():
+                    cname = name.strip()
+                    conn.execute(
+                        "DELETE FROM blocked_artists WHERE LOWER(name) = LOWER(?) OR artist_key = ?",
+                        (cname, f"name:{cname.lower()}"),
+                    )
+        self._auto_backup()
 
     def export_sync_snapshot(self) -> dict:
         favs = [
@@ -785,6 +804,116 @@ class LocalStore:
             "blockedArtists": blocked,
             "playlists": playlists,
         }
+
+    def is_library_empty(self) -> bool:
+        """Return True only when favorites, followed_artists, blocked_artists, and playlists are all empty."""
+        with self._lock, closing(self._connect()) as conn:
+            for table in ("favorites", "followed_artists", "blocked_artists", "playlists"):
+                row = conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+                if row is not None:
+                    return False
+        return True
+
+    def write_local_backup(self) -> Path:
+        """Atomically write non-sensitive library snapshot (zero tokens/secrets) to data/backups/."""
+        snapshot = self.export_sync_snapshot()
+        safe_payload = {
+            "favorites": snapshot.get("favorites", []),
+            "followedArtists": snapshot.get("followedArtists", []),
+            "blockedArtists": snapshot.get("blockedArtists", []),
+            "playlists": snapshot.get("playlists", []),
+        }
+        raw = json.dumps(safe_payload, ensure_ascii=False, indent=2).encode("utf-8")
+        if len(raw) > _MAX_LOCAL_BACKUP_BYTES:
+            raise ValueError("Yerel yedek dosyası boyut sınırını (5 MiB) aşıyor.")
+
+        backup_dir = self.backup_path.parent
+        with self._backup_lock:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".ytm_backup_",
+                suffix=".tmp",
+                dir=str(backup_dir),
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.backup_path)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        return self.backup_path
+
+    def _auto_backup(self) -> bool:
+        """Best-effort atomic auto-backup after library mutations; never disrupts user actions."""
+        try:
+            self.write_local_backup()
+            return True
+        except Exception:
+            return False
+
+    def has_local_backup(self) -> bool:
+        """Return True when a valid, non-empty local library backup within the 5 MiB cap exists."""
+        try:
+            if not self.backup_path.is_file():
+                return False
+            size = self.backup_path.stat().st_size
+            if size <= 0 or size > _MAX_LOCAL_BACKUP_BYTES:
+                return False
+            with open(self.backup_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return False
+            for key in ("favorites", "followedArtists", "blockedArtists", "playlists"):
+                val = data.get(key)
+                if isinstance(val, list) and len(val) > 0:
+                    return True
+            return False
+        except Exception:
+            return False
+
+    def restore_local_backup(self) -> int:
+        """Safely merge local library backup (enforcing 5 MiB cap) and return restored item count."""
+        if not self.backup_path.is_file():
+            raise FileNotFoundError("Yerel kütüphane yedeği bulunamadı.")
+        size = self.backup_path.stat().st_size
+        if size > _MAX_LOCAL_BACKUP_BYTES:
+            raise ValueError("Yerel yedek dosyası boyut sınırını (5 MiB) aşıyor.")
+        with open(self.backup_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("Geçersiz yerel yedek dosyası.")
+
+        filtered = {
+            "favorites": data.get("favorites") if isinstance(data.get("favorites"), list) else [],
+            "followedArtists": data.get("followedArtists") if isinstance(data.get("followedArtists"), list) else [],
+            "blockedArtists": data.get("blockedArtists") if isinstance(data.get("blockedArtists"), list) else [],
+            "playlists": data.get("playlists") if isinstance(data.get("playlists"), list) else [],
+        }
+        before_favs = len(self.get_favorites())
+        before_artists = len(self.get_followed_artists())
+        before_blocked = len(self.get_blocked_artists())
+        before_playlists = len(self.get_playlists())
+
+        self.merge_sync_snapshot(filtered)
+
+        after_favs = len(self.get_favorites())
+        after_artists = len(self.get_followed_artists())
+        after_blocked = len(self.get_blocked_artists())
+        after_playlists = len(self.get_playlists())
+        return max(
+            0,
+            (after_favs - before_favs)
+            + (after_artists - before_artists)
+            + (after_blocked - before_blocked)
+            + (after_playlists - before_playlists),
+        )
 
     @staticmethod
     def _clean_sync_str(value: object, max_len: int) -> str | None:
@@ -927,6 +1056,7 @@ class LocalStore:
                                 now,
                             ),
                         )
+        self._auto_backup()
 
     def is_favorite(self, video_id: str) -> bool:
         with self._lock, closing(self._connect()) as conn:
@@ -947,23 +1077,26 @@ class LocalStore:
                     "DELETE FROM favorites WHERE video_id = ?",
                     (track.video_id,),
                 )
-                return False
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO favorites
-                (video_id, title, artist, duration_seconds, source_type, added_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    track.video_id,
-                    track.title,
-                    track.artist,
-                    track.duration_seconds,
-                    track.source_type,
-                    int(time.time()),
-                ),
-            )
-            return True
+                is_fav = False
+            else:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO favorites
+                    (video_id, title, artist, duration_seconds, source_type, added_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        track.video_id,
+                        track.title,
+                        track.artist,
+                        track.duration_seconds,
+                        track.source_type,
+                        int(time.time()),
+                    ),
+                )
+                is_fav = True
+        self._auto_backup()
+        return is_fav
 
     def record_history(self, track: Track) -> None:
         with self._lock, closing(self._connect()) as conn, conn:
@@ -2862,6 +2995,12 @@ def apply_staged_windows_update(
     )
     exe_path = _resolve_update_target_exe(target_exe)
     staged_path = Path(tmp_exe).resolve()
+    resolved_stage = Path(stage_dir).resolve()
+    exe_dir = exe_path.parent.resolve()
+    if resolved_stage == exe_dir or resolved_stage in exe_dir.parents:
+        raise RuntimeError(
+            "Güncelleme geçici klasörü uygulama/veri klasörüyle çakışıyor."
+        )
     if not staged_path.is_file():
         raise RuntimeError("Hazırlanan güncelleme dosyası bulunamadı.")
 
