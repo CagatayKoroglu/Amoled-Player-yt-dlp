@@ -1765,14 +1765,15 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
     });
     try {
       final profile = await _c.getArtistProfile(artist);
-      if (!mounted) return;
+      if (!mounted || _selectedArtist?.artistId != artist.artistId) return;
       setState(() {
         _selectedArtistProfile = profile;
       });
     } catch (e) {
+      if (!mounted || _selectedArtist?.artistId != artist.artistId) return;
       _showSnack('Sanatçı profili yüklenemedi: $e');
     } finally {
-      if (mounted) {
+      if (mounted && _selectedArtist?.artistId == artist.artistId) {
         setState(() {
           _loadingArtistDetail = false;
         });
@@ -1780,30 +1781,120 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
     }
   }
 
+  List<Track> _playableTracks(List<Track> tracks) {
+    final seen = <String>{};
+    final playable = <Track>[];
+    for (final track in tracks) {
+      final vid = track.videoId.trim();
+      if (vid.isEmpty || _c.isTrackBlocked(track)) continue;
+      if (seen.add(vid)) {
+        playable.add(track);
+      }
+    }
+    return playable;
+  }
+
+  Future<void> _shuffleAndPlayTracks(
+    List<Track> tracks, {
+    String? label,
+  }) async {
+    final playable = _playableTracks(tracks);
+    final trimmedLabel = label?.trim();
+    if (playable.isEmpty) {
+      _showSnack(
+        (trimmedLabel != null && trimmedLabel.isNotEmpty)
+            ? '$trimmedLabel için karıştırılacak şarkı bulunamadı'
+            : 'Karıştırılacak şarkı bulunamadı',
+      );
+      return;
+    }
+    HapticFeedback.selectionClick();
+    final playedCount = await _c.playShuffled(
+      playable,
+      label: trimmedLabel,
+    );
+    if (!mounted) return;
+    if (playedCount <= 0) {
+      _showSnack(
+        (trimmedLabel != null && trimmedLabel.isNotEmpty)
+            ? '$trimmedLabel için karıştırılacak şarkı bulunamadı'
+            : 'Karıştırılacak şarkı bulunamadı',
+      );
+      return;
+    }
+    _showSnack(
+      (trimmedLabel != null && trimmedLabel.isNotEmpty)
+          ? '$trimmedLabel — $playedCount şarkı karıştırılarak çalınıyor'
+          : '$playedCount şarkı karıştırılarak çalınıyor',
+    );
+  }
+
+  void _shuffleQueueWithFeedback() {
+    HapticFeedback.selectionClick();
+    final shuffledCount = _c.shuffleQueue();
+    if (!mounted) return;
+    if (shuffledCount <= 0) {
+      _showSnack('Karıştırılacak başka şarkı yok');
+      return;
+    }
+    _showSnack(
+      _c.currentTrack != null
+          ? 'Sıradaki $shuffledCount şarkı karıştırıldı'
+          : '$shuffledCount şarkı karıştırıldı',
+    );
+  }
+
+  Widget _buildInlineShuffleButton({
+    Key? key,
+    required VoidCallback? onTap,
+    String label = 'Karıştır',
+  }) {
+    final enabled = onTap != null;
+    final color = enabled ? TerminalTheme.accent : TerminalTheme.textMuted;
+    return InkWell(
+      key: key,
+      borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.shuffle_rounded, size: 14, color: color),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                color: color,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   List<Track> _activeProfileTracks() {
     final p = _selectedArtistProfile;
     if (p == null) return const [];
-    if (_artistProfileTab == 0) {
-      return p.latestTracks.isNotEmpty ? p.latestTracks : p.popularTracks;
-    }
-    if (_artistProfileTab == 1) return p.popularTracks;
-    return p.allTracks;
+    final raw = _artistProfileTab == 0
+        ? (p.latestTracks.isNotEmpty ? p.latestTracks : p.popularTracks)
+        : _artistProfileTab == 1
+            ? p.popularTracks
+            : p.allTracks;
+    return _playableTracks(raw);
   }
 
   List<Track> _allArtistProfileTracks() {
     final p = _selectedArtistProfile;
     if (p == null) return const [];
-    final seen = <String>{};
-    final combined = <Track>[];
-    for (final list in [p.allTracks, p.popularTracks, p.latestTracks]) {
-      for (final track in list) {
-        if (track.videoId.isEmpty || _c.isTrackBlocked(track)) continue;
-        if (seen.add(track.videoId)) {
-          combined.add(track);
-        }
-      }
-    }
-    return combined;
+    return _playableTracks([
+      ...p.allTracks,
+      ...p.popularTracks,
+      ...p.latestTracks,
+    ]);
   }
 
   Future<void> _shuffleAndPlayArtist(FollowedArtist artist) async {
@@ -2099,7 +2190,58 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
                                   ),
                                 ],
                               )
-                            : _buildTrackListView(_c.followedLatestTracks),
+                            : () {
+                                final latestTracks =
+                                    _playableTracks(_c.followedLatestTracks);
+                                return Column(
+                                  children: [
+                                    Padding(
+                                      padding: const EdgeInsets.fromLTRB(
+                                        16,
+                                        2,
+                                        16,
+                                        6,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              'SON ŞARKILAR (${latestTracks.length})',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                fontFamily:
+                                                    TerminalTheme.monoFont,
+                                                color: TerminalTheme.textMuted,
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w600,
+                                                letterSpacing: 0.5,
+                                              ),
+                                            ),
+                                          ),
+                                          if (latestTracks.isNotEmpty) ...[
+                                            const SizedBox(width: 8),
+                                            _buildInlineShuffleButton(
+                                              key: const Key(
+                                                'followed_latest_shuffle_btn',
+                                              ),
+                                              onTap: () => unawaited(
+                                                _shuffleAndPlayTracks(
+                                                  latestTracks,
+                                                  label: 'Takip edilenler',
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: _buildTrackListView(latestTracks),
+                                    ),
+                                  ],
+                                );
+                              }(),
                       ),
           )
         else if (_artistsSubTab == 2)
@@ -2559,55 +2701,86 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
             ),
             const SizedBox(height: 6),
           ],
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    _showingSearch
-                        ? 'ARAMA SONUÇLARI'
-                        : activeFilter == 2
-                            ? 'SON DİNLENENLER'
-                            : activeFilter == 3
-                                ? 'FAVORİLERİM'
-                                : 'ÖNERİLENLER',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontFamily: TerminalTheme.monoFont,
-                      color: TerminalTheme.textMuted,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: 0.5,
-                    ),
-                  ),
-                ),
-                if (!_showingSearch && activeFilter == 1) ...[
-                  const SizedBox(width: 8),
-                  InkWell(
-                    borderRadius:
-                        BorderRadius.circular(TerminalTheme.radiusPill),
-                    onTap: () {
-                      HapticFeedback.selectionClick();
-                      _c.loadRecommendations();
-                    },
-                    child: const Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      child: Text(
-                        'Yenile',
-                        style: TextStyle(
-                          color: TerminalTheme.accent,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
+          () {
+            final currentTracks = _playableTracks(_currentDiscoverTracks());
+            final baseHeader = _showingSearch
+                ? 'ARAMA SONUÇLARI'
+                : activeFilter == 2
+                    ? 'SON DİNLENENLER'
+                    : activeFilter == 3
+                        ? 'FAVORİLERİM'
+                        : 'ÖNERİLENLER';
+            final headerLabel = currentTracks.isEmpty
+                ? baseHeader
+                : '$baseHeader (${currentTracks.length})';
+            final shuffleLabel = _showingSearch
+                ? 'Arama sonuçları'
+                : activeFilter == 2
+                    ? 'Son dinlenenler'
+                    : activeFilter == 3
+                        ? 'Favoriler'
+                        : 'Önerilenler';
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      headerLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontFamily: TerminalTheme.monoFont,
+                        color: TerminalTheme.textMuted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.5,
                       ),
                     ),
                   ),
+                  if (currentTracks.isNotEmpty) ...[
+                    const SizedBox(width: 8),
+                    _buildInlineShuffleButton(
+                      key: Key(
+                        _showingSearch
+                            ? 'search_shuffle_btn'
+                            : 'discover_filter_shuffle_btn',
+                      ),
+                      onTap: () => unawaited(
+                        _shuffleAndPlayTracks(
+                          currentTracks,
+                          label: shuffleLabel,
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (!_showingSearch && activeFilter == 1) ...[
+                    const SizedBox(width: 6),
+                    InkWell(
+                      borderRadius:
+                          BorderRadius.circular(TerminalTheme.radiusPill),
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        _c.loadRecommendations();
+                      },
+                      child: const Padding(
+                        padding:
+                            EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        child: Text(
+                          'Yenile',
+                          style: TextStyle(
+                            color: TerminalTheme.accent,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
-              ],
-            ),
-          ),
+              ),
+            );
+          }(),
           Expanded(
             child: _c.isLoadingList && _currentDiscoverTracks().isEmpty
                 ? const _LoadingState(label: 'Müzikler yükleniyor...')
@@ -2796,10 +2969,18 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
             _buildDiscoverSectionHeader(
               title: 'YENİ ÇIKANLAR',
               badge: 'YENİ',
-              actionLabel: 'Tümünü Çal',
+              secondaryActionKey: const Key('discover_new_shuffle_btn'),
+              secondaryActionIcon: Icons.shuffle_rounded,
+              secondaryActionLabel: 'Karıştır',
+              onSecondaryAction: () => unawaited(
+                _shuffleAndPlayTracks(fresh, label: 'Yeni çıkanlar'),
+              ),
+              actionLabel: 'Çal',
               onAction: () {
+                final playableFresh = _playableTracks(fresh);
+                if (playableFresh.isEmpty) return;
                 HapticFeedback.selectionClick();
-                _c.playTrack(fresh.first, fromList: fresh);
+                _c.playTrack(playableFresh.first, fromList: playableFresh);
               },
             ),
             const SizedBox(height: 8),
@@ -2821,10 +3002,24 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
               title: activeGenre == 'Tümü'
                   ? 'TRENDLER & HİT ŞARKILAR'
                   : '${activeGenre.toUpperCase()} • ÖNE ÇIKANLAR',
-              actionLabel: 'Tümünü Çal',
+              secondaryActionKey: const Key('discover_trend_shuffle_btn'),
+              secondaryActionIcon: Icons.shuffle_rounded,
+              secondaryActionLabel: 'Karıştır',
+              onSecondaryAction: () => unawaited(
+                _shuffleAndPlayTracks(
+                  trending,
+                  label: activeGenre == 'Tümü' ? 'Trendler' : activeGenre,
+                ),
+              ),
+              actionLabel: 'Çal',
               onAction: () {
+                final playableTrending = _playableTracks(trending);
+                if (playableTrending.isEmpty) return;
                 HapticFeedback.selectionClick();
-                _c.playTrack(trending.first, fromList: trending);
+                _c.playTrack(
+                  playableTrending.first,
+                  fromList: playableTrending,
+                );
               },
             ),
             const SizedBox(height: 8),
@@ -2859,6 +3054,10 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
   Widget _buildDiscoverSectionHeader({
     required String title,
     String? badge,
+    Key? secondaryActionKey,
+    IconData? secondaryActionIcon,
+    String? secondaryActionLabel,
+    VoidCallback? onSecondaryAction,
     String? actionLabel,
     VoidCallback? onAction,
   }) {
@@ -2902,18 +3101,50 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
               ),
             ),
           ),
+          if (secondaryActionLabel != null && onSecondaryAction != null) ...[
+            const SizedBox(width: 6),
+            InkWell(
+              key: secondaryActionKey,
+              borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+              onTap: onSecondaryAction,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (secondaryActionIcon != null) ...[
+                      Icon(
+                        secondaryActionIcon,
+                        size: 13,
+                        color: TerminalTheme.accent,
+                      ),
+                      const SizedBox(width: 3),
+                    ],
+                    Text(
+                      secondaryActionLabel,
+                      style: const TextStyle(
+                        color: TerminalTheme.accent,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
           if (actionLabel != null && onAction != null) ...[
-            const SizedBox(width: 8),
+            const SizedBox(width: 4),
             InkWell(
               borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
               onTap: onAction,
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
                 child: Text(
                   actionLabel,
                   style: const TextStyle(
                     color: TerminalTheme.accent,
-                    fontSize: 12,
+                    fontSize: 11.5,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
@@ -2930,11 +3161,18 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
       final title =
           _showingFavorites ? 'Favorilerim' : _selectedPlaylist!.name;
       final listTracks = _showingFavorites ? _c.favorites : _playlistTracks;
+      final playableTracks = _playableTracks(listTracks);
+      final playAllKey = _showingFavorites
+          ? const Key('favorites_play_all_btn')
+          : const Key('playlist_play_all_btn');
+      final shuffleKey = _showingFavorites
+          ? const Key('favorites_shuffle_btn')
+          : const Key('playlist_shuffle_btn');
 
       return Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(8, 8, 16, 8),
+            padding: const EdgeInsets.fromLTRB(8, 8, 16, 6),
             child: Row(
               children: [
                 IconButton(
@@ -2969,31 +3207,85 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
                     ],
                   ),
                 ),
-                if (listTracks.isNotEmpty)
-                  ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: TerminalTheme.accent,
-                      foregroundColor: TerminalTheme.bg,
-                      elevation: 0,
-                      shape: const StadiumBorder(),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 9,
-                      ),
-                    ),
-                    onPressed: () {
-                      HapticFeedback.selectionClick();
-                      _c.playTrack(listTracks.first, fromList: listTracks);
-                    },
-                    icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                    label: const Text(
-                      'Çal',
-                      style: TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                  ),
               ],
             ),
           ),
+          if (listTracks.isNotEmpty)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    ElevatedButton.icon(
+                      key: playAllKey,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: TerminalTheme.accent,
+                        foregroundColor: TerminalTheme.bg,
+                        disabledBackgroundColor: TerminalTheme.surfaceMuted,
+                        disabledForegroundColor: TerminalTheme.textMuted,
+                        elevation: 0,
+                        shape: const StadiumBorder(),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 8,
+                        ),
+                        minimumSize: const Size(0, 36),
+                      ),
+                      onPressed: playableTracks.isEmpty
+                          ? null
+                          : () {
+                              HapticFeedback.selectionClick();
+                              _c.playTrack(
+                                playableTracks.first,
+                                fromList: playableTracks,
+                              );
+                            },
+                      icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                      label: const Text(
+                        'Tümünü Çal',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      key: shuffleKey,
+                      style: OutlinedButton.styleFrom(
+                        backgroundColor: TerminalTheme.surfaceElevated,
+                        foregroundColor: TerminalTheme.accent,
+                        disabledForegroundColor: TerminalTheme.textMuted,
+                        side: BorderSide(
+                          color: playableTracks.isEmpty
+                              ? TerminalTheme.border
+                              : TerminalTheme.accent.withValues(alpha: 0.55),
+                        ),
+                        shape: const StadiumBorder(),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 8,
+                        ),
+                        minimumSize: const Size(0, 36),
+                      ),
+                      onPressed: playableTracks.isEmpty
+                          ? null
+                          : () => unawaited(
+                                _shuffleAndPlayTracks(
+                                  playableTracks,
+                                  label: title,
+                                ),
+                              ),
+                      icon: const Icon(Icons.shuffle_rounded, size: 17),
+                      label: const Text(
+                        'Karıştır',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           Expanded(
             child: listTracks.isEmpty
                 ? const _EmptyState(
@@ -3079,7 +3371,67 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
         subtitle: 'Keşfet sekmesinden bir şarkı seçerek hemen dinlemeye başlayın.',
       );
     }
-    return _buildTrackListView(tracks, isQueue: true);
+    final activeIdx = _c.currentIndex;
+    final hasActive = activeIdx >= 0 && activeIdx < tracks.length;
+    final upcomingCount = hasActive ? tracks.length - activeIdx - 1 : 0;
+    final headerText = hasActive && upcomingCount > 0
+        ? 'SIRA (${tracks.length}) • SIRADA $upcomingCount'
+        : 'SIRA (${tracks.length})';
+    final canShuffle = _c.canShuffleQueue;
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  headerText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontFamily: TerminalTheme.monoFont,
+                    color: TerminalTheme.textMuted,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.5,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                key: const Key('queue_shuffle_btn'),
+                style: OutlinedButton.styleFrom(
+                  backgroundColor: TerminalTheme.surfaceElevated,
+                  foregroundColor: TerminalTheme.accent,
+                  disabledForegroundColor: TerminalTheme.textMuted,
+                  side: BorderSide(
+                    color: canShuffle
+                        ? TerminalTheme.accent.withValues(alpha: 0.55)
+                        : TerminalTheme.border,
+                  ),
+                  shape: const StadiumBorder(),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: canShuffle ? _shuffleQueueWithFeedback : null,
+                icon: const Icon(Icons.shuffle_rounded, size: 15),
+                label: const Text(
+                  'Karıştır',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+        ),
+        Expanded(child: _buildTrackListView(tracks, isQueue: true)),
+      ],
+    );
   }
 
   Widget _buildTrackListView(
@@ -3842,6 +4194,8 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
         _c.autoRadio,
         _c.lowDataMode,
         _c.queue.length,
+        _c.currentIndex,
+        _c.canShuffleQueue,
         _c.currentTrack != null && _c.isFavorite(_c.currentTrack!.videoId),
         _c.currentTrack != null &&
             _c.isFollowingArtist(
@@ -4115,6 +4469,7 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
+                    const SizedBox(width: 40),
                     IconButton(
                       iconSize: 34,
                       tooltip: 'Önceki',
@@ -4127,7 +4482,7 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                         color: TerminalTheme.textPrimary,
                       ),
                     ),
-                    const SizedBox(width: 20),
+                    const SizedBox(width: 8),
                     Material(
                       color: TerminalTheme.accent,
                       shape: const CircleBorder(),
@@ -4150,7 +4505,7 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                         ),
                       ),
                     ),
-                    const SizedBox(width: 20),
+                    const SizedBox(width: 8),
                     IconButton(
                       iconSize: 34,
                       tooltip: 'Sonraki',
@@ -4161,6 +4516,39 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                       icon: const Icon(
                         Icons.skip_next_rounded,
                         color: TerminalTheme.textPrimary,
+                      ),
+                    ),
+                    IconButton(
+                      key: const Key('now_playing_shuffle_btn'),
+                      constraints: const BoxConstraints(
+                        minWidth: 40,
+                        minHeight: 40,
+                      ),
+                      padding: EdgeInsets.zero,
+                      iconSize: 22,
+                      tooltip: 'Sırayı Karıştır',
+                      onPressed: _c.canShuffleQueue
+                          ? () {
+                              HapticFeedback.selectionClick();
+                              final count = _c.shuffleQueue();
+                              if (count <= 0) {
+                                widget.onMessage(
+                                  'Karıştırılacak başka şarkı yok',
+                                );
+                              } else {
+                                widget.onMessage(
+                                  _c.currentTrack != null
+                                      ? 'Sıradaki $count şarkı karıştırıldı'
+                                      : '$count şarkı karıştırıldı',
+                                );
+                              }
+                            }
+                          : null,
+                      icon: Icon(
+                        Icons.shuffle_rounded,
+                        color: _c.canShuffleQueue
+                            ? TerminalTheme.accent
+                            : TerminalTheme.textMuted.withValues(alpha: 0.45),
                       ),
                     ),
                   ],

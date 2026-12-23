@@ -250,6 +250,89 @@ def _format_audio_quality_label(
     return cleaned or None
 
 
+def _is_track_in_blocked_artists(track: Track, blocked_artists: tuple) -> bool:
+    for entry in blocked_artists:
+        if isinstance(entry, tuple):
+            if len(entry) >= 3:
+                bid, bname = entry[1], entry[2]
+            elif len(entry) == 2:
+                bid, bname = entry[0], entry[1]
+            else:
+                continue
+            if LocalStore._artist_matches_blocked(
+                str(bid) if bid else None,
+                str(bname or ""),
+                track.artist_id,
+                track.artist,
+            ):
+                return True
+        elif isinstance(entry, str):
+            if LocalStore._artist_matches_blocked(
+                None,
+                entry,
+                track.artist_id,
+                track.artist,
+            ):
+                return True
+    return False
+
+
+def shuffle_tracks(
+    tracks: list[Track] | tuple[Track, ...],
+    blocked_artists: object = None,
+    rng: random.Random | None = None,
+    *,
+    is_blocked: Callable[[Track], bool] | None = None,
+) -> list[Track]:
+    """Return a deduplicated, blocked-artist-filtered, CSPRNG-shuffled copy of tracks."""
+    if not tracks:
+        return []
+    blocked_tuple = tuple(blocked_artists) if blocked_artists else ()
+    combined: list[Track] = []
+    seen: set[str] = set()
+    for track in tracks:
+        if not isinstance(track, Track):
+            continue
+        vid = (track.video_id or "").strip()
+        if not vid or vid in seen:
+            continue
+        if is_blocked is not None and is_blocked(track):
+            continue
+        if blocked_tuple and _is_track_in_blocked_artists(track, blocked_tuple):
+            continue
+        seen.add(vid)
+        combined.append(track)
+    if len(combined) > 1:
+        shuffler = rng if rng is not None else random.SystemRandom()
+        shuffler.shuffle(combined)
+    return combined
+
+
+def shuffle_upcoming_queue(
+    queue: list[Track] | tuple[Track, ...],
+    current_index: int,
+    rng: random.Random | None = None,
+) -> tuple[list[Track], int]:
+    """Shuffle upcoming queue tracks after current_index without interrupting playback.
+
+    If no track is active (current_index out of range), shuffles the entire queue copy.
+    Returns (new_queue, shuffled_count).
+    """
+    items = list(queue) if queue else []
+    if len(items) <= 1:
+        return (items, 0)
+    shuffler = rng if rng is not None else random.SystemRandom()
+    if 0 <= current_index < len(items):
+        prefix = items[: current_index + 1]
+        upcoming = items[current_index + 1 :]
+        if len(upcoming) <= 1:
+            return (items, 0)
+        shuffler.shuffle(upcoming)
+        return (prefix + upcoming, len(upcoming))
+    shuffler.shuffle(items)
+    return (items, len(items))
+
+
 def collect_artist_shuffle_tracks(
     profile: dict,
     *,
@@ -259,26 +342,13 @@ def collect_artist_shuffle_tracks(
     """Gather all artist tracks across profile buckets, dedupe by video_id, filter blocked, and shuffle."""
     if not isinstance(profile, dict):
         return []
-    combined: list[Track] = []
-    seen: set[str] = set()
+    raw_combined: list[Track] = []
     for keys in (("all", "all_tracks"), ("popular", "popular_tracks"), ("latest", "latest_tracks")):
         for key in keys:
             raw_list = profile.get(key)
-            if not isinstance(raw_list, list):
-                continue
-            for track in raw_list:
-                if not isinstance(track, Track):
-                    continue
-                if track.video_id in seen:
-                    continue
-                if is_blocked is not None and is_blocked(track):
-                    continue
-                seen.add(track.video_id)
-                combined.append(track)
-    if len(combined) > 1:
-        shuffler = rng if rng is not None else random.SystemRandom()
-        shuffler.shuffle(combined)
-    return combined
+            if isinstance(raw_list, list):
+                raw_combined.extend(raw_list)
+    return shuffle_tracks(raw_combined, rng=rng, is_blocked=is_blocked)
 
 
 def user_agent_for_stream_url(url: str) -> str | None:

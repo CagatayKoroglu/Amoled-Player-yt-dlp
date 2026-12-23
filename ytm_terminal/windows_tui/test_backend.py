@@ -65,6 +65,8 @@ from ytm_backend import (
     record_update_check,
     sanitize_error_message,
     should_auto_check_update,
+    shuffle_tracks,
+    shuffle_upcoming_queue,
     sync_with_github_gist,
     sync_with_google,
     user_agent_for_stream_url,
@@ -1341,6 +1343,106 @@ class PerformanceAndAutoUpdateTests(unittest.TestCase):
             self.assertEqual(len(shuffled), 3)
             self.assertEqual({t.video_id for t in shuffled}, {"vid_001", "vid_002", "vid_003"})
             self.assertNotIn("vid_004", {t.video_id for t in shuffled})
+            # Verify profile buckets were not mutated
+            self.assertEqual([t.video_id for t in profile["all"]], ["vid_001", "vid_002"])
+            self.assertEqual(collect_artist_shuffle_tracks({}), [])
+
+    def test_shuffle_tracks_dedup_blocked_non_mutation_and_csprng(self) -> None:
+        import random as _random
+
+        t1 = Track("vid_a1", "Song A", "Good Artist", 180, artist_id="UCgood")
+        t2 = Track("vid_b2", "Song B", "Another Artist", 190, artist_id="UCother")
+        t3 = Track("vid_c3", "Song C", "Third Artist", 200, artist_id="UCthird")
+        t_dup = Track("vid_a1", "Song A Dup", "Good Artist", 180, artist_id="UCgood")
+        t_empty = Track("", "Empty ID", "Good Artist", 150, artist_id="UCgood")
+        t_blk_id = Track("vid_d4", "Blocked ID", "Alias Name", 170, artist_id="UCbad")
+        t_blk_collab = Track("vid_e5", "Collab", "Good Artist & Noise Maker", 160, artist_id="UCgood")
+        source = [t1, t_dup, t2, t_empty, t_blk_id, t_blk_collab, t3]
+        original_ids = [t.video_id for t in source]
+
+        # Empty & single item
+        self.assertEqual(shuffle_tracks([]), [])
+        self.assertEqual(shuffle_tracks([t1]), [t1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(db_path=Path(tmp) / "st.db")
+            store.block_artist("UCbad", "Bad Artist")
+            store.block_artist(None, "Noise Maker")
+
+            # Generator (single-pass iterator) must not exhaust after first track
+            blocked_gen = (b for b in store.get_blocked_artists())
+            shuffled = shuffle_tracks(
+                source,
+                blocked_artists=blocked_gen,
+                rng=_random.Random(123),
+            )
+            self.assertEqual(len(shuffled), 3)
+            self.assertEqual({t.video_id for t in shuffled}, {"vid_a1", "vid_b2", "vid_c3"})
+            self.assertEqual([t.video_id for t in source], original_ids)
+
+            # 2-tuple and plain string blocked entries also supported
+            shuffled_mixed = shuffle_tracks(
+                source,
+                blocked_artists=[("UCbad", "Bad Artist"), "noise maker"],
+                rng=_random.Random(123),
+            )
+            self.assertEqual({t.video_id for t in shuffled_mixed}, {"vid_a1", "vid_b2", "vid_c3"})
+
+        # Default RNG must use random.SystemRandom().shuffle
+        with mock.patch("ytm_backend.random.SystemRandom") as m_sys_rng:
+            shuffle_tracks([t1, t2, t3])
+            m_sys_rng.assert_called_once()
+            m_sys_rng.return_value.shuffle.assert_called_once()
+            self.assertEqual(len(m_sys_rng.return_value.shuffle.call_args.args[0]), 3)
+
+    def test_shuffle_upcoming_queue_edge_cases_and_active_preservation(self) -> None:
+        import random as _random
+
+        tracks = [
+            Track(f"vid_{i:03d}", f"Track {i}", f"Artist {i}", 180 + i)
+            for i in range(6)
+        ]
+
+        # 0 items
+        self.assertEqual(shuffle_upcoming_queue([], -1), ([], 0))
+        self.assertEqual(shuffle_upcoming_queue([], 0), ([], 0))
+
+        # 1 item
+        one = [tracks[0]]
+        res_one_idle, cnt_one_idle = shuffle_upcoming_queue(one, -1)
+        self.assertEqual((res_one_idle, cnt_one_idle), (one, 0))
+        res_one_act, cnt_one_act = shuffle_upcoming_queue(one, 0)
+        self.assertEqual((res_one_act, cnt_one_act), (one, 0))
+        self.assertIsNot(res_one_act, one)
+
+        # 2 items
+        two = tracks[:2]
+        res_two_act, cnt_two_act = shuffle_upcoming_queue(two, 0, rng=_random.Random(1))
+        self.assertEqual((res_two_act, cnt_two_act), (two, 0))
+        res_two_end, cnt_two_end = shuffle_upcoming_queue(two, 1, rng=_random.Random(1))
+        self.assertEqual((res_two_end, cnt_two_end), (two, 0))
+        res_two_idle, cnt_two_idle = shuffle_upcoming_queue(two, -1, rng=_random.Random(1))
+        self.assertEqual(cnt_two_idle, 2)
+        self.assertEqual({t.video_id for t in res_two_idle}, {"vid_000", "vid_001"})
+        res_two_oob, cnt_two_oob = shuffle_upcoming_queue(two, 5, rng=_random.Random(1))
+        self.assertEqual(cnt_two_oob, 2)
+        self.assertEqual({t.video_id for t in res_two_oob}, {"vid_000", "vid_001"})
+
+        # Active queue: prefix including current_index stays intact, upcoming shuffled, non-mutating
+        original_ids = [t.video_id for t in tracks]
+        new_q, cnt = shuffle_upcoming_queue(tracks, 2, rng=_random.Random(7))
+        self.assertEqual(cnt, 3)
+        self.assertEqual([t.video_id for t in new_q[:3]], ["vid_000", "vid_001", "vid_002"])
+        self.assertEqual({t.video_id for t in new_q[3:]}, {"vid_003", "vid_004", "vid_005"})
+        self.assertEqual([t.video_id for t in tracks], original_ids)
+
+        # Idle whole-queue shuffle with default CSPRNG
+        with mock.patch("ytm_backend.random.SystemRandom") as m_sys_rng:
+            new_idle, cnt_idle = shuffle_upcoming_queue(tracks, -1)
+            self.assertEqual(cnt_idle, 6)
+            self.assertEqual(len(new_idle), 6)
+            m_sys_rng.assert_called_once()
+            m_sys_rng.return_value.shuffle.assert_called_once()
 
     def test_staged_update_verify_and_apply_security(self) -> None:
         import shutil as _sh

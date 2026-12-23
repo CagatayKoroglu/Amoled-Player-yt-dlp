@@ -143,6 +143,7 @@ class PlayerController extends ChangeNotifier {
   bool _hasPendingBackupRestore = false;
   bool _autoBackupAvailable = DeviceBackupService.isSupported;
   int _playGeneration = 0;
+  int _prefetchGeneration = 0;
   int _completedGeneration = -1;
   int _recoveredGeneration = -1;
   bool _isLoadingSource = false;
@@ -664,6 +665,9 @@ class PlayerController extends ChangeNotifier {
     );
     if (_queue.isEmpty) {
       _currentIndex = -1;
+      _prefetchGeneration++;
+      _prefetchedVideoId = null;
+      _prefetchedLowDataMode = null;
       if (playingWasBlocked) {
         unawaited(_player.stop());
       }
@@ -674,6 +678,7 @@ class PlayerController extends ChangeNotifier {
     } else if (oldIdx >= 0) {
       _currentIndex = (oldIdx - removedBeforeCurrent.length)
           .clamp(0, _queue.length - 1);
+      _invalidateAndPrefetchNext();
     }
 
     notifyListeners();
@@ -1315,40 +1320,134 @@ class PlayerController extends ChangeNotifier {
     }
   }
 
-  /// Deduplicates [tracks] by `videoId`, filters out blocked artists via the
-  /// existing matcher, shuffles with `Random.secure()` Fisher-Yates, sets the
-  /// queue, and starts playing track 0 immediately. Returns the count queued.
-  Future<int> playArtistShuffled(
+  /// Returns a new shuffled copy of [tracks] using Fisher-Yates with
+  /// [random] (defaults to [Random.secure]), filtering empty `videoId`s,
+  /// deduplicating by `videoId`, and excluding tracks matching [isBlocked].
+  static List<Track> shuffleTrackList(
     List<Track> tracks, {
-    String? artistName,
-  }) async {
+    bool Function(Track)? isBlocked,
+    Random? random,
+  }) {
     final seen = <String>{};
     final playable = <Track>[];
     for (final track in tracks) {
-      if (track.videoId.isEmpty) continue;
-      if (!seen.add(track.videoId)) continue;
-      if (isTrackBlocked(track)) continue;
+      final vid = track.videoId.trim();
+      if (vid.isEmpty) continue;
+      if (!seen.add(vid)) continue;
+      if (isBlocked != null && isBlocked(track)) continue;
       playable.add(track);
     }
-    if (playable.isEmpty) return 0;
+    if (playable.length <= 1) return playable;
 
-    final rng = Random.secure();
+    final rng = random ?? Random.secure();
     for (var i = playable.length - 1; i > 0; i--) {
       final j = rng.nextInt(i + 1);
       final tmp = playable[i];
       playable[i] = playable[j];
       playable[j] = tmp;
     }
+    return playable;
+  }
 
+  /// Whether [shuffleQueue] can meaningfully reorder tracks right now.
+  /// True when idle with >= 2 tracks, or when active with >= 2 upcoming tracks.
+  bool get canShuffleQueue {
+    if (_queue.length < 2) return false;
+    if (_currentIndex >= 0 && _currentIndex < _queue.length) {
+      return (_queue.length - _currentIndex - 1) >= 2;
+    }
+    return true;
+  }
+
+  /// Deduplicates [tracks] by `videoId`, filters out blocked artists via
+  /// [isTrackBlocked], shuffles with `Random.secure()` Fisher-Yates, replaces
+  /// the queue, and starts playing track 0 immediately. Returns count queued.
+  Future<int> playShuffled(
+    List<Track> tracks, {
+    String? label,
+  }) async {
+    final playable = shuffleTrackList(tracks, isBlocked: isTrackBlocked);
+    if (playable.isEmpty) return 0;
+
+    _prefetchGeneration++;
+    _prefetchedVideoId = null;
+    _prefetchedLowDataMode = null;
     _queue = playable;
     _currentIndex = 0;
-    if (artistName != null && artistName.trim().isNotEmpty) {
+    final cleanLabel = label?.trim();
+    if (cleanLabel != null && cleanLabel.isNotEmpty) {
       _statusMessage =
-          '${artistName.trim()} — ${playable.length} şarkı karıştırılarak çalınıyor';
+          '$cleanLabel — ${playable.length} şarkı karıştırılarak çalınıyor';
+    } else {
+      _statusMessage = '${playable.length} şarkı karıştırılarak çalınıyor';
     }
     notifyListeners();
     await _playCurrentIndex();
     return playable.length;
+  }
+
+  /// Backwards-compatible wrapper delegating to [playShuffled].
+  Future<int> playArtistShuffled(
+    List<Track> tracks, {
+    String? artistName,
+  }) =>
+      playShuffled(tracks, label: artistName);
+
+  /// Shuffles upcoming tracks in the queue after [currentIndex] without
+  /// interrupting the active track (or shuffles the whole queue when idle).
+  /// Refreshes next-track prefetch if the next track changed. Returns the
+  /// count of shuffled tracks (0 if fewer than 2 eligible tracks exist).
+  int shuffleQueue() => _shuffleQueueInternal();
+
+  @visibleForTesting
+  int debugShuffleQueueWithRandom(Random random) =>
+      _shuffleQueueInternal(random: random);
+
+  int _shuffleQueueInternal({Random? random}) {
+    if (_queue.length < 2) return 0;
+
+    final hasActiveTrack = _currentIndex >= 0 && _currentIndex < _queue.length;
+    if (!hasActiveTrack) {
+      final shuffled = shuffleTrackList(
+        _queue,
+        isBlocked: isTrackBlocked,
+        random: random,
+      );
+      if (shuffled.length < 2 && shuffled.length == _queue.length) return 0;
+      _queue = shuffled;
+      _currentIndex = -1;
+      _prefetchGeneration++;
+      _prefetchedVideoId = null;
+      _prefetchedLowDataMode = null;
+      if (shuffled.length >= 2) {
+        _statusMessage = '${shuffled.length} şarkı karıştırıldı';
+      }
+      notifyListeners();
+      return shuffled.length;
+    }
+
+    final upcomingStart = _currentIndex + 1;
+    if (_queue.length - upcomingStart < 2) return 0;
+
+    final prefix = _queue.sublist(0, upcomingStart);
+    final upcoming = _queue.sublist(upcomingStart);
+    final seenInPrefix = <String>{
+      for (final t in prefix)
+        if (t.videoId.trim().isNotEmpty) t.videoId.trim(),
+    };
+    final shuffledUpcoming = shuffleTrackList(
+      upcoming,
+      isBlocked: (t) =>
+          isTrackBlocked(t) || seenInPrefix.contains(t.videoId.trim()),
+      random: random,
+    );
+    _queue = <Track>[...prefix, ...shuffledUpcoming];
+    if (shuffledUpcoming.isNotEmpty) {
+      _statusMessage = 'Sıradaki ${shuffledUpcoming.length} şarkı karıştırıldı';
+    }
+    _invalidateAndPrefetchNext();
+    notifyListeners();
+    return shuffledUpcoming.length;
   }
 
   Future<void> retryCurrentTrack() async {
@@ -1440,6 +1539,19 @@ class PlayerController extends ChangeNotifier {
     }
   }
 
+  void _invalidateAndPrefetchNext() {
+    final nextIdx = _currentIndex + 1;
+    final nextVideoId =
+        (nextIdx >= 0 && nextIdx < _queue.length) ? _queue[nextIdx].videoId : null;
+    if (nextVideoId != _prefetchedVideoId ||
+        _prefetchedLowDataMode != _lowDataMode) {
+      _prefetchGeneration++;
+      _prefetchedVideoId = null;
+      _prefetchedLowDataMode = null;
+    }
+    _prefetchNextTrack();
+  }
+
   void _prefetchNextTrack() {
     if (_disposed) return;
     final nextIdx = _currentIndex + 1;
@@ -1453,6 +1565,7 @@ class PlayerController extends ChangeNotifier {
     _prefetchedVideoId = nextTrack.videoId;
     _prefetchedLowDataMode = _lowDataMode;
     final expectedGen = _playGeneration;
+    final expectedPrefetchGen = ++_prefetchGeneration;
     final lowData = _lowDataMode;
     unawaited(
       streamService
@@ -1462,6 +1575,7 @@ class PlayerController extends ChangeNotifier {
             shouldContinue: () =>
                 !_disposed &&
                 expectedGen == _playGeneration &&
+                expectedPrefetchGen == _prefetchGeneration &&
                 lowData == _lowDataMode,
           )
           .catchError((_) {}),
@@ -1620,6 +1734,7 @@ class PlayerController extends ChangeNotifier {
 
   void toggleLowDataMode() {
     _lowDataMode = !_lowDataMode;
+    _prefetchGeneration++;
     _prefetchedVideoId = null;
     _prefetchedLowDataMode = null;
     _statusMessage =

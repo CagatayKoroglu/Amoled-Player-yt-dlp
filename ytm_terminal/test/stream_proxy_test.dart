@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:ytm_terminal/models/track.dart';
+import 'package:ytm_terminal/services/local_store.dart';
 import 'package:ytm_terminal/services/player_controller.dart';
 import 'package:ytm_terminal/services/stream_service.dart';
 
@@ -1285,6 +1286,290 @@ void main() {
       }
     });
   });
+
+  group('PlayerController shuffle helpers', () {
+    test('shuffleTrackList deduplicates, filters empty/blocked, preserves input', () {
+      const t1 = Track(videoId: 'vid0001', title: 'One', artist: 'Alpha');
+      const t2 = Track(videoId: 'vid0002', title: 'Two', artist: 'Blocked');
+      const t3 = Track(videoId: 'vid0001', title: 'One Dup', artist: 'Alpha');
+      const t4 = Track(videoId: '  ', title: 'Blank', artist: 'Alpha');
+      const t5 = Track(videoId: 'vid0003', title: 'Three', artist: 'Beta');
+      const t6 = Track(videoId: 'vid0004', title: 'Four', artist: 'Gamma');
+      const t7 = Track(videoId: 'vid0005', title: 'Five', artist: 'Delta');
+      final original = <Track>[t1, t2, t3, t4, t5, t6, t7];
+
+      expect(PlayerController.shuffleTrackList(const <Track>[]), isEmpty);
+      expect(
+        PlayerController.shuffleTrackList(const <Track>[t1]),
+        const <Track>[t1],
+      );
+
+      final result = PlayerController.shuffleTrackList(
+        original,
+        isBlocked: (t) => t.artist == 'Blocked',
+        random: Random(42),
+      );
+      expect(result.length, 4);
+      expect(
+        result.map((t) => t.videoId).toSet(),
+        {'vid0001', 'vid0003', 'vid0004', 'vid0005'},
+      );
+      expect(result.any((t) => t.artist == 'Blocked'), isFalse);
+      // Original list must remain untouched.
+      expect(original.length, 7);
+      expect(original[0].videoId, 'vid0001');
+      expect(original[1].videoId, 'vid0002');
+      // Deterministic with fixed seed.
+      final result2 = PlayerController.shuffleTrackList(
+        original,
+        isBlocked: (t) => t.artist == 'Blocked',
+        random: Random(42),
+      );
+      expect(
+        result2.map((t) => t.videoId).toList(),
+        result.map((t) => t.videoId).toList(),
+      );
+    });
+
+    test('playShuffled filters blockedArtists, sets queue, delegates from playArtistShuffled, and ignores empty/all-blocked',
+        () async {
+      final store = _FakeShuffleLocalStore(
+        blocked: const <BlockedArtist>[
+          BlockedArtist(artistKey: 'name:bad artist', name: 'Bad Artist'),
+        ],
+      );
+      final stream = _FakePrefetchStreamService();
+      final controller = PlayerController(
+        localStore: store,
+        streamService: stream,
+        player: _NoopAudioPlayer(),
+      );
+      try {
+        await controller.refreshLibrary();
+        final tracks = <Track>[
+          const Track(videoId: 's00001', title: 'Good 1', artist: 'Good A'),
+          const Track(videoId: 's00002', title: 'Bad', artist: 'Bad Artist'),
+          const Track(videoId: 's00003', title: 'Collab', artist: 'Good A feat. Bad Artist'),
+          const Track(videoId: 's00001', title: 'Good 1 Dup', artist: 'Good A'),
+          const Track(videoId: 's00004', title: 'Good 2', artist: 'Good B'),
+        ];
+
+        final count = await controller.playShuffled(tracks, label: 'Favoriler');
+        expect(count, 2);
+        expect(controller.queue.length, 2);
+        expect(
+          controller.queue.map((t) => t.videoId).toSet(),
+          {'s00001', 's00004'},
+        );
+        expect(controller.currentIndex, 0);
+        expect(controller.currentTrack, isNotNull);
+
+        // Empty or all-blocked inputs return 0 and preserve existing queue.
+        final prevQueueIds = controller.queue.map((t) => t.videoId).toList();
+        expect(await controller.playShuffled(const <Track>[]), 0);
+        expect(
+          await controller.playShuffled(const <Track>[
+            Track(videoId: 'b00001', title: 'Blocked Only', artist: 'Bad Artist'),
+          ]),
+          0,
+        );
+        expect(controller.queue.map((t) => t.videoId).toList(), prevQueueIds);
+        expect(controller.currentIndex, 0);
+
+        // Backwards-compatible wrapper delegates properly.
+        final artistCount = await controller.playArtistShuffled(
+          tracks,
+          artistName: 'Good A',
+        );
+        expect(artistCount, 2);
+        expect(controller.queue.length, 2);
+      } finally {
+        controller.dispose();
+      }
+    });
+
+    test('shuffleQueue handles 0/1/2 items, idle whole-queue shuffle, preserves active track, removes blocked/dups, and refreshes prefetch',
+        () async {
+      final store = _FakeShuffleLocalStore(
+        blocked: const <BlockedArtist>[
+          BlockedArtist(artistKey: 'name:blocked', name: 'Blocked'),
+        ],
+      );
+      final stream = _FakePrefetchStreamService();
+      final controller = PlayerController(
+        localStore: store,
+        streamService: stream,
+        player: _NoopAudioPlayer(),
+      );
+      var notifications = 0;
+      controller.addListener(() => notifications++);
+
+      try {
+        await controller.refreshLibrary();
+
+        // 0 items
+        expect(controller.canShuffleQueue, isFalse);
+        notifications = 0;
+        expect(controller.shuffleQueue(), 0);
+        expect(notifications, 0);
+
+        // 1 item
+        controller.addToQueue(
+          const Track(videoId: 'q00001', title: 'A', artist: 'Art'),
+        );
+        expect(controller.canShuffleQueue, isFalse);
+        notifications = 0;
+        expect(controller.shuffleQueue(), 0);
+        expect(notifications, 0);
+
+        // 2 items while idle (currentIndex == -1) -> shuffles whole queue.
+        controller.addToQueue(
+          const Track(videoId: 'q00002', title: 'B', artist: 'Art'),
+        );
+        expect(controller.currentIndex, -1);
+        expect(controller.canShuffleQueue, isTrue);
+        notifications = 0;
+        expect(controller.debugShuffleQueueWithRandom(Random(7)), 2);
+        expect(notifications, 1);
+        expect(controller.queue.length, 2);
+        expect(
+          controller.queue.map((t) => t.videoId).toSet(),
+          {'q00001', 'q00002'},
+        );
+
+        // 2 items while playing index 0 -> only 1 upcoming, cannot shuffle upcoming.
+        await controller.playTrack(
+          const Track(videoId: 'p00001', title: 'Playing', artist: 'Art'),
+          fromList: const <Track>[
+            Track(videoId: 'p00001', title: 'Playing', artist: 'Art'),
+            Track(videoId: 'p00002', title: 'Next Only', artist: 'Art'),
+          ],
+        );
+        expect(controller.currentIndex, 0);
+        expect(controller.canShuffleQueue, isFalse);
+        notifications = 0;
+        expect(controller.shuffleQueue(), 0);
+        expect(notifications, 0);
+        expect(controller.queue[0].videoId, 'p00001');
+
+        // 5 items while playing index 1 -> prefix [0..1] stays untouched, upcoming shuffled & prefetched.
+        await controller.playTrack(
+          const Track(videoId: 't00002', title: 'T2', artist: 'Art'),
+          fromList: const <Track>[
+            Track(videoId: 't00001', title: 'T1', artist: 'Art'),
+            Track(videoId: 't00002', title: 'T2', artist: 'Art'),
+            Track(videoId: 't00003', title: 'T3', artist: 'Art'),
+            Track(videoId: 't00004', title: 'T4', artist: 'Art'),
+            Track(videoId: 't00005', title: 'T5', artist: 'Art'),
+            Track(videoId: 't00006', title: 'T6', artist: 'Blocked'),
+          ],
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.currentIndex, 1);
+        expect(controller.canShuffleQueue, isTrue);
+        final initialPrefetchForT3 = stream.shouldContinueByVideoId['t00003'];
+
+        // Pick a seed that moves a different track than t00003 into index 2.
+        Random? seedThatChangesNext;
+        for (var s = 0; s < 50; s++) {
+          final preview = PlayerController.shuffleTrackList(
+            const <Track>[
+              Track(videoId: 't00003', title: 'T3', artist: 'Art'),
+              Track(videoId: 't00004', title: 'T4', artist: 'Art'),
+              Track(videoId: 't00005', title: 'T5', artist: 'Art'),
+            ],
+            random: Random(s),
+          );
+          if (preview.first.videoId != 't00003') {
+            seedThatChangesNext = Random(s);
+            break;
+          }
+        }
+        expect(seedThatChangesNext, isNotNull);
+
+        stream.prefetchedIds.clear();
+        notifications = 0;
+        final shuffledCount =
+            controller.debugShuffleQueueWithRandom(seedThatChangesNext!);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(shuffledCount, 3); // t00006 (Blocked) removed
+        expect(notifications, 1);
+        expect(controller.currentIndex, 1);
+        expect(controller.queue[0].videoId, 't00001');
+        expect(controller.queue[1].videoId, 't00002');
+        final newUpcomingIds =
+            controller.queue.sublist(2).map((t) => t.videoId).toList();
+        expect(newUpcomingIds.toSet(), {'t00003', 't00004', 't00005'});
+        expect(newUpcomingIds.first, isNot('t00003'));
+        expect(controller.statusMessage, 'Sıradaki 3 şarkı karıştırıldı');
+        // Old in-flight prefetch was cancelled; new next track was prefetched.
+        if (initialPrefetchForT3 != null) {
+          expect(initialPrefetchForT3(), isFalse);
+        }
+        expect(stream.prefetchedIds, <String>[newUpcomingIds.first]);
+      } finally {
+        controller.dispose();
+      }
+    });
+  });
+}
+
+class _FakeShuffleLocalStore extends LocalStore {
+  final List<BlockedArtist> blocked;
+
+  _FakeShuffleLocalStore({this.blocked = const <BlockedArtist>[]});
+
+  @override
+  Future<List<Track>> getFavorites() async => const <Track>[];
+
+  @override
+  Future<List<Track>> getRecentHistory({int limit = 30}) async => const <Track>[];
+
+  @override
+  Future<List<UserPlaylist>> getPlaylists() async => const <UserPlaylist>[];
+
+  @override
+  Future<List<FollowedArtist>> getFollowedArtists() async =>
+      const <FollowedArtist>[];
+
+  @override
+  Future<List<BlockedArtist>> getBlockedArtists() async => blocked;
+
+  @override
+  Future<void> recordHistory(Track track) async {}
+
+  @override
+  Future<void> close() async {}
+}
+
+class _FakePrefetchStreamService extends StreamService {
+  final List<String> prefetchedIds = <String>[];
+  final Map<String, bool Function()> shouldContinueByVideoId =
+      <String, bool Function()>{};
+
+  @override
+  Future<Uri> getProxyStreamUri(String videoId, {bool lowDataMode = false}) async =>
+      Uri.parse('http://127.0.0.1:9999/stream?id=$videoId');
+
+  @override
+  String? getCachedQualityLabel(String videoId, {bool lowDataMode = false}) =>
+      'OPUS 160k';
+
+  @override
+  Future<void> prefetchTrack(
+    String videoId, {
+    bool lowDataMode = false,
+    bool Function()? shouldContinue,
+  }) async {
+    prefetchedIds.add(videoId);
+    if (shouldContinue != null) {
+      shouldContinueByVideoId[videoId] = shouldContinue;
+    }
+  }
+
+  @override
+  void dispose() {}
 }
 
 class _NoopAudioPlayer implements AudioPlayer {

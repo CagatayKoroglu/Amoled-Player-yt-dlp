@@ -62,6 +62,8 @@ from ytm_backend import (
     record_update_check,
     sanitize_error_message,
     should_auto_check_update,
+    shuffle_tracks,
+    shuffle_upcoming_queue,
     sync_with_github_gist,
     sync_with_google,
 )
@@ -123,6 +125,28 @@ QPushButton[active="true"] {
     color: #00FF66;
     border: 1px solid #00FF66;
     font-weight: bold;
+}
+QPushButton:disabled {
+    background-color: #050708;
+    color: #3E464C;
+    border: 1px solid #121619;
+}
+QPushButton[shuffle="true"] {
+    background-color: #0A2617;
+    color: #00FF66;
+    border: 1px solid #00FF66;
+    font-weight: bold;
+}
+QPushButton[shuffle="true"]:hover {
+    background-color: #103A23;
+    color: #33FF85;
+    border: 1px solid #33FF85;
+}
+QPushButton[shuffle="true"]:disabled {
+    background-color: #050708;
+    color: #3E464C;
+    border: 1px solid #121619;
+    font-weight: normal;
 }
 QPushButton#primaryBtn {
     background-color: #00FF66;
@@ -453,6 +477,8 @@ class YtmDesktopApp(QMainWindow):
         )
 
         self.recommendations: list[Track] = []
+        self.discover_new_tracks: list[Track] = []
+        self.discover_trending_tracks: list[Track] = []
         self.discover_artists: list[tuple[str, str, str]] = []
         self.active_discover_genre: str = "Tümü"
         self.search_results: list[Track] = []
@@ -660,9 +686,16 @@ class YtmDesktopApp(QMainWindow):
         btn_next = QPushButton(">|")
         btn_next.setObjectName("transportBtn")
         btn_next.clicked.connect(self._next_track)
+        self.btn_dock_shuffle = QPushButton("⇄")
+        self.btn_dock_shuffle.setObjectName("transportBtn")
+        self.btn_dock_shuffle.setProperty("shuffle", "true")
+        self.btn_dock_shuffle.setToolTip("Sıradaki şarkıları karıştır")
+        self.btn_dock_shuffle.setEnabled(False)
+        self.btn_dock_shuffle.clicked.connect(self._shuffle_queue)
         row1.addWidget(btn_prev)
         row1.addWidget(self.btn_play)
         row1.addWidget(btn_next)
+        row1.addWidget(self.btn_dock_shuffle)
         dock_l.addLayout(row1)
 
         seek_row = QHBoxLayout()
@@ -727,19 +760,59 @@ class YtmDesktopApp(QMainWindow):
         l.addWidget(self.discover_artists_box)
 
         hdr = QHBoxLayout()
-        self.lbl_feed_title = QLabel("KEŞFET • YENİ ÇIKANLAR & TRENDLER")
-        self.lbl_feed_title.setTextFormat(Qt.PlainText)
+        hdr.setSpacing(5)
+        self.lbl_feed_title = ElidedLabel("KEŞFET • YENİ ÇIKANLAR & TRENDLER")
         self.lbl_feed_title.setStyleSheet(
             "font-family: Consolas; color: #78828A; font-size: 11.5px; font-weight: bold;"
         )
-        btn_refresh = QPushButton("Yenile")
-        btn_refresh.clicked.connect(
+        self.btn_discover_new_shuffle = QPushButton("Yeni ⇄")
+        self.btn_discover_new_shuffle.setProperty("shuffle", "true")
+        self.btn_discover_new_shuffle.setToolTip("Yeni çıkan şarkıları karıştırarak çal")
+        self.btn_discover_new_shuffle.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        self.btn_discover_new_shuffle.setEnabled(False)
+        self.btn_discover_new_shuffle.clicked.connect(lambda: self._shuffle_discover("new"))
+
+        self.btn_discover_trend_shuffle = QPushButton("Trend ⇄")
+        self.btn_discover_trend_shuffle.setProperty("shuffle", "true")
+        self.btn_discover_trend_shuffle.setToolTip("Trend şarkıları karıştırarak çal")
+        self.btn_discover_trend_shuffle.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        self.btn_discover_trend_shuffle.setEnabled(False)
+        self.btn_discover_trend_shuffle.clicked.connect(lambda: self._shuffle_discover("trend"))
+
+        self.btn_discover_shuffle = QPushButton("⇄ Karıştır")
+        self.btn_discover_shuffle.setProperty("shuffle", "true")
+        self.btn_discover_shuffle.setToolTip("Keşfet şarkılarını karıştırarak çal")
+        self.btn_discover_shuffle.setStyleSheet("padding: 4px 9px; font-size: 11px;")
+        self.btn_discover_shuffle.setEnabled(False)
+        self.btn_discover_shuffle.clicked.connect(lambda: self._shuffle_discover("combined"))
+
+        self.btn_search_shuffle = QPushButton("⇄ Karıştır")
+        self.btn_search_shuffle.setProperty("shuffle", "true")
+        self.btn_search_shuffle.setToolTip("Arama sonuçlarını karıştırarak çal")
+        self.btn_search_shuffle.setStyleSheet("padding: 4px 9px; font-size: 11px;")
+        self.btn_search_shuffle.setEnabled(False)
+        self.btn_search_shuffle.clicked.connect(self._shuffle_search)
+        self.btn_search_shuffle.hide()
+
+        self.btn_discover_refresh = QPushButton("Yenile")
+        self.btn_discover_refresh.setStyleSheet("padding: 4px 9px; font-size: 11px;")
+        self.btn_discover_refresh.clicked.connect(
             lambda: self._load_discover_feed(self.active_discover_genre)
         )
-        hdr.addWidget(self.lbl_feed_title)
-        hdr.addStretch()
-        hdr.addWidget(btn_refresh)
+        hdr.addWidget(self.lbl_feed_title, 1)
+        hdr.addWidget(self.btn_discover_new_shuffle)
+        hdr.addWidget(self.btn_discover_trend_shuffle)
+        hdr.addWidget(self.btn_discover_shuffle)
+        hdr.addWidget(self.btn_search_shuffle)
+        hdr.addWidget(self.btn_discover_refresh)
         l.addLayout(hdr)
+
+        self.lbl_discover_status = ElidedLabel("")
+        self.lbl_discover_status.setStyleSheet(
+            "color: #00FF66; font-family: Consolas; font-size: 11px;"
+        )
+        self.lbl_discover_status.hide()
+        l.addWidget(self.lbl_discover_status)
 
         self.discover_list = QListWidget()
         self.discover_list.setObjectName("trackList")
@@ -781,10 +854,21 @@ class YtmDesktopApp(QMainWindow):
         latest_w = QWidget()
         ll = QVBoxLayout(latest_w)
         ll.setContentsMargins(0, 0, 0, 0)
-        self.lbl_art_status = QLabel("Takip ettiğiniz sanatçıların en son şarkıları")
-        self.lbl_art_status.setTextFormat(Qt.PlainText)
+        ll.setSpacing(6)
+        lat_hdr = QHBoxLayout()
+        self.lbl_art_status = ElidedLabel("Takip ettiğiniz sanatçıların en son şarkıları")
         self.lbl_art_status.setStyleSheet("color: #78828A; font-size: 11.5px;")
-        ll.addWidget(self.lbl_art_status)
+        self.btn_followed_latest_shuffle = QPushButton("⇄ Karıştır")
+        self.btn_followed_latest_shuffle.setProperty("shuffle", "true")
+        self.btn_followed_latest_shuffle.setToolTip(
+            "Takip edilen sanatçıların son şarkılarını karıştırarak çal"
+        )
+        self.btn_followed_latest_shuffle.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+        self.btn_followed_latest_shuffle.setEnabled(False)
+        self.btn_followed_latest_shuffle.clicked.connect(self._shuffle_followed_latest)
+        lat_hdr.addWidget(self.lbl_art_status, 1)
+        lat_hdr.addWidget(self.btn_followed_latest_shuffle)
+        ll.addLayout(lat_hdr)
         self.art_latest_list = QListWidget()
         self.art_latest_list.setObjectName("trackList")
         self.art_latest_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -847,20 +931,20 @@ class YtmDesktopApp(QMainWindow):
         dl.setSpacing(6)
 
         d_top = QHBoxLayout()
+        d_top.setSpacing(5)
         btn_back = QPushButton("◀ Geri")
         btn_back.clicked.connect(self._back_from_artist_profile)
-        self.lbl_art_detail_name = QLabel("Sanatçı")
-        self.lbl_art_detail_name.setTextFormat(Qt.PlainText)
+        self.lbl_art_detail_name = ElidedLabel("Sanatçı")
         self.lbl_art_detail_name.setStyleSheet("font-weight: bold; font-size: 15px;")
-        btn_play_art = QPushButton("▶ Çal")
-        btn_play_art.setProperty("active", "true")
-        btn_play_art.clicked.connect(self._play_all_artist)
-        btn_shuffle_art = QPushButton("⇄ Karıştır")
-        btn_shuffle_art.setToolTip("Sanatçının tüm şarkılarını karıştırarak çal")
-        btn_shuffle_art.setStyleSheet(
-            "background-color: #0A2617; color: #00FF66; border: 1px solid #00FF66; font-weight: bold;"
-        )
-        btn_shuffle_art.clicked.connect(self._shuffle_all_artist)
+        self.btn_play_art = QPushButton("▶ Çal")
+        self.btn_play_art.setProperty("active", "true")
+        self.btn_play_art.setEnabled(False)
+        self.btn_play_art.clicked.connect(self._play_all_artist)
+        self.btn_shuffle_art = QPushButton("⇄ Karıştır")
+        self.btn_shuffle_art.setProperty("shuffle", "true")
+        self.btn_shuffle_art.setToolTip("Sanatçının tüm şarkılarını karıştırarak çal")
+        self.btn_shuffle_art.setEnabled(False)
+        self.btn_shuffle_art.clicked.connect(self._shuffle_all_artist)
         self.btn_art_unfollow = QPushButton("Takibi Bırak")
         self.btn_art_unfollow.clicked.connect(self._toggle_selected_artist_follow)
         self.btn_art_block = QPushButton("Engelle")
@@ -868,8 +952,8 @@ class YtmDesktopApp(QMainWindow):
         self.btn_art_block.clicked.connect(self._block_selected_artist)
         d_top.addWidget(btn_back)
         d_top.addWidget(self.lbl_art_detail_name, 1)
-        d_top.addWidget(btn_play_art)
-        d_top.addWidget(btn_shuffle_art)
+        d_top.addWidget(self.btn_play_art)
+        d_top.addWidget(self.btn_shuffle_art)
         d_top.addWidget(self.btn_art_unfollow)
         d_top.addWidget(self.btn_art_block)
         dl.addLayout(d_top)
@@ -939,21 +1023,35 @@ class YtmDesktopApp(QMainWindow):
         dl.setSpacing(6)
 
         d_top = QHBoxLayout()
+        d_top.setSpacing(5)
         btn_back = QPushButton("◀ Geri")
         btn_back.clicked.connect(self._close_playlist_detail)
-        self.lbl_pl_name = QLabel("Liste")
-        self.lbl_pl_name.setTextFormat(Qt.PlainText)
+        self.lbl_pl_name = ElidedLabel("Liste")
         self.lbl_pl_name.setStyleSheet("font-weight: bold; font-size: 15px;")
-        btn_play_all = QPushButton("▶ Tümünü Çal")
-        btn_play_all.setProperty("active", "true")
-        btn_play_all.clicked.connect(self._play_all_playlist)
+        self.btn_pl_play_all = QPushButton("▶ Tümünü Çal")
+        self.btn_pl_play_all.setProperty("active", "true")
+        self.btn_pl_play_all.setEnabled(False)
+        self.btn_pl_play_all.clicked.connect(self._play_all_playlist)
+        self.btn_pl_shuffle = QPushButton("⇄ Karıştır")
+        self.btn_pl_shuffle.setProperty("shuffle", "true")
+        self.btn_pl_shuffle.setToolTip("Listedeki şarkıları karıştırarak çal")
+        self.btn_pl_shuffle.setEnabled(False)
+        self.btn_pl_shuffle.clicked.connect(self._shuffle_playlist)
         self.btn_del_pl = QPushButton("Sil")
         self.btn_del_pl.clicked.connect(self._delete_current_playlist)
         d_top.addWidget(btn_back)
         d_top.addWidget(self.lbl_pl_name, 1)
-        d_top.addWidget(btn_play_all)
+        d_top.addWidget(self.btn_pl_play_all)
+        d_top.addWidget(self.btn_pl_shuffle)
         d_top.addWidget(self.btn_del_pl)
         dl.addLayout(d_top)
+
+        self.lbl_pl_status = ElidedLabel("")
+        self.lbl_pl_status.setStyleSheet(
+            "color: #00FF66; font-family: Consolas; font-size: 11px;"
+        )
+        self.lbl_pl_status.hide()
+        dl.addWidget(self.lbl_pl_status)
 
         self.pl_detail_list = QListWidget()
         self.pl_detail_list.setObjectName("trackList")
@@ -968,6 +1066,23 @@ class YtmDesktopApp(QMainWindow):
         w = QWidget()
         l = QVBoxLayout(w)
         l.setContentsMargins(0, 0, 0, 0)
+        l.setSpacing(6)
+        q_hdr = QHBoxLayout()
+        self.lbl_queue_status = ElidedLabel("Sıra boş")
+        self.lbl_queue_status.setStyleSheet(
+            "font-family: Consolas; color: #78828A; font-size: 11.5px; font-weight: bold;"
+        )
+        self.btn_queue_shuffle = QPushButton("⇄ Karıştır")
+        self.btn_queue_shuffle.setProperty("shuffle", "true")
+        self.btn_queue_shuffle.setToolTip(
+            "Çalan şarkıyı kesmeden sıradaki şarkıları karıştır"
+        )
+        self.btn_queue_shuffle.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+        self.btn_queue_shuffle.setEnabled(False)
+        self.btn_queue_shuffle.clicked.connect(self._shuffle_queue)
+        q_hdr.addWidget(self.lbl_queue_status, 1)
+        q_hdr.addWidget(self.btn_queue_shuffle)
+        l.addLayout(q_hdr)
         self.queue_list = QListWidget()
         self.queue_list.setObjectName("trackList")
         self.queue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -1028,9 +1143,11 @@ class YtmDesktopApp(QMainWindow):
     def _on_discover_loaded(self, feed: dict) -> None:
         if feed.get("genre") != self.active_discover_genre:
             return
+        self.discover_new_tracks = list(feed.get("new_tracks", []))
+        self.discover_trending_tracks = list(feed.get("trending_tracks", []))
         combined: list[Track] = []
         seen: set[str] = set()
-        for t in list(feed.get("new_tracks", [])) + list(feed.get("trending_tracks", [])):
+        for t in self.discover_new_tracks + self.discover_trending_tracks:
             if t.video_id not in seen:
                 seen.add(t.video_id)
                 combined.append(t)
@@ -1043,6 +1160,7 @@ class YtmDesktopApp(QMainWindow):
                 else f"KEŞFET • {self.active_discover_genre.upper()}"
             )
             self.lbl_feed_title.setText(label)
+            self.lbl_discover_status.hide()
             self._render_discover_artists()
             self._render_discover()
 
@@ -1050,9 +1168,12 @@ class YtmDesktopApp(QMainWindow):
         self._load_discover_feed(self.active_discover_genre)
 
     def _on_recs_loaded(self, recs: list[Track]) -> None:
-        self.recommendations = recs
+        self.recommendations = list(recs)
+        self.discover_new_tracks = []
+        self.discover_trending_tracks = []
         if not self.showing_search:
             self.lbl_feed_title.setText("ÖNERİLENLER")
+            self.lbl_discover_status.hide()
             self._render_discover()
 
     def _run_search(self) -> None:
@@ -1060,7 +1181,10 @@ class YtmDesktopApp(QMainWindow):
         if not q:
             return
         self.showing_search = True
+        self.search_results = []
         self.lbl_feed_title.setText(f'ARAMA: "{q}" (aranıyor...)')
+        self.lbl_discover_status.hide()
+        self._update_discover_action_buttons()
 
         def worker() -> None:
             res = self.backend.search(q)
@@ -1079,14 +1203,17 @@ class YtmDesktopApp(QMainWindow):
             else f"KEŞFET • {self.active_discover_genre.upper()}"
         )
         self.lbl_feed_title.setText(label)
+        self.lbl_discover_status.hide()
         self._render_discover_artists()
         self._render_discover()
 
     def _on_search_done(self, results: list[Track], artists: list, q: str) -> None:
-        self.search_results = results
+        self.search_results = list(results)
         self.search_artists_results = artists
         if self.showing_search:
-            self.lbl_feed_title.setText(f'ARAMA: "{q}" ({len(results)} sonuç)')
+            visible = self._dedupe_visible_tracks(self.search_results)
+            self.lbl_feed_title.setText(f'ARAMA: "{q}" ({len(visible)} sonuç)')
+            self.lbl_discover_status.hide()
             self._render_discover_artists()
             self._render_discover()
 
@@ -1156,14 +1283,185 @@ class YtmDesktopApp(QMainWindow):
             widget.addItem(item)
             widget.setItemWidget(item, row)
 
+    def _dedupe_visible_tracks(self, tracks: list[Track]) -> list[Track]:
+        visible: list[Track] = []
+        seen: set[str] = set()
+        for t in tracks:
+            if not isinstance(t, Track):
+                continue
+            vid = (t.video_id or "").strip()
+            if not vid or vid in seen or self.store.is_track_blocked(t):
+                continue
+            seen.add(vid)
+            visible.append(t)
+        return visible
+
+    def _has_artist_shuffle_tracks(self) -> bool:
+        profile = self.selected_artist_profile
+        if not isinstance(profile, dict):
+            return False
+        for keys in (("all", "all_tracks"), ("popular", "popular_tracks"), ("latest", "latest_tracks")):
+            for key in keys:
+                raw_list = profile.get(key)
+                if not isinstance(raw_list, list):
+                    continue
+                for track in raw_list:
+                    if isinstance(track, Track) and track.video_id and not self.store.is_track_blocked(track):
+                        return True
+        return False
+
+    def _update_discover_action_buttons(self) -> None:
+        if self.showing_search:
+            self.btn_discover_new_shuffle.hide()
+            self.btn_discover_trend_shuffle.hide()
+            self.btn_discover_shuffle.hide()
+            self.btn_discover_refresh.hide()
+            self.btn_search_shuffle.show()
+            self.btn_search_shuffle.setEnabled(
+                bool(self._dedupe_visible_tracks(self.search_results))
+            )
+        else:
+            self.btn_search_shuffle.hide()
+            self.btn_discover_new_shuffle.show()
+            self.btn_discover_trend_shuffle.show()
+            self.btn_discover_shuffle.show()
+            self.btn_discover_refresh.show()
+            self.btn_discover_new_shuffle.setEnabled(
+                bool(self._dedupe_visible_tracks(self.discover_new_tracks))
+            )
+            self.btn_discover_trend_shuffle.setEnabled(
+                bool(self._dedupe_visible_tracks(self.discover_trending_tracks))
+            )
+            self.btn_discover_shuffle.setEnabled(
+                bool(self._dedupe_visible_tracks(self.recommendations))
+            )
+
+    def _update_artist_action_buttons(self) -> None:
+        self.btn_play_art.setEnabled(bool(self._dedupe_visible_tracks(self.selected_artist_tracks)))
+        self.btn_shuffle_art.setEnabled(self._has_artist_shuffle_tracks())
+
+    def _update_followed_latest_action_buttons(self) -> None:
+        self.btn_followed_latest_shuffle.setEnabled(
+            bool(self._dedupe_visible_tracks(self.followed_latest_tracks))
+        )
+
+    def _update_playlist_action_buttons(self) -> None:
+        has_playable = bool(self._dedupe_visible_tracks(self.playlist_tracks))
+        self.btn_pl_play_all.setEnabled(has_playable)
+        self.btn_pl_shuffle.setEnabled(has_playable)
+
+    def _can_shuffle_queue(self) -> bool:
+        if 0 <= self.current_index < len(self.queue):
+            return (len(self.queue) - self.current_index - 1) > 1
+        return len(self.queue) > 1
+
+    def _update_queue_action_buttons(self) -> None:
+        can_shuffle = self._can_shuffle_queue()
+        self.btn_queue_shuffle.setEnabled(can_shuffle)
+        self.btn_dock_shuffle.setEnabled(can_shuffle)
+
+    def _shuffle_discover(self, mode: str = "combined") -> None:
+        if mode == "new":
+            source = self.discover_new_tracks
+            label = "Yeni Çıkanlar"
+        elif mode == "trend":
+            source = self.discover_trending_tracks
+            label = "Trendler"
+        else:
+            source = self.recommendations
+            label = "Keşfet"
+        shuffled = shuffle_tracks(
+            source, blocked_artists=self.store.get_blocked_artists()
+        )
+        if not shuffled:
+            self.lbl_discover_status.setText("Çalınabilir şarkı bulunamadı.")
+            self.lbl_discover_status.show()
+            self._update_discover_action_buttons()
+            return
+        self.lbl_discover_status.setText(
+            f"{label} — {len(shuffled)} şarkı karıştırılarak çalınıyor"
+        )
+        self.lbl_discover_status.show()
+        self._play_track(shuffled[0], from_list=shuffled)
+
+    def _shuffle_search(self) -> None:
+        shuffled = shuffle_tracks(
+            self.search_results, blocked_artists=self.store.get_blocked_artists()
+        )
+        if not shuffled:
+            self.lbl_discover_status.setText("Çalınabilir arama sonucu bulunamadı.")
+            self.lbl_discover_status.show()
+            self._update_discover_action_buttons()
+            return
+        self.lbl_discover_status.setText(
+            f"Arama — {len(shuffled)} şarkı karıştırılarak çalınıyor"
+        )
+        self.lbl_discover_status.show()
+        self._play_track(shuffled[0], from_list=shuffled)
+
+    def _shuffle_followed_latest(self) -> None:
+        shuffled = shuffle_tracks(
+            self.followed_latest_tracks,
+            blocked_artists=self.store.get_blocked_artists(),
+        )
+        if not shuffled:
+            self.lbl_art_status.setText("Çalınabilir şarkı bulunamadı.")
+            self._update_followed_latest_action_buttons()
+            return
+        self.lbl_art_status.setText(f"{len(shuffled)} şarkı karıştırılarak çalınıyor")
+        self._play_track(shuffled[0], from_list=shuffled)
+
+    def _shuffle_playlist(self) -> None:
+        shuffled = shuffle_tracks(
+            self.playlist_tracks,
+            blocked_artists=self.store.get_blocked_artists(),
+        )
+        if not shuffled:
+            self.lbl_pl_status.setText("Çalınabilir şarkı bulunamadı.")
+            self.lbl_pl_status.show()
+            self._update_playlist_action_buttons()
+            return
+        self.lbl_pl_status.setText(
+            f"{self.lbl_pl_name.text()} — {len(shuffled)} şarkı karıştırılarak çalınıyor"
+        )
+        self.lbl_pl_status.show()
+        self._play_track(shuffled[0], from_list=shuffled)
+
+    def _shuffle_queue(self) -> None:
+        new_queue, count = shuffle_upcoming_queue(self.queue, self.current_index)
+        if count <= 0:
+            self._update_queue_action_buttons()
+            return
+        has_active = 0 <= self.current_index < len(new_queue)
+        self.queue = new_queue
+        self._render_queue()
+        self.lbl_queue_status.setText(
+            f"Sıradaki {count} şarkı karıştırıldı"
+            if has_active
+            else f"{count} şarkı karıştırıldı"
+        )
+        if has_active:
+            self._prefetch_next_track()
+
     def _render_discover(self) -> None:
         raw_tracks = self.search_results if self.showing_search else self.recommendations
-        tracks = [t for t in raw_tracks if not self.store.is_track_blocked(t)]
+        tracks = self._dedupe_visible_tracks(raw_tracks)
         self._populate_track_list(self.discover_list, tracks)
+        self._update_discover_action_buttons()
 
     def _render_queue(self) -> None:
         self.tab_btns[3].setText(f"Sıra ({len(self.queue)})")
         self._populate_track_list(self.queue_list, self.queue)
+        if not self.queue:
+            self.lbl_queue_status.setText("Sıra boş")
+        elif 0 <= self.current_index < len(self.queue):
+            upcoming = len(self.queue) - self.current_index - 1
+            self.lbl_queue_status.setText(
+                f"{len(self.queue)} şarkı • {upcoming} sırada"
+            )
+        else:
+            self.lbl_queue_status.setText(f"{len(self.queue)} şarkı")
+        self._update_queue_action_buttons()
 
     def _switch_artist_sub(self, tab_idx: int) -> None:
         if isinstance(tab_idx, bool):
@@ -1214,6 +1512,9 @@ class YtmDesktopApp(QMainWindow):
         self._refresh_artists_ui()
         self._render_discover_artists()
         self._render_discover()
+        self._update_artist_action_buttons()
+        self._update_followed_latest_action_buttons()
+        self._update_playlist_action_buttons()
 
     def _block_artist_and_refresh(
         self, artist_id: str | None, artist_name: str, close_profile: bool = False
@@ -1251,10 +1552,21 @@ class YtmDesktopApp(QMainWindow):
             )
         if close_profile:
             self._back_from_artist_profile()
+        elif self.art_stack.currentIndex() == 1:
+            self._switch_artist_profile_tab(self.artist_profile_tab, reload_list=True)
+        self.followed_latest_tracks = self._dedupe_visible_tracks(
+            self.followed_latest_tracks
+        )
+        self._populate_track_list(self.art_latest_list, self.followed_latest_tracks)
+        self._update_followed_latest_action_buttons()
         self._refresh_artists_ui()
         self._render_discover_artists()
         self._render_discover()
         self._render_queue()
+        self._update_artist_action_buttons()
+        self._update_playlist_action_buttons()
+        if self.current_track is not None and not cur_blocked:
+            self._prefetch_next_track()
 
     def _load_followed_latest(self) -> None:
         followed = self.store.get_followed_artists()
@@ -1264,8 +1576,10 @@ class YtmDesktopApp(QMainWindow):
                 "Henüz takip ettiğiniz sanatçı yok — Takip sekmesinden ekleyin"
             )
             self._populate_track_list(self.art_latest_list, [])
+            self._update_followed_latest_action_buttons()
             return
         self.lbl_art_status.setText("Son şarkılar getiriliyor...")
+        self.btn_followed_latest_shuffle.setEnabled(False)
 
         def worker() -> None:
             combined: list[Track] = []
@@ -1282,7 +1596,7 @@ class YtmDesktopApp(QMainWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_followed_latest_loaded(self, tracks: list[Track]) -> None:
-        visible = [t for t in tracks if not self.store.is_track_blocked(t)]
+        visible = self._dedupe_visible_tracks(tracks)
         self.followed_latest_tracks = visible
         self.lbl_art_status.setText(
             f"Takip edilen sanatçılardan {len(visible)} şarkı"
@@ -1290,6 +1604,7 @@ class YtmDesktopApp(QMainWindow):
             else "Şarkı bulunamadı"
         )
         self._populate_track_list(self.art_latest_list, visible)
+        self._update_followed_latest_action_buttons()
 
     def _run_artist_search(self) -> None:
         q = self.art_search_input.text().strip()
@@ -1328,6 +1643,7 @@ class YtmDesktopApp(QMainWindow):
         self.selected_artist_profile = {"latest": [], "popular": [], "all": []}
         self.selected_artist_tracks = []
         self.art_detail_list.clear()
+        self._update_artist_action_buttons()
         self._switch_artist_profile_tab("latest", reload_list=False)
 
         self.stack.setCurrentIndex(1)
@@ -1362,22 +1678,29 @@ class YtmDesktopApp(QMainWindow):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         if reload_list:
-            tracks = self.selected_artist_profile.get(tab_key) or []
+            tracks = self._dedupe_visible_tracks(
+                self.selected_artist_profile.get(tab_key) or []
+            )
             if tab_key == "latest" and not tracks:
-                tracks = self.selected_artist_profile.get("popular") or []
+                tracks = self._dedupe_visible_tracks(
+                    self.selected_artist_profile.get("popular") or []
+                )
             self.selected_artist_tracks = tracks
             self._populate_track_list(self.art_detail_list, tracks)
+            self._update_artist_action_buttons()
 
     def _on_artist_detail_loaded(self, profile: dict) -> None:
         self.selected_artist_profile = profile
         self._switch_artist_profile_tab(self.artist_profile_tab, reload_list=True)
 
     def _play_all_artist(self) -> None:
-        if self.selected_artist_tracks:
-            self._play_track(
-                self.selected_artist_tracks[0],
-                from_list=self.selected_artist_tracks,
-            )
+        tracks = self._dedupe_visible_tracks(self.selected_artist_tracks)
+        if not tracks:
+            self.lbl_art_detail_status.setText("Çalınabilir şarkı bulunamadı.")
+            self.lbl_art_detail_status.show()
+            self._update_artist_action_buttons()
+            return
+        self._play_track(tracks[0], from_list=tracks)
 
     def _shuffle_all_artist(self) -> None:
         shuffled = collect_artist_shuffle_tracks(
@@ -1387,6 +1710,7 @@ class YtmDesktopApp(QMainWindow):
         if not shuffled:
             self.lbl_art_detail_status.setText("Çalınabilir şarkı bulunamadı.")
             self.lbl_art_detail_status.show()
+            self._update_artist_action_buttons()
             return
         artist_name = self.selected_artist[1] if self.selected_artist else self.lbl_art_detail_name.text()
         self.lbl_art_detail_status.setText(
@@ -1435,6 +1759,8 @@ class YtmDesktopApp(QMainWindow):
 
     def _on_playlist_clicked(self, item: QListWidgetItem) -> None:
         kind, payload = item.data(Qt.UserRole)
+        self.lbl_pl_status.clear()
+        self.lbl_pl_status.hide()
         if kind == "fav":
             self.showing_favorites = True
             self.active_playlist_id = None
@@ -1455,14 +1781,20 @@ class YtmDesktopApp(QMainWindow):
                 remove_mode=True,
                 on_remove=self._remove_from_active_playlist,
             )
+        self._update_playlist_action_buttons()
         self.pl_stack.setCurrentIndex(1)
 
     def _close_playlist_detail(self) -> None:
         self.pl_stack.setCurrentIndex(0)
 
     def _play_all_playlist(self) -> None:
-        if self.playlist_tracks:
-            self._play_track(self.playlist_tracks[0], from_list=self.playlist_tracks)
+        tracks = self._dedupe_visible_tracks(self.playlist_tracks)
+        if not tracks:
+            self.lbl_pl_status.setText("Çalınabilir şarkı bulunamadı.")
+            self.lbl_pl_status.show()
+            self._update_playlist_action_buttons()
+            return
+        self._play_track(tracks[0], from_list=tracks)
 
     def _delete_current_playlist(self) -> None:
         if self.active_playlist_id is None:
@@ -1489,6 +1821,7 @@ class YtmDesktopApp(QMainWindow):
             remove_mode=True,
             on_remove=self._remove_from_active_playlist,
         )
+        self._update_playlist_action_buttons()
 
     def _create_playlist_dialog(self, add_track: Track | None = None) -> None:
         name, ok = QInputDialog.getText(
@@ -1592,16 +1925,22 @@ class YtmDesktopApp(QMainWindow):
         if self.pl_stack.currentIndex() == 1 and self.showing_favorites:
             self.playlist_tracks = self.store.get_favorites()
             self._populate_track_list(self.pl_detail_list, self.playlist_tracks)
+            self._update_playlist_action_buttons()
 
     def _on_discover_clicked(self, item: QListWidgetItem) -> None:
         track: Track = item.data(Qt.UserRole)
         raw_tracks = self.search_results if self.showing_search else self.recommendations
-        tracks = [t for t in raw_tracks if not self.store.is_track_blocked(t)]
+        tracks = self._dedupe_visible_tracks(raw_tracks)
         self._play_track(track, from_list=tracks)
 
     def _on_pl_track_clicked(self, item: QListWidgetItem) -> None:
         track: Track = item.data(Qt.UserRole)
-        self._play_track(track, from_list=self.playlist_tracks)
+        playable = [
+            t
+            for t in self.playlist_tracks
+            if not self.store.is_track_blocked(t) or t.video_id == track.video_id
+        ]
+        self._play_track(track, from_list=playable)
 
     def _on_queue_clicked(self, item: QListWidgetItem) -> None:
         track: Track = item.data(Qt.UserRole)
@@ -1609,7 +1948,13 @@ class YtmDesktopApp(QMainWindow):
 
     def _play_track(self, track: Track, from_list: list[Track] | None = None) -> None:
         if from_list:
-            self.queue = list(from_list)
+            deduped: list[Track] = []
+            seen: set[str] = set()
+            for t in from_list:
+                if isinstance(t, Track) and t.video_id and t.video_id not in seen:
+                    seen.add(t.video_id)
+                    deduped.append(t)
+            self.queue = deduped
             self.current_index = next(
                 (i for i, t in enumerate(self.queue) if t.video_id == track.video_id),
                 0,
@@ -1840,6 +2185,9 @@ class YtmDesktopApp(QMainWindow):
         self._refresh_artists_ui()
         self._render_playlists_overview()
         self._render_queue()
+        self._update_artist_action_buttons()
+        self._update_followed_latest_action_buttons()
+        self._update_playlist_action_buttons()
 
     def _show_sync_dialog(self) -> None:
         lan_error: str | None = None

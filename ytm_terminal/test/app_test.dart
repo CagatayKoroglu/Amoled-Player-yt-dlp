@@ -46,6 +46,8 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   final List<Track> _favorites = [];
   final List<Track> _history = [];
   List<UserPlaylist> _playlists = [];
+  List<FollowedArtist> _followedArtists = [];
+  List<Track> _followedLatestTracks = [];
   final List<BlockedArtist> _blockedArtists = [];
   Duration _position = Duration.zero;
   final ValueNotifier<Duration> _positionNotifier =
@@ -67,8 +69,11 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   Track? lastPlayedTrack;
   List<Track>? lastPlayedFromList;
   int playTrackCalls = 0;
+  int playShuffledCalls = 0;
+  String? lastShuffleLabel;
   int playArtistShuffledCalls = 0;
   String? lastShuffleArtistName;
+  int shuffleQueueCalls = 0;
   ArtistProfile? stubArtistProfile;
   int deleteCalls = 0;
   int retryCalls = 0;
@@ -127,7 +132,8 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   @override
   List<UserPlaylist> get playlists => List.unmodifiable(_playlists);
   @override
-  List<FollowedArtist> get followedArtists => const [];
+  List<FollowedArtist> get followedArtists =>
+      List.unmodifiable(_followedArtists);
   @override
   List<BlockedArtist> get blockedArtists => List.unmodifiable(_blockedArtists);
   @override
@@ -159,7 +165,8 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
     notifyListeners();
   }
   @override
-  List<Track> get followedLatestTracks => const [];
+  List<Track> get followedLatestTracks =>
+      List.unmodifiable(_followedLatestTracks);
   @override
   List<FollowedArtist> get artistSearchResults => const [];
   @override
@@ -325,7 +332,12 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
     List<Track>? discoverNewReleases,
     List<DiscoverArtist>? discoverArtists,
     String? activeDiscoverGenre,
+    List<Track>? searchResults,
+    List<Track>? favorites,
+    List<FollowedArtist>? followedArtists,
+    List<Track>? followedLatestTracks,
     List<UserPlaylist>? playlists,
+    Map<int, List<Track>>? playlistTracks,
     List<Track>? queue,
     int currentIndex = -1,
     Duration position = Duration.zero,
@@ -352,8 +364,31 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
     if (activeDiscoverGenre != null) {
       _activeDiscoverGenre = activeDiscoverGenre;
     }
+    if (searchResults != null) {
+      _searchResults
+        ..clear()
+        ..addAll(searchResults);
+    }
+    if (favorites != null) {
+      _favorites
+        ..clear()
+        ..addAll(favorites);
+    }
+    if (followedArtists != null) {
+      _followedArtists = List<FollowedArtist>.from(followedArtists);
+    }
+    if (followedLatestTracks != null) {
+      _followedLatestTracks = List<Track>.from(followedLatestTracks);
+    }
     if (playlists != null) {
       _playlists = List<UserPlaylist>.from(playlists);
+    }
+    if (playlistTracks != null) {
+      _playlistTracks
+        ..clear()
+        ..addAll(
+          playlistTracks.map((k, v) => MapEntry(k, List<Track>.from(v))),
+        );
     }
     if (queue != null) _queue = List<Track>.from(queue);
     _currentIndex = currentIndex;
@@ -465,26 +500,57 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
     notifyListeners();
   }
   @override
-  Future<int> playArtistShuffled(
+  bool get canShuffleQueue {
+    if (_queue.length < 2) return false;
+    if (_currentIndex >= 0 && _currentIndex < _queue.length) {
+      return _queue.length - _currentIndex - 1 >= 2;
+    }
+    return true;
+  }
+
+  @override
+  int shuffleQueue() => debugShuffleQueueWithRandom(Random.secure());
+
+  @override
+  int debugShuffleQueueWithRandom(Random random) {
+    shuffleQueueCalls++;
+    if (!canShuffleQueue) return 0;
+    if (_currentIndex >= 0 && _currentIndex < _queue.length) {
+      final upcoming = _queue.sublist(_currentIndex + 1);
+      for (var i = upcoming.length - 1; i > 0; i--) {
+        final j = random.nextInt(i + 1);
+        final tmp = upcoming[i];
+        upcoming[i] = upcoming[j];
+        upcoming[j] = tmp;
+      }
+      _queue = [..._queue.sublist(0, _currentIndex + 1), ...upcoming];
+      notifyListeners();
+      return upcoming.length;
+    }
+    final shuffled = List<Track>.from(_queue);
+    for (var i = shuffled.length - 1; i > 0; i--) {
+      final j = random.nextInt(i + 1);
+      final tmp = shuffled[i];
+      shuffled[i] = shuffled[j];
+      shuffled[j] = tmp;
+    }
+    _queue = shuffled;
+    notifyListeners();
+    return shuffled.length;
+  }
+
+  @override
+  Future<int> playShuffled(
     List<Track> tracks, {
-    String? artistName,
+    String? label,
   }) async {
-    playArtistShuffledCalls++;
-    lastShuffleArtistName = artistName;
-    final seen = <String>{};
-    final playable = <Track>[];
-    for (final t in tracks) {
-      if (t.videoId.isEmpty || isTrackBlocked(t)) continue;
-      if (seen.add(t.videoId)) playable.add(t);
-    }
+    playShuffledCalls++;
+    lastShuffleLabel = label;
+    final playable = PlayerController.shuffleTrackList(
+      tracks,
+      isBlocked: isTrackBlocked,
+    );
     if (playable.isEmpty) return 0;
-    final rng = Random.secure();
-    for (var i = playable.length - 1; i > 0; i--) {
-      final j = rng.nextInt(i + 1);
-      final tmp = playable[i];
-      playable[i] = playable[j];
-      playable[j] = tmp;
-    }
     _queue = List<Track>.from(playable);
     _currentIndex = 0;
     lastPlayedTrack = _queue.first;
@@ -492,6 +558,16 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
     _isPlaying = true;
     notifyListeners();
     return _queue.length;
+  }
+
+  @override
+  Future<int> playArtistShuffled(
+    List<Track> tracks, {
+    String? artistName,
+  }) async {
+    playArtistShuffledCalls++;
+    lastShuffleArtistName = artistName;
+    return playShuffled(tracks, label: artistName);
   }
 
   @override
@@ -1432,6 +1508,353 @@ void main() {
 
       expect(ctrl.backupLibraryCalls, 1);
       expect(callOrder, equals(['backup', 'install']));
+    });
+
+    testWidgets(
+        'Discover new releases and trends Karıştır buttons work cleanly at 360px',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 740);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          discoverNewReleases: const [
+            Track(videoId: 'n1', title: 'Yeni 1', artist: 'Sanatçı A'),
+            Track(videoId: 'n2', title: 'Yeni 2', artist: 'Sanatçı B'),
+            Track(videoId: 'n1', title: 'Yeni 1 Dup', artist: 'Sanatçı A'),
+            Track(videoId: 'blk', title: 'Yasaklı Parça', artist: 'Yasaklı'),
+          ],
+          discoverTrending: const [
+            Track(videoId: 'tr1', title: 'Trend 1', artist: 'Sanatçı C'),
+            Track(videoId: 'tr2', title: 'Trend 2', artist: 'Sanatçı D'),
+          ],
+        );
+      await ctrl.blockArtist(artistName: 'Yasaklı');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('discover_new_shuffle_btn')), findsOneWidget);
+      expect(
+        find.byKey(const Key('discover_trend_shuffle_btn')),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const Key('discover_new_shuffle_btn')));
+      await tester.pumpAndSettle();
+      expect(ctrl.playShuffledCalls, 1);
+      expect(
+        ctrl.lastPlayedFromList!.map((t) => t.videoId).toSet(),
+        equals({'n1', 'n2'}),
+      );
+      expect(
+        find.text('Yeni çıkanlar — 2 şarkı karıştırılarak çalınıyor'),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const Key('discover_trend_shuffle_btn')));
+      await tester.pumpAndSettle();
+      expect(ctrl.playShuffledCalls, 2);
+      expect(
+        ctrl.lastPlayedFromList!.map((t) => t.videoId).toSet(),
+        equals({'tr1', 'tr2'}),
+      );
+      expect(
+        find.text('Trendler — 2 şarkı karıştırılarak çalınıyor'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+        'Search results Karıştır button filters blocked tracks and shows count',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 740);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          searchResults: const [
+            Track(videoId: 's1', title: 'Arama 1', artist: 'Sanatçı 1'),
+            Track(videoId: 's2', title: 'Arama 2', artist: 'Sanatçı 2'),
+            Track(videoId: 'sb', title: 'Engelli', artist: 'Yasaklı'),
+          ],
+        );
+      await ctrl.blockArtist(artistName: 'Yasaklı');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField), 'test');
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('ARAMA SONUÇLARI (2)'), findsOneWidget);
+      final searchBtn = find.byKey(const Key('search_shuffle_btn'));
+      expect(searchBtn, findsOneWidget);
+
+      await tester.tap(searchBtn);
+      await tester.pumpAndSettle();
+
+      expect(ctrl.playShuffledCalls, 1);
+      expect(
+        ctrl.lastPlayedFromList!.map((t) => t.videoId).toSet(),
+        equals({'s1', 's2'}),
+      );
+      expect(
+        find.text('Arama sonuçları — 2 şarkı karıştırılarak çalınıyor'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+        'Followed Artists Latest Karıştır button shuffles latest tracks cleanly',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 740);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          followedArtists: const [
+            FollowedArtist(artistId: 'UCf1', name: 'Takip Sanatçı'),
+          ],
+          followedLatestTracks: const [
+            Track(videoId: 'fl1', title: 'Son 1', artist: 'Takip Sanatçı'),
+            Track(videoId: 'fl2', title: 'Son 2', artist: 'Takip Sanatçı'),
+          ],
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Sanatçılar'));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('SON ŞARKILAR (2)'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('followed_latest_shuffle_btn')));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.playShuffledCalls, 1);
+      expect(
+        ctrl.lastPlayedFromList!.map((t) => t.videoId).toSet(),
+        equals({'fl1', 'fl2'}),
+      );
+    });
+
+    testWidgets(
+        'Favorites and Playlist Detail show Tümünü Çal + Karıştır without 360px overflow',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 740);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const fav1 = Track(videoId: 'f1', title: 'Fav 1', artist: 'A');
+      const fav2 = Track(videoId: 'f2', title: 'Fav 2', artist: 'B');
+      const favBlk = Track(videoId: 'fb', title: 'Fav Blk', artist: 'Yasaklı');
+      const pl1 = Track(videoId: 'p1', title: 'Pl 1', artist: 'C');
+      const pl2 = Track(videoId: 'p2', title: 'Pl 2', artist: 'D');
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          favorites: const [fav1, fav2, favBlk],
+          playlists: const [
+            UserPlaylist(
+              id: 7,
+              name: 'Çok Uzun Gece Sürüşü Çalma Listesi Başlığı',
+              trackCount: 2,
+            ),
+          ],
+          playlistTracks: {
+            7: const [pl1, pl2],
+          },
+        );
+      await ctrl.blockArtist(artistName: 'Yasaklı');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Listeler'));
+      await tester.pumpAndSettle();
+
+      // Favorites detail
+      await tester.tap(find.text('Favorilerim'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('favorites_play_all_btn')), findsOneWidget);
+      expect(find.byKey(const Key('favorites_shuffle_btn')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('favorites_shuffle_btn')));
+      await tester.pumpAndSettle();
+      expect(ctrl.playShuffledCalls, 1);
+      expect(
+        ctrl.lastPlayedFromList!.map((t) => t.videoId).toSet(),
+        equals({'f1', 'f2'}),
+      );
+
+      // Back to Playlists & open Playlist Detail
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Çok Uzun Gece Sürüşü Çalma Listesi Başlığı'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('playlist_play_all_btn')), findsOneWidget);
+      expect(find.byKey(const Key('playlist_shuffle_btn')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('playlist_shuffle_btn')));
+      await tester.pumpAndSettle();
+      expect(ctrl.playShuffledCalls, 2);
+      expect(
+        ctrl.lastPlayedFromList!.map((t) => t.videoId).toSet(),
+        equals({'p1', 'p2'}),
+      );
+    });
+
+    testWidgets(
+        'Queue and Now Playing Karıştır buttons shuffle upcoming without interrupting active track',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 740);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const t0 = Track(videoId: 'q0', title: 'Aktif Şarkı', artist: 'A');
+      const t1 = Track(videoId: 'q1', title: 'Sıradaki 1', artist: 'B');
+      const t2 = Track(videoId: 'q2', title: 'Sıradaki 2', artist: 'C');
+      const t3 = Track(videoId: 'q3', title: 'Sıradaki 3', artist: 'D');
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          queue: const [t0, t1, t2, t3],
+          currentIndex: 0,
+          duration: const Duration(seconds: 180),
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Queue tab
+      await tester.tap(find.text('Sıra (4)'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('SIRA (4) • SIRADA 3'), findsOneWidget);
+
+      final qBtn = find.byKey(const Key('queue_shuffle_btn'));
+      expect(qBtn, findsOneWidget);
+      await tester.tap(qBtn);
+      await tester.pumpAndSettle();
+      expect(ctrl.shuffleQueueCalls, 1);
+      expect(ctrl.currentTrack?.videoId, 'q0');
+      expect(find.text('Sıradaki 3 şarkı karıştırıldı'), findsOneWidget);
+
+      // Now Playing sheet shuffle button
+      await tester.tap(find.text('Aktif Şarkı').last);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final npBtn = find.byKey(const Key('now_playing_shuffle_btn'));
+      expect(npBtn, findsOneWidget);
+      expect(tester.widget<IconButton>(npBtn).onPressed, isNotNull);
+
+      await tester.tap(npBtn);
+      await tester.pumpAndSettle();
+      expect(ctrl.shuffleQueueCalls, 2);
+      expect(ctrl.currentTrack?.videoId, 'q0');
+
+      // Close sheet and verify disabled state when < 2 upcoming tracks
+      await tester.tap(find.byIcon(Icons.keyboard_arrow_down_rounded));
+      await tester.pumpAndSettle();
+      ctrl.seed(queue: const [t0, t1], currentIndex: 0);
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<OutlinedButton>(find.byKey(const Key('queue_shuffle_btn')))
+            .onPressed,
+        isNull,
+      );
+    });
+
+    testWidgets(
+        'Artist Profile Karıştır stays consistent across tab switches',
+        (tester) async {
+      const t1 = Track(videoId: 'a1', title: 'Son 1', artist: 'Test Sanatçı');
+      const t2 = Track(videoId: 'a2', title: 'Pop 1', artist: 'Test Sanatçı');
+      const t3 = Track(videoId: 'a3', title: 'Tümü 1', artist: 'Test Sanatçı');
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          discoverArtists: const [
+            DiscoverArtist(
+              artistId: 'UCart2',
+              name: 'Test Sanatçı',
+              subtitle: '50 B abone',
+            ),
+          ],
+        );
+      ctrl.stubArtistProfile = const ArtistProfile(
+        artistId: 'UCart2',
+        name: 'Test Sanatçı',
+        latestTracks: [t1],
+        popularTracks: [t1, t2],
+        allTracks: [t2, t3],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Test Sanatçı').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Popüler'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Tümü'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('3 şarkı'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('artist_shuffle_btn')));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.playArtistShuffledCalls, 1);
+      expect(
+        ctrl.lastPlayedFromList!.map((t) => t.videoId).toSet(),
+        equals({'a1', 'a2', 'a3'}),
+      );
     });
   });
 }
