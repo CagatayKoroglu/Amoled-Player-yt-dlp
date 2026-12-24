@@ -34,17 +34,30 @@ from ytm_backend import (
     APP_VERSION,
     AUTO_UPDATE_CHECK_INTERVAL_SECONDS,
     DEFAULT_GITHUB_REPO,
+    PREF_AUDIO_CACHE_MAX_MB,
     PREF_AUTO_UPDATE_DOWNLOAD,
     PREF_AUTO_UPDATE_ENABLED,
     PREF_GITHUB_UPDATE_REPO,
     PREF_LOUDNESS_NORMALIZATION_ENABLED,
     PREF_REPEAT_MODE,
+    PREF_SPONSORBLOCK_MODE,
+    AudioCacheManager,
     AudioPlayerProcess,
     LanSyncServer,
     LocalStore,
+    LyricLine,
+    LyricsClient,
+    LyricsResult,
+    SponsorBlockClient,
+    SponsorSegment,
     Track,
     YtmBackend,
+    _AUDIO_CACHE_MAX_FILE_BYTES,
     _LOUDNESS_FILTER_RE,
+    _LYRICS_CACHE_MAX_ENTRIES,
+    _LYRICS_MAX_BYTES,
+    _SPONSORBLOCK_CACHE_MAX_ENTRIES,
+    _SPONSORBLOCK_MAX_BYTES,
     _STREAM_CACHE_MAX_ENTRIES,
     _STREAM_CACHE_TTL_SECONDS,
     _get_with_github_redirects,
@@ -54,12 +67,14 @@ from ytm_backend import (
     _parse_sha256_for_asset,
     _validate_gist_id,
     _validate_update_url,
+    active_lyric_line_index,
     apply_staged_windows_update,
     collect_artist_shuffle_tracks,
     compare_versions,
     download_and_apply_windows_update,
     download_and_verify_windows_update,
     extract_youtube_video_id,
+    find_active_sponsor_segment,
     get_effective_update_repo,
     get_github_token,
     has_github_token,
@@ -68,7 +83,11 @@ from ytm_backend import (
     is_valid_video_id,
     loudness_db_to_volume_filter,
     next_repeat_mode,
+    next_sponsorblock_mode,
+    normalize_audio_cache_max_mb,
     normalize_repeat_mode,
+    normalize_sponsorblock_mode,
+    parse_lrc,
     record_update_check,
     sanitize_error_message,
     should_auto_check_update,
@@ -175,7 +194,7 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(snap["playlists"][0]["name"], "Gece")
 
     def test_version_comparison_and_repo_normalization(self) -> None:
-        self.assertEqual(APP_VERSION, "1.4.0")
+        self.assertEqual(APP_VERSION, "1.5.0")
         self.assertEqual(DEFAULT_GITHUB_REPO, "CagatayKoroglu/Amoled-Player-yt-dlp")
         self.assertEqual(compare_versions("1.0.0", "1.0.0"), 0)
         self.assertEqual(compare_versions("v1.0.1", "1.0.0"), 1)
@@ -1848,6 +1867,638 @@ class PackageATests(unittest.TestCase):
         )
         self.assertEqual(cnt_idle, 3)
         self.assertEqual({t.video_id for t in idle_q}, {"vid_000", "vid_001", "vid_002"})
+
+
+class _StreamResp:
+    def __init__(self, status_code: int, body: bytes = b"", headers: dict | None = None) -> None:
+        self.status_code = status_code
+        self._body = body
+        self.headers = dict(headers or {})
+        self.closed = False
+
+    def iter_content(self, chunk_size: int = 16384):
+        for i in range(0, len(self._body), chunk_size):
+            yield self._body[i : i + chunk_size]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeSession:
+    def __init__(self, handler) -> None:
+        self._handler = handler
+        self.calls: list[dict] = []
+
+    def get(self, url, params=None, headers=None, timeout=None, stream=False, allow_redirects=True):
+        self.calls.append(
+            {
+                "url": url,
+                "params": params,
+                "headers": headers,
+                "timeout": timeout,
+                "stream": stream,
+                "allow_redirects": allow_redirects,
+            }
+        )
+        return self._handler(
+            url,
+            params=params,
+            headers=headers,
+            timeout=timeout,
+            stream=stream,
+            allow_redirects=allow_redirects,
+        )
+
+
+class PackageBTests(unittest.TestCase):
+    def test_sponsorblock_k_anonymity_filter_cap_merge_and_no_loop(self) -> None:
+        vid = "dQw4w9WgXcQ"
+        expected_prefix = hashlib.sha256(vid.encode("utf-8")).hexdigest()[:4]
+
+        payload = [
+            {
+                "videoID": "OTHER_VIDEO_ID_1",
+                "segments": [
+                    {"segment": [1.0, 20.0], "category": "sponsor", "UUID": "other-u1"}
+                ],
+            },
+            {
+                "videoID": vid,
+                "segments": [
+                    {"segment": [30.0, 45.0], "category": "sponsor", "UUID": "u-sp1"},
+                    {"segment": [42.0, 50.0], "category": "music_offtopic", "UUID": "u-mo1"},
+                    {"segment": [5.0, 10.0], "category": "music_offtopic", "UUID": "u-intro"},
+                    {"segment": [12.0, 12.0], "category": "sponsor", "UUID": "u-zero"},
+                    {"segment": [20.0, 15.0], "category": "sponsor", "UUID": "u-rev"},
+                    {"segment": [-2.0, 4.0], "category": "sponsor", "UUID": "u-neg"},
+                    {"segment": [True, 4.0], "category": "sponsor", "UUID": "u-bool"},
+                    {"segment": [float("nan"), 4.0], "category": "sponsor", "UUID": "u-nan"},
+                    {"segment": [60.0, 70.0], "category": "preview", "UUID": "u-badcat"},
+                    "malformed-entry",
+                ],
+            },
+        ]
+        # Replace NaN with valid JSON null/string check; test parse_response directly for float("nan")
+        json_safe_payload = [
+            payload[0],
+            {
+                "videoID": vid,
+                "segments": [s for s in payload[1]["segments"] if not (isinstance(s, dict) and s.get("UUID") == "u-nan")],
+            },
+        ]
+
+        def handler(url, params=None, headers=None, timeout=None, stream=False, allow_redirects=True):
+            self.assertFalse(allow_redirects)
+            self.assertEqual(timeout, 4.0)
+            self.assertTrue(url.endswith(f"/{expected_prefix}"))
+            self.assertNotIn(vid, url)
+            self.assertNotIn(vid, json.dumps(params or {}))
+            return _StreamResp(
+                200,
+                json.dumps(json_safe_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+
+        session = _FakeSession(handler)
+        client = SponsorBlockClient(http_session=session, cache_ttl_seconds=3600)
+        segs = client.fetch_segments(vid)
+        self.assertEqual(len(segs), 2)
+        self.assertEqual((segs[0].start, segs[0].end, segs[0].uuid), (5.0, 10.0, "u-intro"))
+        self.assertEqual((segs[1].start, segs[1].end, segs[1].uuid), (30.0, 50.0, "u-sp1"))
+        self.assertEqual(segs[1].category, "music_offtopic")
+
+        # Direct parse_response rejects non-finite NaN/Inf bounds
+        self.assertEqual(
+            SponsorBlockClient.parse_response(
+                [
+                    {
+                        "videoID": vid,
+                        "segments": [
+                            {"segment": [float("nan"), 10.0], "category": "sponsor", "UUID": "n1"},
+                            {"segment": [1.0, float("inf")], "category": "sponsor", "UUID": "n2"},
+                        ],
+                    }
+                ],
+                vid,
+            ),
+            [],
+        )
+
+        # Cached second call hits zero HTTP
+        segs2 = client.fetch_segments(vid)
+        self.assertEqual(segs2, segs)
+        self.assertEqual(len(session.calls), 1)
+
+        # No-loop active segment helper
+        active = find_active_sponsor_segment(segs, 35.0, set())
+        self.assertIsNotNone(active)
+        self.assertEqual(active.uuid, "u-sp1")
+        self.assertIsNone(find_active_sponsor_segment(segs, 35.0, {"u-sp1"}))
+        self.assertIsNone(find_active_sponsor_segment(segs, 50.0, set()))
+
+        # 64 KB cap (both streaming without Content-Length and declared Content-Length)
+        oversized = b"[" + (b" " * (_SPONSORBLOCK_MAX_BYTES + 100)) + b"]"
+        over_client = SponsorBlockClient(
+            http_session=_FakeSession(lambda *a, **kw: _StreamResp(200, oversized))
+        )
+        self.assertEqual(over_client.fetch_segments("capVid_001"), [])
+
+        cl_over_client = SponsorBlockClient(
+            http_session=_FakeSession(
+                lambda *a, **kw: _StreamResp(
+                    200, b"[]", headers={"Content-Length": str(_SPONSORBLOCK_MAX_BYTES + 1)}
+                )
+            )
+        )
+        self.assertEqual(cl_over_client.fetch_segments("capVid_002"), [])
+
+        # Fail-open on exception and 404 cached
+        err_client = SponsorBlockClient(
+            http_session=_FakeSession(lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+        )
+        self.assertEqual(err_client.fetch_segments("errVid_001"), [])
+
+        nf_sess = _FakeSession(lambda *a, **kw: _StreamResp(404, b""))
+        nf_client = SponsorBlockClient(http_session=nf_sess)
+        self.assertEqual(nf_client.fetch_segments("nfVid_0001"), [])
+        self.assertEqual(nf_client.fetch_segments("nfVid_0001"), [])
+        self.assertEqual(len(nf_sess.calls), 1)
+
+        # LRU cache bounded at 50 entries
+        lru_client = SponsorBlockClient(
+            http_session=_FakeSession(lambda *a, **kw: _StreamResp(404, b""))
+        )
+        for i in range(_SPONSORBLOCK_CACHE_MAX_ENTRIES + 10):
+            lru_client.fetch_segments(f"sbvid_{i:04d}")
+        self.assertEqual(len(lru_client._cache), _SPONSORBLOCK_CACHE_MAX_ENTRIES)
+        self.assertNotIn("sbvid_0000", lru_client._cache)
+
+        # Mode cycling & pref helpers
+        self.assertEqual(normalize_sponsorblock_mode(None), "prompt")
+        self.assertEqual(normalize_sponsorblock_mode("invalid"), "prompt")
+        self.assertEqual(next_sponsorblock_mode("prompt"), "auto")
+        self.assertEqual(next_sponsorblock_mode("auto"), "off")
+        self.assertEqual(next_sponsorblock_mode("off"), "prompt")
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(db_path=Path(tmp) / "sb.db")
+            store.set_pref(PREF_SPONSORBLOCK_MODE, "auto")
+            self.assertEqual(normalize_sponsorblock_mode(store.get_pref(PREF_SPONSORBLOCK_MODE)), "auto")
+
+    def test_audio_cache_confinement_atomic_lru_caps_and_redirects(self) -> None:
+        good_url = "https://rr1---sn.googlevideo.com/videoplayback?c=VISIONOS"
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "audio_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+
+            # Orphan .part cleanup on init
+            orphan = cache_dir / "staleVid1.webm.part"
+            orphan.write_bytes(b"partial")
+
+            def ok_handler(url, headers=None, **kw):
+                self.assertFalse(kw.get("allow_redirects", True))
+                return _StreamResp(200, b"A" * 1024, headers={"Content-Type": "audio/webm"})
+
+            mgr = AudioCacheManager(
+                cache_dir,
+                max_bytes=2500,
+                max_file_bytes=2000,
+                http_session=_FakeSession(ok_handler),
+            )
+            self.assertFalse(orphan.exists())
+
+            # Invalid video IDs rejected
+            for bad_id in ("../evil", "a/b", "ab", "bad id", "vid\r\n", "-leading"):
+                with self.assertRaises(ValueError):
+                    mgr.download_track(bad_id, good_url)
+
+            # Successful atomic download & alternate extension cleanup
+            old_m4a = cache_dir / "track_001.m4a"
+            old_m4a.write_bytes(b"OLD")
+            p1 = mgr.download_track("track_001", good_url)
+            self.assertEqual(p1.suffix, ".webm")
+            self.assertTrue(p1.is_file())
+            self.assertFalse(old_m4a.exists())
+            self.assertEqual(list(cache_dir.glob("*.part")), [])
+
+            # LRU eviction by mtime: track_001 touched newer than track_002 -> track_002 evicted first
+            p2 = mgr.download_track("track_002", good_url)
+            os.utime(p1, (1000, 1000))
+            os.utime(p2, (500, 500))
+            # Touch track_002 via get_cached_path so track_001 becomes oldest
+            self.assertIsNotNone(mgr.get_cached_path("track_002", touch=True))
+            os.utime(p1, (100, 100))
+            p3 = mgr.download_track("track_003", good_url)
+            self.assertTrue(p3.is_file())
+            self.assertTrue(p2.is_file())
+            self.assertFalse(p1.exists())
+            self.assertLessEqual(mgr.get_total_bytes(), 2500)
+
+            # Failed download cleans .part
+            def fail_mid_stream(url, **kw):
+                r = _StreamResp(200, b"X" * 3000, headers={"Content-Type": "audio/webm"})
+                return r
+
+            fail_mgr = AudioCacheManager(
+                cache_dir,
+                max_bytes=5000,
+                max_file_bytes=2000,
+                http_session=_FakeSession(fail_mid_stream),
+            )
+            with self.assertRaises(ValueError):
+                fail_mgr.download_track("bigTrack1", good_url)
+            self.assertEqual(list(cache_dir.glob("*.part")), [])
+            self.assertFalse(fail_mgr.has_cached("bigTrack1"))
+
+            # 60 MiB single-file cap rejected via declared Content-Length
+            cl_mgr = AudioCacheManager(
+                cache_dir,
+                max_mb=500,
+                http_session=_FakeSession(
+                    lambda *a, **kw: _StreamResp(
+                        200,
+                        b"",
+                        headers={
+                            "Content-Type": "audio/mp4",
+                            "Content-Length": str(_AUDIO_CACHE_MAX_FILE_BYTES + 1),
+                        },
+                    )
+                ),
+            )
+            with self.assertRaises(ValueError):
+                cl_mgr.download_track("hugeTrack", good_url)
+
+            # max_mb=0 refuses download and evict_to_limit removes existing
+            zero_mgr = AudioCacheManager(cache_dir, max_mb=0, http_session=_FakeSession(ok_handler))
+            with self.assertRaises(ValueError):
+                zero_mgr.download_track("zeroTrack", good_url)
+            zero_mgr.evict_to_limit()
+            self.assertEqual(zero_mgr.get_file_count(), 0)
+
+            # HTTPS/allowlist/redirect enforcement
+            for bad_url in (
+                "http://rr1---sn.googlevideo.com/videoplayback",
+                "https://evil.example.com/audio.webm",
+                "https://user:pass@rr1---sn.googlevideo.com/audio.webm",
+            ):
+                with self.assertRaises(ValueError):
+                    mgr.download_track("redirVid1", bad_url)
+
+            # Redirect to disallowed host rejected
+            bad_redir_mgr = AudioCacheManager(
+                cache_dir,
+                max_mb=500,
+                http_session=_FakeSession(
+                    lambda url, **kw: _StreamResp(
+                        302, headers={"Location": "https://evil.example.com/drop.webm"}
+                    )
+                ),
+            )
+            with self.assertRaises(ValueError):
+                bad_redir_mgr.download_track("redirVid2", good_url)
+
+            # Redirect to http:// rejected
+            http_redir_mgr = AudioCacheManager(
+                cache_dir,
+                max_mb=500,
+                http_session=_FakeSession(
+                    lambda url, **kw: _StreamResp(
+                        302, headers={"Location": "http://rr2---sn.googlevideo.com/drop.webm"}
+                    )
+                ),
+            )
+            with self.assertRaises(ValueError):
+                http_redir_mgr.download_track("redirVid3", good_url)
+
+            # Allowed redirect succeeds
+            hops = {"n": 0}
+
+            def good_redir(url, **kw):
+                hops["n"] += 1
+                if hops["n"] == 1:
+                    return _StreamResp(
+                        302,
+                        headers={"Location": "https://rr2---sn.googlevideo.com/videoplayback?c=VISIONOS"},
+                    )
+                return _StreamResp(200, b"M" * 512, headers={"Content-Type": "audio/mp4"})
+
+            ok_redir_mgr = AudioCacheManager(cache_dir, max_mb=500, http_session=_FakeSession(good_redir))
+            pm = ok_redir_mgr.download_track("redirVid4", good_url)
+            self.assertEqual(pm.suffix, ".m4a")
+            self.assertTrue(pm.is_file())
+
+            # Content-Type HTML rejected
+            html_mgr = AudioCacheManager(
+                cache_dir,
+                max_mb=500,
+                http_session=_FakeSession(
+                    lambda *a, **kw: _StreamResp(200, b"<html>", headers={"Content-Type": "text/html"})
+                ),
+            )
+            with self.assertRaises(ValueError):
+                html_mgr.download_track("htmlVid01", good_url)
+
+            # Audio cache limit pref normalization
+            self.assertEqual(normalize_audio_cache_max_mb(None), 500)
+            self.assertEqual(normalize_audio_cache_max_mb("999"), 500)
+            self.assertEqual(normalize_audio_cache_max_mb("0"), 0)
+            self.assertEqual(normalize_audio_cache_max_mb("200"), 200)
+            self.assertEqual(normalize_audio_cache_max_mb("1024"), 1024)
+
+    def test_audio_player_play_local_file_confinement_and_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "audio_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            outside = Path(tmp) / "outside.webm"
+            outside.write_bytes(b"OUT")
+            good_file = cache_dir / "valid_vid1.webm"
+            good_file.write_bytes(b"AUDIO")
+            wrong_ext = cache_dir / "valid_vid1.mp3"
+            wrong_ext.write_bytes(b"MP3")
+            dash_file = cache_dir / "-evil.webm"
+            dash_file.write_bytes(b"DASH")
+
+            import threading as _threading
+
+            player = AudioPlayerProcess(cache_dir=cache_dir)
+            procs: list[mock.Mock] = []
+
+            def _make_proc(*args, **kwargs):
+                done = _threading.Event()
+                p = mock.Mock()
+                p.poll.side_effect = lambda d=done: 0 if d.is_set() else None
+                p.wait.side_effect = lambda timeout=None, d=done: 0 if d.wait(timeout=timeout) else 0
+                p.terminate.side_effect = done.set
+                p.kill.side_effect = done.set
+                procs.append(p)
+                return p
+
+            with mock.patch("ytm_backend.find_ffplay", return_value="ffplay.exe"), \
+                 mock.patch("ytm_backend.subprocess.Popen", side_effect=_make_proc) as m_popen:
+                player.play_local_file(good_file, volume_filter="volume=-3.50dB")
+                cmd = m_popen.call_args.args[0]
+                pw_idx = cmd.index("-protocol_whitelist")
+                self.assertEqual(cmd[pw_idx + 1], "file")
+                self.assertIn("-vn", cmd)
+                self.assertIn("-sn", cmd)
+                self.assertIn("-dn", cmd)
+                self.assertEqual(cmd[cmd.index("-threads") + 1], "1")
+                self.assertEqual(cmd[cmd.index("-af") + 1], "volume=-3.50dB")
+                self.assertNotIn("http", cmd)
+                self.assertNotIn("https", cmd)
+
+                # seek() keeps offline -protocol_whitelist file & volume filter
+                player.seek(12.0)
+                cmd_seek = m_popen.call_args.args[0]
+                self.assertEqual(cmd_seek[cmd_seek.index("-protocol_whitelist") + 1], "file")
+                self.assertEqual(cmd_seek[cmd_seek.index("-ss") + 1], "12.0")
+                self.assertEqual(cmd_seek[cmd_seek.index("-af") + 1], "volume=-3.50dB")
+
+                # set_volume_filter() keeps offline mode
+                player.set_volume_filter("volume=-6.00dB")
+                cmd_af = m_popen.call_args.args[0]
+                self.assertEqual(cmd_af[cmd_af.index("-protocol_whitelist") + 1], "file")
+                self.assertEqual(cmd_af[cmd_af.index("-af") + 1], "volume=-6.00dB")
+
+                # toggle_pause() pauses and resumes in offline mode
+                self.assertFalse(player.toggle_pause())
+                self.assertTrue(player.is_paused)
+                self.assertTrue(player.toggle_pause())
+                cmd_resume = m_popen.call_args.args[0]
+                self.assertEqual(cmd_resume[cmd_resume.index("-protocol_whitelist") + 1], "file")
+                self.assertEqual(cmd_resume[cmd_resume.index("-af") + 1], "volume=-6.00dB")
+                player.stop()
+
+            # Rejections
+            for bad_path in (
+                outside,
+                cache_dir / ".." / "outside.webm",
+                cache_dir / "missing_vid.webm",
+                wrong_ext,
+                dash_file,
+                "-i evil.webm",
+                str(cache_dir / "bad\r\n.webm"),
+            ):
+                with self.assertRaises(ValueError, msg=repr(bad_path)):
+                    player.play_local_file(bad_path)
+
+            # Reject symlink (mocked so test runs reliably even without Windows symlink privileges)
+            with mock.patch.object(Path, "is_symlink", return_value=True):
+                with self.assertRaises(ValueError):
+                    player.play_local_file(good_file)
+
+    def test_lyrics_lrc_parsing_and_binary_search(self) -> None:
+        raw_lrc = "\n".join(
+            [
+                "[ar:Mor ve Ötesi]",
+                "[ti:Bir Derdim Var]",
+                "[offset:250]",
+                "[00:01.5]Bir",
+                "[00:02.34]İki",
+                "[00:03.456]Üç",
+                "[00:04:50]Dört",
+                "[00:05]Beş",
+                "[00:10.00][00:20.00]Nakarat",
+                "[00:12.00]",
+                "[99:99]Bad",
+                "[00:65.00]Bad seconds",
+                "Untagged garbage",
+            ]
+        )
+        lines = parse_lrc(raw_lrc)
+        self.assertEqual(
+            [(round(l.time_seconds, 3), l.text) for l in lines],
+            [
+                (1.5, "Bir"),
+                (2.34, "İki"),
+                (3.456, "Üç"),
+                (4.5, "Dört"),
+                (5.0, "Beş"),
+                (10.0, "Nakarat"),
+                (20.0, "Nakarat"),
+            ],
+        )
+        self.assertEqual(parse_lrc(None), [])
+        self.assertEqual(parse_lrc(""), [])
+
+        self.assertEqual(active_lyric_line_index([], 5.0), -1)
+        self.assertEqual(active_lyric_line_index(lines, -1.0), -1)
+        self.assertEqual(active_lyric_line_index(lines, float("nan")), -1)
+        self.assertEqual(active_lyric_line_index(lines, 0.5), -1)
+        self.assertEqual(active_lyric_line_index(lines, 1.5), 0)
+        self.assertEqual(active_lyric_line_index(lines, 2.9), 1)
+        self.assertEqual(active_lyric_line_index(lines, 10.0), 5)
+        self.assertEqual(active_lyric_line_index(lines, 99.0), 6)
+
+    def test_lyrics_client_get_search_fallback_cap_and_cache(self) -> None:
+        # 1. /api/get success & cached
+        get_sess = _FakeSession(
+            lambda url, **kw: _StreamResp(
+                200,
+                json.dumps(
+                    {
+                        "syncedLyrics": "[00:01.00]Merhaba\n[00:05.00]Dünya",
+                        "plainLyrics": "Merhaba\nDünya",
+                        "instrumental": False,
+                    }
+                ).encode("utf-8"),
+            )
+        )
+        client = LyricsClient(http_session=get_sess)
+        r1 = client.fetch_lyrics("Şarkı", "Sanatçı", duration_seconds=200)
+        r2 = client.fetch_lyrics("Şarkı", "Sanatçı", duration_seconds=200)
+        self.assertTrue(r1.has_synced)
+        self.assertEqual(len(r1.synced_lines), 2)
+        self.assertEqual(r1, r2)
+        self.assertEqual(len(get_sess.calls), 1)
+
+        # 2. /api/get 404 -> /api/search fallback within ±4s (prefers synced)
+        def fallback_handler(url, **kw):
+            if "/api/get" in url:
+                return _StreamResp(404, b"")
+            return _StreamResp(
+                200,
+                json.dumps(
+                    [
+                        {"duration": 220, "syncedLyrics": "[00:01.00]Wrong dur"},
+                        {"duration": 202, "plainLyrics": "Plain match"},
+                        {"duration": 203, "syncedLyrics": "[00:02.00]Synced match"},
+                    ]
+                ).encode("utf-8"),
+            )
+
+        fb_client = LyricsClient(http_session=_FakeSession(fallback_handler))
+        fb = fb_client.fetch_lyrics("Test", "Artist", duration_seconds=200)
+        self.assertTrue(fb.has_synced)
+        self.assertEqual(fb.synced_lines[0].text, "Synced match")
+
+        # 3. 512 KB cap returns empty LyricsResult safely
+        huge_body = b'{"plainLyrics":"' + (b"a" * (_LYRICS_MAX_BYTES + 128)) + b'"}'
+        cap_client = LyricsClient(
+            http_session=_FakeSession(lambda *a, **kw: _StreamResp(200, huge_body))
+        )
+        cap_res = cap_client.fetch_lyrics("Big", "Artist", duration_seconds=180)
+        self.assertFalse(cap_res.has_any)
+
+        # 4. LRU cache bounded at 30 entries
+        lru_client = LyricsClient(
+            http_session=_FakeSession(lambda *a, **kw: _StreamResp(404, b""))
+        )
+        for i in range(_LYRICS_CACHE_MAX_ENTRIES + 8):
+            lru_client.fetch_lyrics(f"Track {i}", "Artist", duration_seconds=100)
+        self.assertEqual(len(lru_client._cache), _LYRICS_CACHE_MAX_ENTRIES)
+        self.assertNotIn(("track 0", "artist", 100), lru_client._cache)
+
+    def test_gui_offscreen_package_b_smoke(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtWidgets import QApplication
+        import ytm_gui
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(db_path=Path(tmp) / "gui_test.db")
+            cache = AudioCacheManager(Path(tmp) / "audio_cache", max_mb=500)
+            sb = SponsorBlockClient(http_session=_FakeSession(lambda *a, **kw: _StreamResp(404, b"")))
+            lyrics = LyricsClient(
+                http_session=_FakeSession(
+                    lambda *a, **kw: _StreamResp(
+                        200,
+                        json.dumps({"syncedLyrics": "[00:01.00]Satır 1\n[00:10.00]Satır 2"}).encode("utf-8"),
+                    )
+                )
+            )
+            win = ytm_gui.YtmDesktopApp(
+                store=store,
+                audio_cache=cache,
+                sponsorblock=sb,
+                lyrics_client=lyrics,
+                auto_load=False,
+            )
+            try:
+                track = Track("guiVid0001", "Test Şarkı", "Test Sanatçı", 180)
+                win.queue = [track]
+                win.current_index = 0
+
+                # SponsorBlock mode toggle & persistence
+                self.assertEqual(win.btn_sb.text(), "SB: SOR")
+                win._cycle_sponsorblock_mode()
+                self.assertEqual(win.btn_sb.text(), "SB: OTO")
+                self.assertEqual(store.get_pref(PREF_SPONSORBLOCK_MODE), "auto")
+                win._cycle_sponsorblock_mode()
+                self.assertEqual(win.btn_sb.text(), "SB: KAPALI")
+                win._cycle_sponsorblock_mode()
+                self.assertEqual(win.btn_sb.text(), "SB: SOR")
+
+                # Prompt mode Atla bar & zero loop
+                win._sb_video_id = track.video_id
+                win._sb_segments = [SponsorSegment(10.0, 25.0, "sponsor", "seg-1")]
+                win._sb_handled_uuids.clear()
+                with mock.patch.object(win.player, "seek") as m_seek:
+                    win._check_sponsorblock(12.0)
+                    self.assertFalse(win.sb_bar.isHidden())
+                    self.assertEqual(win.btn_sb_skip.text(), "Atla")
+                    self.assertEqual(win.lbl_sb_bar.textFormat(), Qt.PlainText)
+                    win._skip_active_sponsor_segment()
+                    m_seek.assert_called_once_with(25.0)
+                    self.assertTrue(win.sb_bar.isHidden())
+                    # Re-checking inside same segment does NOT loop or re-show
+                    win._check_sponsorblock(15.0)
+                    self.assertTrue(win.sb_bar.isHidden())
+                    self.assertEqual(m_seek.call_count, 1)
+
+                # Auto mode seeks ONCE per UUID
+                win._cycle_sponsorblock_mode()  # -> auto
+                win._sb_segments = [SponsorSegment(30.0, 45.0, "music_offtopic", "seg-2")]
+                with mock.patch.object(win.player, "seek") as m_seek:
+                    win._check_sponsorblock(32.0)
+                    win._check_sponsorblock(33.0)
+                    m_seek.assert_called_once_with(45.0)
+
+                # AudioCache button & Önbellekte indicator + clear
+                win._update_cache_button()
+                self.assertEqual(win.btn_dock_cache.text(), "↓")
+                self.assertTrue(win.lbl_cache_status.isHidden())
+                (cache.cache_dir / f"{track.video_id}.webm").write_bytes(b"CACHED")
+                win._update_cache_button()
+                self.assertEqual(win.btn_dock_cache.text(), "✓")
+                self.assertEqual(win.lbl_cache_status.text(), "Önbellekte")
+                self.assertFalse(win.lbl_cache_status.isHidden())
+                cache.clear()
+                win._update_cache_button()
+                self.assertEqual(win.btn_dock_cache.text(), "↓")
+                self.assertTrue(win.lbl_cache_status.isHidden())
+
+                # Lyrics dialog: synced highlighting, plain fallback, empty state, Qt.PlainText
+                dlg = ytm_gui._LyricsDialog(
+                    parent=win,
+                    track=None,
+                    lyrics_client=lyrics,
+                    get_position_s=lambda: 12.0,
+                    on_seek_s=lambda s: None,
+                )
+                try:
+                    self.assertEqual(dlg.lbl_title.textFormat(), Qt.PlainText)
+                    self.assertEqual(dlg.lbl_status.textFormat(), Qt.PlainText)
+                    dlg._on_loaded(
+                        LyricsResult(
+                            synced_lines=(LyricLine(1.0, "Satır 1"), LyricLine(10.0, "Satır 2"))
+                        )
+                    )
+                    self.assertEqual(dlg.synced_list.count(), 2)
+                    dlg.update_position(12.0)
+                    self.assertTrue(dlg.synced_list.item(1).font().bold())
+                    self.assertEqual(
+                        dlg.synced_list.item(1).foreground().color().name().lower(), "#00ff66"
+                    )
+                    dlg._on_loaded(LyricsResult(plain_lyrics="Düz söz"))
+                    self.assertEqual(dlg.plain_view.toPlainText(), "Düz söz")
+                    dlg._on_loaded(LyricsResult())
+                    self.assertEqual(dlg.lbl_status.text(), "Bu şarkı için söz bulunamadı.")
+                finally:
+                    dlg.close()
+                app.processEvents()
+            finally:
+                win.close()
 
 
 if __name__ == "__main__":

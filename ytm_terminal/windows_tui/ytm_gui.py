@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from PyQt5.QtCore import QEvent, QObject, QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QPainter
+from PyQt5.QtGui import QBrush, QColor, QFont, QPainter
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -39,18 +39,28 @@ from PyQt5.QtWidgets import (
 
 from ytm_backend import (
     APP_VERSION,
+    AUDIO_CACHE_LIMIT_OPTIONS_MB,
     DEFAULT_GITHUB_REPO,
     DISCOVER_GENRES,
+    PREF_AUDIO_CACHE_MAX_MB,
     PREF_AUTO_UPDATE_DOWNLOAD,
     PREF_AUTO_UPDATE_ENABLED,
     PREF_GITHUB_UPDATE_REPO,
     PREF_LOUDNESS_NORMALIZATION_ENABLED,
     PREF_REPEAT_MODE,
+    PREF_SPONSORBLOCK_MODE,
+    AudioCacheManager,
     AudioPlayerProcess,
     LanSyncServer,
     LocalStore,
+    LyricLine,
+    LyricsClient,
+    LyricsResult,
+    SponsorBlockClient,
+    SponsorSegment,
     Track,
     YtmBackend,
+    active_lyric_line_index,
     apply_staged_windows_update,
     check_latest_github_release,
     collect_artist_shuffle_tracks,
@@ -59,6 +69,7 @@ from ytm_backend import (
     download_and_apply_windows_update,
     download_and_verify_windows_update,
     extract_youtube_video_id,
+    find_active_sponsor_segment,
     get_effective_update_repo,
     get_github_token,
     get_google_sync_status,
@@ -66,14 +77,19 @@ from ytm_backend import (
     has_github_token,
     loudness_db_to_volume_filter,
     next_repeat_mode,
+    next_sponsorblock_mode,
+    normalize_audio_cache_max_mb,
     normalize_repeat_mode,
+    normalize_sponsorblock_mode,
     record_update_check,
     sanitize_error_message,
     should_auto_check_update,
     shuffle_tracks,
     shuffle_upcoming_queue,
+    sponsor_category_label,
     sync_with_github_gist,
     sync_with_google,
+    user_agent_for_stream_url,
 )
 
 _MAX_LOCAL_IMPORT_BYTES = 5 * 1024 * 1024
@@ -461,6 +477,222 @@ class _GoogleSyncDialogSignals(QObject):
     error = pyqtSignal(str)
 
 
+class _LyricsDialog(QDialog):
+    """Pure AMOLED monospace synced lyrics dialog fetched on demand from LRCLIB."""
+
+    loaded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        parent: QWidget,
+        track: Track | None,
+        lyrics_client: LyricsClient,
+        get_position_s,
+        on_seek_s,
+    ) -> None:
+        super().__init__(parent)
+        self._track = track
+        self._client = lyrics_client
+        self._get_position_s = get_position_s
+        self._on_seek_s = on_seek_s
+        self._synced_lines: list[LyricLine] = []
+        self._active_index: int = -1
+        self._active_font = QFont("Consolas", 11)
+        self._active_font.setBold(True)
+        self._normal_font = QFont("Consolas", 10)
+        self._active_fg = QBrush(QColor("#00FF66"))
+        self._active_bg = QBrush(QColor("#05120A"))
+        self._normal_fg = QBrush(QColor("#78828A"))
+        self._normal_bg = QBrush(QColor("#000000"))
+
+        self.setWindowTitle("Sözler")
+        self.resize(460, 560)
+        self.setStyleSheet(
+            "QDialog { background-color: #000000; color: #ECEFF1; }"
+        )
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        self.lbl_title = QLabel(track.title if track else "Sözler")
+        self.lbl_title.setTextFormat(Qt.PlainText)
+        self.lbl_title.setWordWrap(True)
+        self.lbl_title.setStyleSheet(
+            "color: #00FF66; font-family: Consolas; font-size: 13.5px; font-weight: bold;"
+        )
+        lay.addWidget(self.lbl_title)
+
+        self.lbl_artist = QLabel(track.artist if track else "")
+        self.lbl_artist.setTextFormat(Qt.PlainText)
+        self.lbl_artist.setStyleSheet(
+            "color: #78828A; font-family: Consolas; font-size: 11px;"
+        )
+        if not track:
+            self.lbl_artist.hide()
+        lay.addWidget(self.lbl_artist)
+
+        self.lbl_status = QLabel("Çalan bir şarkı yok." if not track else "Sözler yükleniyor...")
+        self.lbl_status.setTextFormat(Qt.PlainText)
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setAlignment(Qt.AlignCenter)
+        self.lbl_status.setStyleSheet(
+            "color: #78828A; font-family: Consolas; font-size: 11.5px; padding: 12px;"
+        )
+        lay.addWidget(self.lbl_status)
+
+        self.synced_list = QListWidget()
+        self.synced_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.synced_list.setWordWrap(True)
+        self.synced_list.setStyleSheet(
+            "QListWidget { background-color: #000000; border: 1px solid #1E2428; "
+            "border-radius: 8px; padding: 6px; font-family: Consolas; }"
+            "QListWidget::item { background-color: #000000; border: none; "
+            "padding: 5px 8px; margin: 1px 0px; border-radius: 4px; }"
+            "QListWidget::item:selected { background-color: #05120A; color: #00FF66; }"
+        )
+        self.synced_list.itemClicked.connect(self._on_item_clicked)
+        self.synced_list.hide()
+        lay.addWidget(self.synced_list, 1)
+
+        self.plain_view = QPlainTextEdit()
+        self.plain_view.setReadOnly(True)
+        self.plain_view.setStyleSheet(
+            "QPlainTextEdit { background-color: #000000; color: #ECEFF1; "
+            "border: 1px solid #1E2428; border-radius: 8px; padding: 10px; "
+            "font-family: Consolas; font-size: 11.5px; }"
+        )
+        self.plain_view.hide()
+        lay.addWidget(self.plain_view, 1)
+
+        btn_row = QHBoxLayout()
+        self.lbl_mode = QLabel("")
+        self.lbl_mode.setTextFormat(Qt.PlainText)
+        self.lbl_mode.setStyleSheet(
+            "color: #54606A; font-family: Consolas; font-size: 10px;"
+        )
+        btn_row.addWidget(self.lbl_mode)
+        btn_row.addStretch()
+        self.btn_close = QPushButton("Kapat")
+        self.btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(self.btn_close)
+        lay.addLayout(btn_row)
+
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(300)
+        self._sync_timer.timeout.connect(self._tick)
+
+        self.loaded.connect(self._on_loaded)
+        self.failed.connect(self._on_failed)
+
+        if track is not None:
+            self._start_fetch(track)
+
+    def _start_fetch(self, track: Track) -> None:
+        def worker() -> None:
+            try:
+                res = self._client.fetch_lyrics(
+                    track.title,
+                    track.artist,
+                    duration_seconds=track.duration_seconds,
+                )
+                self.loaded.emit(res)
+            except Exception as exc:
+                self.failed.emit(sanitize_error_message(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_loaded(self, res: LyricsResult) -> None:
+        if not isinstance(res, LyricsResult):
+            self.lbl_status.setText("Bu şarkı için söz bulunamadı.")
+            self.lbl_status.show()
+            return
+        if res.has_synced:
+            self._synced_lines = list(res.synced_lines)
+            self._active_index = -1
+            self.synced_list.clear()
+            for line in self._synced_lines:
+                item = QListWidgetItem(line.text)
+                item.setData(Qt.UserRole, line.time_seconds)
+                item.setFont(self._normal_font)
+                item.setForeground(self._normal_fg)
+                item.setBackground(self._normal_bg)
+                self.synced_list.addItem(item)
+            self.lbl_status.hide()
+            self.plain_view.hide()
+            self.synced_list.show()
+            self.lbl_mode.setText("LRCLIB • Senkronize")
+            self._tick()
+            self._sync_timer.start()
+        elif res.plain_lyrics:
+            self.lbl_status.hide()
+            self.synced_list.hide()
+            self.plain_view.setPlainText(res.plain_lyrics)
+            self.plain_view.show()
+            self.lbl_mode.setText("LRCLIB • Düz metin")
+        elif res.instrumental:
+            self.synced_list.hide()
+            self.plain_view.hide()
+            self.lbl_status.setText("Bu parça enstrümantal.")
+            self.lbl_status.show()
+            self.lbl_mode.setText("LRCLIB")
+        else:
+            self.synced_list.hide()
+            self.plain_view.hide()
+            self.lbl_status.setText("Bu şarkı için söz bulunamadı.")
+            self.lbl_status.show()
+            self.lbl_mode.setText("LRCLIB")
+
+    def _on_failed(self, err: str) -> None:
+        self.synced_list.hide()
+        self.plain_view.hide()
+        self.lbl_status.setText(f"Sözler alınamadı: {sanitize_error_message(err)}")
+        self.lbl_status.show()
+
+    def _on_item_clicked(self, item: QListWidgetItem) -> None:
+        ts = item.data(Qt.UserRole)
+        if isinstance(ts, (int, float)) and math.isfinite(ts):
+            self._on_seek_s(float(ts))
+            self.update_position(float(ts))
+
+    def _tick(self) -> None:
+        if not self._synced_lines:
+            return
+        self.update_position(float(self._get_position_s()))
+
+    def update_position(self, position_s: float) -> None:
+        if not self._synced_lines:
+            return
+        idx = active_lyric_line_index(self._synced_lines, position_s)
+        if idx == self._active_index:
+            return
+        if 0 <= self._active_index < self.synced_list.count():
+            old_item = self.synced_list.item(self._active_index)
+            if old_item is not None:
+                old_item.setFont(self._normal_font)
+                old_item.setForeground(self._normal_fg)
+                old_item.setBackground(self._normal_bg)
+        self._active_index = idx
+        if 0 <= idx < self.synced_list.count():
+            new_item = self.synced_list.item(idx)
+            if new_item is not None:
+                new_item.setFont(self._active_font)
+                new_item.setForeground(self._active_fg)
+                new_item.setBackground(self._active_bg)
+                self.synced_list.scrollToItem(
+                    new_item, self.synced_list.PositionAtCenter
+                )
+
+    def done(self, result: int) -> None:
+        self._sync_timer.stop()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._sync_timer.stop()
+        super().closeEvent(event)
+
+
 class YtmDesktopApp(QMainWindow):
     recs_loaded = pyqtSignal(list)
     discover_loaded = pyqtSignal(dict)
@@ -479,16 +711,44 @@ class YtmDesktopApp(QMainWindow):
     auto_update_progress = pyqtSignal(int, str)
     auto_update_ready = pyqtSignal(str, object, object, str)
     auto_update_error = pyqtSignal(str)
+    sb_segments_loaded = pyqtSignal(str, list)
+    cache_download_done = pyqtSignal(str, bool, str)
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        store: LocalStore | None = None,
+        audio_cache: AudioCacheManager | None = None,
+        sponsorblock: SponsorBlockClient | None = None,
+        lyrics_client: LyricsClient | None = None,
+        auto_load: bool = True,
+    ) -> None:
         super().__init__()
         self.setWindowTitle(f"YTM://PLAY — v{APP_VERSION}")
-        self.resize(540, 740)
+        self.resize(540, 760)
 
         self.backend = YtmBackend()
-        self.store = LocalStore()
+        self.store = store if store is not None else LocalStore()
+        cache_limit_mb = normalize_audio_cache_max_mb(
+            self.store.get_pref(PREF_AUDIO_CACHE_MAX_MB)
+        )
+        self.audio_cache = (
+            audio_cache
+            if audio_cache is not None
+            else AudioCacheManager(
+                cache_dir=self.store.db_path.parent / "audio_cache",
+                max_mb=cache_limit_mb,
+            )
+        )
+        self.sponsorblock = (
+            sponsorblock if sponsorblock is not None else SponsorBlockClient()
+        )
+        self.lyrics_client = (
+            lyrics_client if lyrics_client is not None else LyricsClient()
+        )
         self.player = AudioPlayerProcess(
-            on_complete=lambda: self.track_finished.emit()
+            on_complete=lambda: self.track_finished.emit(),
+            cache_dir=self.audio_cache.cache_dir,
         )
 
         self.recommendations: list[Track] = []
@@ -509,6 +769,17 @@ class YtmDesktopApp(QMainWindow):
         self.repeat_mode: str = normalize_repeat_mode(
             self.store.get_pref(PREF_REPEAT_MODE)
         )
+        self.sponsorblock_mode: str = normalize_sponsorblock_mode(
+            self.store.get_pref(PREF_SPONSORBLOCK_MODE)
+        )
+        self._sb_video_id: str | None = None
+        self._sb_segments: list[SponsorSegment] = []
+        self._sb_handled_uuids: set[str] = set()
+        self._sb_active_segment: SponsorSegment | None = None
+        self._sb_notice_gen: int = 0
+        self._sb_showing_notice: bool = False
+        self._playing_from_cache: bool = False
+        self._cache_downloading_ids: set[str] = set()
         self._sleep_deadline_mono: float | None = None
         self._sleep_end_of_track: bool = False
         self._sleep_last_label: str = ""
@@ -555,10 +826,13 @@ class YtmDesktopApp(QMainWindow):
         self._update_loudness_button()
         self._update_repeat_button()
         self._update_sleep_button()
+        self._update_sb_button()
+        self._update_cache_button()
 
-        self._load_discover_feed("Tümü")
-        self._check_local_backup_restore()
-        QTimer.singleShot(1500, self._maybe_auto_check_update)
+        if auto_load:
+            self._load_discover_feed("Tümü")
+            self._check_local_backup_restore()
+            QTimer.singleShot(1500, self._maybe_auto_check_update)
 
     @property
     def current_track(self) -> Track | None:
@@ -583,7 +857,7 @@ class YtmDesktopApp(QMainWindow):
         top.addWidget(brand)
         top.addStretch()
 
-        top_btn_style = "padding: 4px 7px; font-size: 10.5px;"
+        top_btn_style = "padding: 3px 6px; font-size: 10px;"
         self.btn_quality = QPushButton("YÜKSEK SES")
         self.btn_quality.setStyleSheet(top_btn_style)
         self.btn_quality.clicked.connect(self._toggle_quality)
@@ -595,6 +869,10 @@ class YtmDesktopApp(QMainWindow):
         self.btn_radio.setStyleSheet(top_btn_style)
         self.btn_radio.setProperty("active", "true")
         self.btn_radio.clicked.connect(self._toggle_radio)
+        self.btn_sb = QPushButton("SB: SOR")
+        self.btn_sb.setStyleSheet(top_btn_style)
+        self.btn_sb.setToolTip("SponsorBlock: Sor / Otomatik Atla / Kapalı")
+        self.btn_sb.clicked.connect(self._cycle_sponsorblock_mode)
         self.btn_sync = QPushButton("SYNC")
         self.btn_sync.setStyleSheet(top_btn_style)
         self.btn_sync.clicked.connect(self._show_sync_dialog)
@@ -604,6 +882,7 @@ class YtmDesktopApp(QMainWindow):
         top.addWidget(self.btn_quality)
         top.addWidget(self.btn_loudness)
         top.addWidget(self.btn_radio)
+        top.addWidget(self.btn_sb)
         top.addWidget(self.btn_sync)
         top.addWidget(self.btn_update)
         main.addLayout(top)
@@ -685,6 +964,33 @@ class YtmDesktopApp(QMainWindow):
         self.stack.addWidget(self._build_queue_page())
         main.addWidget(self.stack, 1)
 
+        # Non-blocking SponsorBlock bar (hidden unless active segment or brief auto-skip notice)
+        self.sb_bar = QFrame()
+        self.sb_bar.setStyleSheet(
+            "QFrame { background-color: #05120A; border: 1px solid #00FF66; border-radius: 8px; }"
+        )
+        sb_lay = QHBoxLayout(self.sb_bar)
+        sb_lay.setContentsMargins(10, 5, 8, 5)
+        sb_lay.setSpacing(6)
+        self.lbl_sb_bar = QLabel("")
+        self.lbl_sb_bar.setTextFormat(Qt.PlainText)
+        self.lbl_sb_bar.setStyleSheet(
+            "border: none; color: #00FF66; font-family: Consolas; font-weight: bold; font-size: 11px;"
+        )
+        self.lbl_sb_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.btn_sb_skip = QPushButton("Atla")
+        self.btn_sb_skip.setProperty("active", "true")
+        self.btn_sb_skip.setStyleSheet("padding: 3px 10px; font-size: 11px;")
+        self.btn_sb_skip.clicked.connect(self._skip_active_sponsor_segment)
+        self.btn_sb_dismiss = QPushButton("✕")
+        self.btn_sb_dismiss.setStyleSheet("padding: 3px 7px; font-size: 11px;")
+        self.btn_sb_dismiss.clicked.connect(self._dismiss_active_sponsor_segment)
+        sb_lay.addWidget(self.lbl_sb_bar, 1)
+        sb_lay.addWidget(self.btn_sb_skip)
+        sb_lay.addWidget(self.btn_sb_dismiss)
+        self.sb_bar.hide()
+        main.addWidget(self.sb_bar)
+
         # Mini-Player Dock
         dock = QFrame()
         dock.setStyleSheet(
@@ -764,6 +1070,36 @@ class YtmDesktopApp(QMainWindow):
         seek_row.addWidget(self.slider, 1)
         seek_row.addWidget(self.lbl_dur)
         dock_l.addLayout(seek_row)
+
+        tools_row = QHBoxLayout()
+        tools_row.setContentsMargins(0, 0, 0, 0)
+        tools_row.setSpacing(6)
+        self.lbl_cache_status = QLabel("")
+        self.lbl_cache_status.setTextFormat(Qt.PlainText)
+        self.lbl_cache_status.setStyleSheet(
+            "border: none; color: #00FF66; font-family: Consolas; font-size: 10.5px;"
+        )
+        self.lbl_cache_status.hide()
+        tools_row.addWidget(self.lbl_cache_status)
+        tools_row.addStretch()
+
+        tool_btn_style = "padding: 2px 8px; font-size: 10.5px; font-family: Consolas;"
+        self.btn_dock_cache = QPushButton("↓")
+        self.btn_dock_cache.setStyleSheet(tool_btn_style)
+        self.btn_dock_cache.setToolTip("Çevrimdışı önbelleğe indir")
+        self.btn_dock_cache.clicked.connect(self._on_dock_cache_clicked)
+        self.btn_cache_mgr = QPushButton("Önbellek")
+        self.btn_cache_mgr.setStyleSheet(tool_btn_style)
+        self.btn_cache_mgr.setToolTip("Çevrimdışı önbellek boyutu ve limiti")
+        self.btn_cache_mgr.clicked.connect(self._show_cache_dialog)
+        self.btn_lyrics = QPushButton("Sözler")
+        self.btn_lyrics.setStyleSheet(tool_btn_style)
+        self.btn_lyrics.setToolTip("LRCLIB senkronize şarkı sözleri (isteğe bağlı)")
+        self.btn_lyrics.clicked.connect(self._show_lyrics_dialog)
+        tools_row.addWidget(self.btn_dock_cache)
+        tools_row.addWidget(self.btn_cache_mgr)
+        tools_row.addWidget(self.btn_lyrics)
+        dock_l.addLayout(tools_row)
 
         main.addWidget(dock)
 
@@ -1162,6 +1498,8 @@ class YtmDesktopApp(QMainWindow):
         self.auto_update_progress.connect(self._on_auto_update_progress)
         self.auto_update_ready.connect(self._on_auto_update_ready)
         self.auto_update_error.connect(self._on_auto_update_error)
+        self.sb_segments_loaded.connect(self._on_sb_segments_loaded)
+        self.cache_download_done.connect(self._on_cache_download_done)
 
     def _switch_tab(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
@@ -1977,6 +2315,11 @@ class YtmDesktopApp(QMainWindow):
             else f"Sanatçıyı Takip Et: {track.artist}"
         )
         act_block = menu.addAction(f"Sanatçıyı Engelle: {track.artist}")
+        is_cached = self.audio_cache.has_cached(track.video_id)
+        act_cache = menu.addAction(
+            "Önbellekten Sil (Önbellekte)" if is_cached else "Önbelleğe İndir (↓)"
+        )
+        act_cache_mgr = menu.addAction("Önbellek Yönetimi...")
         act_new = menu.addAction("+ Yeni Liste Oluştur ve Ekle")
         menu.addSeparator()
 
@@ -2014,6 +2357,14 @@ class YtmDesktopApp(QMainWindow):
             threading.Thread(target=follow_worker, daemon=True).start()
         elif chosen == act_block:
             self._block_artist_and_refresh(track.artist_id, track.artist)
+        elif chosen == act_cache:
+            if is_cached:
+                self.audio_cache.remove(track.video_id)
+                self._update_cache_button()
+            else:
+                self._download_track_to_cache(track)
+        elif chosen == act_cache_mgr:
+            self._show_cache_dialog()
         elif chosen == act_new:
             self._create_playlist_dialog(add_track=track)
         elif chosen in pl_actions:
@@ -2086,10 +2437,18 @@ class YtmDesktopApp(QMainWindow):
         self._play_generation += 1
         gen = self._play_generation
         self._buffering = True
+        self._playing_from_cache = False
+        self._sb_video_id = track.video_id
+        self._sb_segments = []
+        self._sb_handled_uuids.clear()
+        self._sb_active_segment = None
+        self._sb_showing_notice = False
+        self.sb_bar.hide()
         self.lbl_title.setText(track.title)
         self.lbl_artist.setText("bağlanıyor...")
         self.lbl_audio_quality.hide()
         self.btn_play.setText("||")
+        self._update_cache_button()
         self._sync_progress_timer()
         self._render_discover()
         self._render_queue()
@@ -2097,17 +2456,33 @@ class YtmDesktopApp(QMainWindow):
         low_data = self.low_data
         loudness_enabled = self.loudness_normalization
         self._active_low_data = low_data
+        cached_path = self.audio_cache.get_cached_path(track.video_id)
 
         def worker() -> None:
             try:
-                url = self.backend.resolve_audio_url(track.video_id, low_data=low_data)
-                if gen != self._play_generation:
-                    return
                 loudness_db = self.backend.get_audio_loudness_db(track.video_id)
                 vol_filter = loudness_db_to_volume_filter(
                     loudness_db, enabled=loudness_enabled
                 )
-                self.player.play_url(url, volume_filter=vol_filter)
+                if cached_path is not None:
+                    if gen != self._play_generation:
+                        return
+                    self.player.play_local_file(
+                        cached_path,
+                        allowed_dir=self.audio_cache.cache_dir,
+                        volume_filter=vol_filter,
+                    )
+                    self._playing_from_cache = True
+                else:
+                    url = self.backend.resolve_audio_url(track.video_id, low_data=low_data)
+                    if gen != self._play_generation:
+                        return
+                    loudness_db = self.backend.get_audio_loudness_db(track.video_id)
+                    vol_filter = loudness_db_to_volume_filter(
+                        loudness_db, enabled=loudness_enabled
+                    )
+                    self.player.play_url(url, volume_filter=vol_filter)
+                    self._playing_from_cache = False
                 if gen != self._play_generation:
                     return
                 self.store.record_history(track)
@@ -2116,6 +2491,9 @@ class YtmDesktopApp(QMainWindow):
                 self.playback_error.emit(sanitize_error_message(exc), gen)
 
         threading.Thread(target=worker, daemon=True).start()
+
+        if self.sponsorblock_mode != "off":
+            self._fetch_sponsorblock_for_track(track.video_id)
 
         if (
             self.auto_radio
@@ -2146,15 +2524,20 @@ class YtmDesktopApp(QMainWindow):
         self._buffering = False
         self.lbl_title.setText(track.title)
         self.lbl_artist.setText(track.artist)
-        quality_label = self.backend.get_audio_quality_label(
-            track.video_id, low_data=getattr(self, "_active_low_data", self.low_data)
-        )
-        if quality_label:
-            self.lbl_audio_quality.setText(quality_label)
+        if self._playing_from_cache:
+            self.lbl_audio_quality.setText("ÖNBELLEK")
             self.lbl_audio_quality.show()
         else:
-            self.lbl_audio_quality.hide()
+            quality_label = self.backend.get_audio_quality_label(
+                track.video_id, low_data=getattr(self, "_active_low_data", self.low_data)
+            )
+            if quality_label:
+                self.lbl_audio_quality.setText(quality_label)
+                self.lbl_audio_quality.show()
+            else:
+                self.lbl_audio_quality.hide()
         self.btn_play.setText("||")
+        self._update_cache_button()
         self._sync_progress_timer()
         self._update_progress()
         self._prefetch_next_track()
@@ -2268,6 +2651,7 @@ class YtmDesktopApp(QMainWindow):
         self.lbl_dur.setText(Track.format_duration(dur))
         if not self.slider.isSliderDown() and dur > 0:
             self.slider.setValue(int(min(1.0, pos / dur) * 1000))
+        self._check_sponsorblock(pos)
 
     def changeEvent(self, event) -> None:
         if event.type() == QEvent.WindowStateChange:
@@ -2335,6 +2719,311 @@ class YtmDesktopApp(QMainWindow):
         self.repeat_mode = next_repeat_mode(self.repeat_mode)
         self.store.set_pref(PREF_REPEAT_MODE, self.repeat_mode)
         self._update_repeat_button()
+
+    # --- SponsorBlock ---
+
+    def _update_sb_button(self) -> None:
+        mode = self.sponsorblock_mode
+        if mode == "prompt":
+            self.btn_sb.setText("SB: SOR")
+            self.btn_sb.setProperty("active", "true")
+            self.btn_sb.setToolTip("SponsorBlock: Segmentte Atla çubuğu göster")
+        elif mode == "auto":
+            self.btn_sb.setText("SB: OTO")
+            self.btn_sb.setProperty("active", "true")
+            self.btn_sb.setToolTip("SponsorBlock: Segmentleri bir kez otomatik atla")
+        else:
+            self.btn_sb.setText("SB: KAPALI")
+            self.btn_sb.setProperty("active", "false")
+            self.btn_sb.setToolTip("SponsorBlock: Kapalı")
+        self.btn_sb.style().unpolish(self.btn_sb)
+        self.btn_sb.style().polish(self.btn_sb)
+
+    def _cycle_sponsorblock_mode(self) -> None:
+        self.sponsorblock_mode = next_sponsorblock_mode(self.sponsorblock_mode)
+        self.store.set_pref(PREF_SPONSORBLOCK_MODE, self.sponsorblock_mode)
+        self._update_sb_button()
+        if self.sponsorblock_mode == "off":
+            self._sb_active_segment = None
+            self._sb_showing_notice = False
+            self.sb_bar.hide()
+            return
+        cur = self.current_track
+        if cur is not None and (
+            self._sb_video_id != cur.video_id or not self._sb_segments
+        ):
+            self._sb_video_id = cur.video_id
+            self._fetch_sponsorblock_for_track(cur.video_id)
+
+    def _fetch_sponsorblock_for_track(self, video_id: str) -> None:
+        def worker() -> None:
+            segs = self.sponsorblock.fetch_segments(video_id)
+            self.sb_segments_loaded.emit(video_id, segs)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_sb_segments_loaded(self, video_id: str, segments: list) -> None:
+        if video_id != self._sb_video_id or self.sponsorblock_mode == "off":
+            return
+        self._sb_segments = [s for s in segments if isinstance(s, SponsorSegment)]
+        if self.player.is_playing:
+            self._check_sponsorblock(self.player.position_seconds)
+
+    def _check_sponsorblock(self, position_s: float) -> None:
+        if self.sponsorblock_mode == "off":
+            if self.sb_bar.isVisible() and not self._sb_showing_notice:
+                self.sb_bar.hide()
+            return
+        track = self.current_track
+        if track is None or track.video_id != self._sb_video_id or not self._sb_segments:
+            return
+        seg = find_active_sponsor_segment(
+            self._sb_segments, position_s, self._sb_handled_uuids
+        )
+        if seg is None:
+            if not self._sb_showing_notice:
+                self._sb_active_segment = None
+                if self.sb_bar.isVisible():
+                    self.sb_bar.hide()
+            return
+
+        label = sponsor_category_label(seg.category)
+        if self.sponsorblock_mode == "auto":
+            # Mark handled BEFORE seeking so a tick can never trigger a skip loop.
+            self._sb_handled_uuids.add(seg.uuid)
+            self._sb_active_segment = None
+            self.player.seek(seg.end)
+            self._sb_notice_gen += 1
+            notice_gen = self._sb_notice_gen
+            self._sb_showing_notice = True
+            self.lbl_sb_bar.setText(f"{label} atlandı")
+            self.btn_sb_skip.hide()
+            self.btn_sb_dismiss.show()
+            self.sb_bar.show()
+
+            def _hide_notice() -> None:
+                if notice_gen == self._sb_notice_gen and self._sb_showing_notice:
+                    self._sb_showing_notice = False
+                    self.sb_bar.hide()
+
+            QTimer.singleShot(2500, _hide_notice)
+            return
+
+        self._sb_showing_notice = False
+        self._sb_active_segment = seg
+        start_txt = Track.format_duration(int(seg.start))
+        end_txt = Track.format_duration(int(seg.end))
+        self.lbl_sb_bar.setText(f"{label} ({start_txt} – {end_txt})")
+        self.btn_sb_skip.show()
+        self.btn_sb_dismiss.show()
+        self.sb_bar.show()
+
+    def _skip_active_sponsor_segment(self) -> None:
+        seg = self._sb_active_segment
+        if seg is None:
+            self.sb_bar.hide()
+            return
+        self._sb_handled_uuids.add(seg.uuid)
+        self._sb_active_segment = None
+        self._sb_showing_notice = False
+        self.sb_bar.hide()
+        self.player.seek(seg.end)
+        self._update_progress()
+
+    def _dismiss_active_sponsor_segment(self) -> None:
+        seg = self._sb_active_segment
+        if seg is not None:
+            self._sb_handled_uuids.add(seg.uuid)
+        self._sb_active_segment = None
+        self._sb_showing_notice = False
+        self.sb_bar.hide()
+
+    # --- Offline Audio Cache ---
+
+    def _update_cache_button(self) -> None:
+        track = self.current_track
+        if track is None:
+            self.btn_dock_cache.setText("↓")
+            self.btn_dock_cache.setEnabled(False)
+            self.btn_dock_cache.setProperty("active", "false")
+            self.btn_dock_cache.setToolTip("Çevrimdışı önbelleğe indir")
+            self.lbl_cache_status.hide()
+        elif track.video_id in self._cache_downloading_ids:
+            self.btn_dock_cache.setText("...")
+            self.btn_dock_cache.setEnabled(False)
+            self.btn_dock_cache.setProperty("active", "false")
+            self.btn_dock_cache.setToolTip("Önbelleğe indiriliyor...")
+            self.lbl_cache_status.setText("İndiriliyor...")
+            self.lbl_cache_status.show()
+        elif self.audio_cache.has_cached(track.video_id):
+            self.btn_dock_cache.setText("✓")
+            self.btn_dock_cache.setEnabled(True)
+            self.btn_dock_cache.setProperty("active", "true")
+            self.btn_dock_cache.setToolTip("Önbellekte — tıkla: sil")
+            self.lbl_cache_status.setText("Önbellekte")
+            self.lbl_cache_status.show()
+        else:
+            self.btn_dock_cache.setText("↓")
+            self.btn_dock_cache.setEnabled(True)
+            self.btn_dock_cache.setProperty("active", "false")
+            self.btn_dock_cache.setToolTip("Çevrimdışı önbelleğe indir")
+            self.lbl_cache_status.hide()
+        self.btn_dock_cache.style().unpolish(self.btn_dock_cache)
+        self.btn_dock_cache.style().polish(self.btn_dock_cache)
+
+    def _on_dock_cache_clicked(self) -> None:
+        track = self.current_track
+        if track is None:
+            return
+        if self.audio_cache.has_cached(track.video_id):
+            if _ask_plain_question(
+                self,
+                "Önbellekten Sil",
+                f"'{track.title}' çevrimdışı önbellekten silinsin mi?",
+            ):
+                self.audio_cache.remove(track.video_id)
+                self._update_cache_button()
+            return
+        self._download_track_to_cache(track)
+
+    def _download_track_to_cache(self, track: Track) -> None:
+        if self.audio_cache.max_mb <= 0:
+            _show_plain_warning(
+                self,
+                "Önbellek Kapalı",
+                "Çevrimdışı önbellek limiti 0 MB. Önbellek yöneticisinden bir limit seçin.",
+            )
+            return
+        if track.video_id in self._cache_downloading_ids:
+            return
+        self._cache_downloading_ids.add(track.video_id)
+        self._update_cache_button()
+        low_data = self.low_data
+
+        def worker() -> None:
+            try:
+                url = self.backend.resolve_audio_url(track.video_id, low_data=low_data)
+                ua = user_agent_for_stream_url(url)
+                self.audio_cache.download_track(track.video_id, url, user_agent=ua)
+                self.cache_download_done.emit(track.video_id, True, "Önbellekte")
+            except Exception as exc:
+                self.cache_download_done.emit(
+                    track.video_id, False, sanitize_error_message(exc)
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_cache_download_done(self, video_id: str, ok: bool, msg: str) -> None:
+        self._cache_downloading_ids.discard(video_id)
+        self._update_cache_button()
+        cur = self.current_track
+        if not ok and cur is not None and cur.video_id == video_id:
+            self.lbl_cache_status.setText(f"Önbellek hatası: {sanitize_error_message(msg, 60)}")
+            self.lbl_cache_status.show()
+
+    def _show_cache_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Çevrimdışı Önbellek")
+        dlg.resize(440, 260)
+        dlg.setStyleSheet("QDialog { background-color: #000000; color: #ECEFF1; }")
+
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+
+        lbl_head = QLabel("Çevrimdışı Ses Önbelleği")
+        lbl_head.setTextFormat(Qt.PlainText)
+        lbl_head.setStyleSheet(
+            "color: #00FF66; font-family: Consolas; font-weight: bold; font-size: 13px;"
+        )
+        lay.addWidget(lbl_head)
+
+        lbl_stats = QLabel("")
+        lbl_stats.setTextFormat(Qt.PlainText)
+        lbl_stats.setStyleSheet("color: #ECEFF1; font-family: Consolas; font-size: 11.5px;")
+        lay.addWidget(lbl_stats)
+
+        lbl_path = QLabel(f"Klasör: {self.audio_cache.cache_dir}")
+        lbl_path.setTextFormat(Qt.PlainText)
+        lbl_path.setWordWrap(True)
+        lbl_path.setStyleSheet("color: #78828A; font-family: Consolas; font-size: 10px;")
+        lay.addWidget(lbl_path)
+
+        lbl_lim = QLabel("Maksimum Önbellek Limiti:")
+        lbl_lim.setTextFormat(Qt.PlainText)
+        lbl_lim.setStyleSheet("color: #9BA7B4; font-size: 11px;")
+        lay.addWidget(lbl_lim)
+
+        lim_row = QHBoxLayout()
+        lim_row.setSpacing(6)
+        limit_btns: dict[int, QPushButton] = {}
+
+        def _refresh_stats() -> None:
+            st = self.audio_cache.get_stats()
+            used_mb = st["total_bytes"] / (1024 * 1024)
+            lim_mb = st["max_mb"]
+            lim_txt = "Kapalı (0 MB)" if lim_mb <= 0 else f"{lim_mb} MB"
+            lbl_stats.setText(
+                f"Dosya: {st['file_count']}   Boyut: {used_mb:.1f} MB / {lim_txt}"
+            )
+            for opt_mb, b in limit_btns.items():
+                b.setProperty("active", "true" if opt_mb == lim_mb else "false")
+                b.style().unpolish(b)
+                b.style().polish(b)
+
+        def _set_limit(mb: int) -> None:
+            saved = self.audio_cache.set_max_mb(mb)
+            self.store.set_pref(PREF_AUDIO_CACHE_MAX_MB, str(saved))
+            _refresh_stats()
+            self._update_cache_button()
+
+        for opt in AUDIO_CACHE_LIMIT_OPTIONS_MB:
+            text = "Kapalı" if opt == 0 else f"{opt} MB"
+            btn = QPushButton(text)
+            btn.clicked.connect(lambda _, m=opt: _set_limit(m))
+            limit_btns[opt] = btn
+            lim_row.addWidget(btn)
+        lay.addLayout(lim_row)
+
+        lay.addStretch()
+
+        bottom_row = QHBoxLayout()
+        btn_clear = QPushButton("Önbelleği Temizle")
+        btn_clear.setStyleSheet("color: #FF5C5C; border: 1px solid #3A1E1E;")
+
+        def _do_clear() -> None:
+            if _ask_plain_question(
+                dlg,
+                "Önbelleği Temizle",
+                "Tüm çevrimdışı ses önbelleği silinsin mi?",
+            ):
+                self.audio_cache.clear()
+                _refresh_stats()
+                self._update_cache_button()
+
+        btn_clear.clicked.connect(_do_clear)
+        btn_close = QPushButton("Kapat")
+        btn_close.clicked.connect(dlg.accept)
+        bottom_row.addWidget(btn_clear)
+        bottom_row.addStretch()
+        bottom_row.addWidget(btn_close)
+        lay.addLayout(bottom_row)
+
+        _refresh_stats()
+        dlg.exec_()
+
+    # --- LRCLIB Synced Lyrics (on-demand only) ---
+
+    def _show_lyrics_dialog(self) -> _LyricsDialog:
+        dlg = _LyricsDialog(
+            parent=self,
+            track=self.current_track,
+            lyrics_client=self.lyrics_client,
+            get_position_s=lambda: self.player.position_seconds,
+            on_seek_s=lambda s: self.player.seek(s),
+        )
+        dlg.exec_()
+        return dlg
 
     def _update_sleep_button(self) -> None:
         if self._sleep_end_of_track:

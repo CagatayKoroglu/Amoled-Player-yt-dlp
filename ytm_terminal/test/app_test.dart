@@ -4,12 +4,16 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:ytm_terminal/models/track.dart';
 import 'package:ytm_terminal/screens/terminal_player_screen.dart';
+import 'package:ytm_terminal/services/audio_cache_service.dart';
 import 'package:ytm_terminal/services/google_sync_service.dart';
 import 'package:ytm_terminal/services/local_store.dart';
+import 'package:ytm_terminal/services/lyrics_service.dart';
 import 'package:ytm_terminal/services/player_controller.dart';
+import 'package:ytm_terminal/services/sponsorblock_service.dart';
 import 'package:ytm_terminal/services/stream_service.dart';
 import 'package:ytm_terminal/services/update_service.dart';
 import 'package:ytm_terminal/services/ytm_client.dart';
@@ -33,6 +37,15 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   @override
   UpdateService get updateService => _updateService;
   set updateService(UpdateService value) => _updateService = value;
+
+  @override
+  SponsorBlockService get sponsorBlockService => throw UnimplementedError();
+
+  @override
+  AudioCacheService get audioCacheService => throw UnimplementedError();
+
+  @override
+  LyricsService get lyricsService => throw UnimplementedError();
 
   List<Track> _queue = [];
   int _currentIndex = -1;
@@ -64,6 +77,22 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   bool _sleepTimerEndOfTrack = false;
   final ValueNotifier<Duration?> _sleepTimerRemainingNotifier =
       ValueNotifier<Duration?>(null);
+  SponsorBlockMode _sponsorBlockMode = SponsorBlockMode.prompt;
+  final ValueNotifier<SkipSegment?> _activeSkipSegmentNotifier =
+      ValueNotifier<SkipSegment?>(null);
+  final Set<String> _dismissedOrSkippedUuids = <String>{};
+  int _audioCacheMaxMb = PlayerController.defaultAudioCacheMaxMb;
+  int _audioCacheBytes = 0;
+  bool _isCurrentTrackCached = false;
+  bool _isCachingCurrentTrack = false;
+  final double _cacheDownloadProgress = 0.0;
+  LyricsResult? stubLyricsResult;
+  Object? stubLyricsError;
+  int fetchLyricsCalls = 0;
+  int cacheCurrentTrackCalls = 0;
+  int clearAudioCacheCalls = 0;
+  int skipSegmentCalls = 0;
+  int dismissSegmentCalls = 0;
   String? _statusMessage;
   String? _currentAudioQualityLabel;
   UpdateInfo? _availableUpdate;
@@ -410,6 +439,112 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   Future<void> toggleLoudnessNormalization() =>
       setLoudnessNormalizationEnabled(!_loudnessNormalizationEnabled);
   @override
+  SponsorBlockMode get sponsorBlockMode => _sponsorBlockMode;
+  @override
+  ValueListenable<SkipSegment?> get activeSkipSegment =>
+      _activeSkipSegmentNotifier;
+  void setActiveSkipSegment(SkipSegment? seg) {
+    _activeSkipSegmentNotifier.value = seg;
+  }
+  @override
+  void debugHandlePosition(Duration pos) {
+    _position = pos;
+    _positionNotifier.value = pos;
+  }
+  @override
+  Future<void> setSponsorBlockMode(SponsorBlockMode mode) async {
+    _sponsorBlockMode = mode;
+    if (mode == SponsorBlockMode.off) {
+      _activeSkipSegmentNotifier.value = null;
+    }
+    notifyListeners();
+  }
+  @override
+  Future<void> cycleSponsorBlockMode() {
+    final next = switch (_sponsorBlockMode) {
+      SponsorBlockMode.off => SponsorBlockMode.prompt,
+      SponsorBlockMode.prompt => SponsorBlockMode.auto,
+      SponsorBlockMode.auto => SponsorBlockMode.off,
+    };
+    return setSponsorBlockMode(next);
+  }
+  @override
+  Future<void> skipActiveSegment() async {
+    final seg = _activeSkipSegmentNotifier.value;
+    if (seg == null) return;
+    skipSegmentCalls++;
+    _dismissedOrSkippedUuids.add(seg.uuid);
+    _activeSkipSegmentNotifier.value = null;
+    await seek(seg.end);
+  }
+  @override
+  void dismissActiveSegment() {
+    final seg = _activeSkipSegmentNotifier.value;
+    if (seg == null) return;
+    dismissSegmentCalls++;
+    _dismissedOrSkippedUuids.add(seg.uuid);
+    _activeSkipSegmentNotifier.value = null;
+  }
+  @override
+  int get audioCacheMaxMb => _audioCacheMaxMb;
+  @override
+  int get audioCacheBytes => _audioCacheBytes;
+  @override
+  bool get isCurrentTrackCached => _isCurrentTrackCached;
+  @override
+  bool get isCachingCurrentTrack => _isCachingCurrentTrack;
+  @override
+  double get cacheDownloadProgress => _cacheDownloadProgress;
+  void seedCacheState({
+    int? maxMb,
+    int? bytes,
+    bool? isCurrentCached,
+    bool? isCaching,
+  }) {
+    if (maxMb != null) _audioCacheMaxMb = maxMb;
+    if (bytes != null) _audioCacheBytes = bytes;
+    if (isCurrentCached != null) _isCurrentTrackCached = isCurrentCached;
+    if (isCaching != null) _isCachingCurrentTrack = isCaching;
+    notifyListeners();
+  }
+  @override
+  Future<void> refreshAudioCacheState() async {}
+  @override
+  Future<bool> isTrackCached(String videoId) async =>
+      _isCurrentTrackCached && currentTrack?.videoId == videoId;
+  @override
+  Future<void> setAudioCacheMaxMb(int maxMb) async {
+    _audioCacheMaxMb = maxMb < 0 ? 0 : maxMb;
+    if (_audioCacheMaxMb == 0) {
+      _audioCacheBytes = 0;
+      _isCurrentTrackCached = false;
+    }
+    notifyListeners();
+  }
+  @override
+  Future<bool> cacheCurrentTrack() async {
+    cacheCurrentTrackCalls++;
+    if (_audioCacheMaxMb <= 0 || currentTrack == null) return false;
+    _isCurrentTrackCached = true;
+    _audioCacheBytes += 4 * 1024 * 1024;
+    notifyListeners();
+    return true;
+  }
+  @override
+  Future<void> clearAudioCache() async {
+    clearAudioCacheCalls++;
+    _audioCacheBytes = 0;
+    _isCurrentTrackCached = false;
+    notifyListeners();
+  }
+  @override
+  Future<LyricsResult?> fetchCurrentLyrics({bool forceRefresh = false}) async {
+    fetchLyricsCalls++;
+    final err = stubLyricsError;
+    if (err != null) throw err;
+    return stubLyricsResult;
+  }
+  @override
   String? get statusMessage => _statusMessage;
   @override
   String? get currentAudioQualityLabel => _currentAudioQualityLabel;
@@ -662,6 +797,7 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   void dispose() {
     _positionNotifier.dispose();
     _sleepTimerRemainingNotifier.dispose();
+    _activeSkipSegmentNotifier.dispose();
     super.dispose();
   }
 
@@ -2212,7 +2348,404 @@ void main() {
       expect(await ctrl.playVideoId('https://evil.com/x'), isFalse);
       expect(await ctrl.playVideoId('abc;drop'), isFalse);
     });
+
+    test(
+        'PlayerController SponsorBlock mode cycling, pref persistence, and auto-skip no-loop',
+        () async {
+      const videoId = 'dQw4w9WgXcQ';
+      final sbJson = jsonEncode([
+        {
+          'videoID': videoId,
+          'segments': [
+            {
+              'UUID': 'seg-uuid-1',
+              'category': 'sponsor',
+              'segment': [10.0, 25.0],
+            },
+          ],
+        },
+      ]);
+      final fakeHttp = _FakeSbHttpClient(sbJson);
+      final sbService = SponsorBlockService(httpClient: fakeHttp);
+      final store = LocalStore(dbPath: inMemoryDatabasePath);
+      final ctrl = PlayerController(
+        localStore: store,
+        sponsorBlockService: sbService,
+      )..toggleAutoRadio();
+      addTearDown(ctrl.dispose);
+
+      // Default mode is prompt; cycle prompt -> auto -> off -> prompt
+      expect(ctrl.sponsorBlockMode, equals(SponsorBlockMode.prompt));
+      await ctrl.cycleSponsorBlockMode();
+      expect(ctrl.sponsorBlockMode, equals(SponsorBlockMode.auto));
+      expect(
+        await store.getPref(PlayerController.prefSponsorBlockMode),
+        equals('auto'),
+      );
+      await ctrl.cycleSponsorBlockMode();
+      expect(ctrl.sponsorBlockMode, equals(SponsorBlockMode.off));
+      expect(
+        await store.getPref(PlayerController.prefSponsorBlockMode),
+        equals('off'),
+      );
+      await ctrl.cycleSponsorBlockMode();
+      expect(ctrl.sponsorBlockMode, equals(SponsorBlockMode.prompt));
+      expect(
+        await store.getPref(PlayerController.prefSponsorBlockMode),
+        equals('prompt'),
+      );
+
+      // AudioCache max MB pref persistence
+      expect(ctrl.audioCacheMaxMb, equals(500));
+      expect(PlayerController.parseAudioCacheMaxMb(null), equals(500));
+      expect(PlayerController.parseAudioCacheMaxMb('200'), equals(200));
+      expect(PlayerController.parseAudioCacheMaxMb('0'), equals(0));
+      expect(PlayerController.parseAudioCacheMaxMb('-5'), equals(500));
+      expect(PlayerController.parseAudioCacheMaxMb('bad'), equals(500));
+      await ctrl.setAudioCacheMaxMb(200);
+      expect(ctrl.audioCacheMaxMb, equals(200));
+      expect(
+        await store.getPref(PlayerController.prefAudioCacheMaxMb),
+        equals('200'),
+      );
+      await ctrl.setAudioCacheMaxMb(0);
+      expect(ctrl.audioCacheMaxMb, equals(0));
+      expect(await ctrl.cacheCurrentTrack(), isFalse);
+      await ctrl.clearAudioCache();
+      expect(ctrl.audioCacheBytes, equals(0));
+
+      // Trigger track start (unawaited SB fetch will populate segments)
+      await ctrl.playTrack(
+        const Track(
+          videoId: videoId,
+          title: 'SB Test Track',
+          artist: 'Artist',
+          durationSeconds: 180,
+        ),
+      );
+      // Let unawaited SB HTTP request complete
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      // Prompt mode exposes activeSkipSegment without spamming notifyListeners
+      var notifyCount = 0;
+      ctrl.addListener(() => notifyCount++);
+      ctrl.debugHandlePosition(const Duration(milliseconds: 12200));
+      expect(ctrl.activeSkipSegment.value, isNotNull);
+      expect(ctrl.activeSkipSegment.value!.uuid, equals('seg-uuid-1'));
+      final countAfterEnter = notifyCount;
+      ctrl.debugHandlePosition(const Duration(milliseconds: 12500));
+      expect(notifyCount, equals(countAfterEnter));
+
+      // Dismiss hides segment and prevents re-showing same UUID
+      ctrl.dismissActiveSegment();
+      expect(ctrl.activeSkipSegment.value, isNull);
+      ctrl.debugHandlePosition(const Duration(milliseconds: 14000));
+      expect(ctrl.activeSkipSegment.value, isNull);
+
+      // Verify auto mode skips once per UUID (never loops!)
+      final autoStore = LocalStore(dbPath: inMemoryDatabasePath);
+      final autoSb = SponsorBlockService(httpClient: _FakeSbHttpClient(sbJson));
+      final autoCtrl = PlayerController(
+        localStore: autoStore,
+        sponsorBlockService: autoSb,
+      )..toggleAutoRadio();
+      addTearDown(autoCtrl.dispose);
+      await autoCtrl.setSponsorBlockMode(SponsorBlockMode.auto);
+      await autoCtrl.playTrack(
+        const Track(
+          videoId: videoId,
+          title: 'Auto SB Track',
+          artist: 'Artist',
+          durationSeconds: 180,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      autoCtrl.debugHandlePosition(const Duration(seconds: 12));
+      expect(autoCtrl.activeSkipSegment.value, isNull);
+      expect(autoCtrl.statusMessage, contains('otomatik atlandı'));
+      // Re-emitting a position inside the same segment must NOT re-trigger
+      autoCtrl.debugHandlePosition(const Duration(seconds: 13));
+      expect(autoCtrl.activeSkipSegment.value, isNull);
+    });
+
+    testWidgets(
+        'SponsorBlock prompt pill skips and dismisses cleanly on 360px screen',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          queue: const [
+            Track(
+              videoId: 'sb1',
+              title: 'Intro Şarkısı',
+              artist: 'Sanatçı',
+              durationSeconds: 200,
+            ),
+          ],
+          currentIndex: 0,
+          duration: const Duration(seconds: 200),
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('sponsorblock_skip_pill')), findsNothing);
+
+      // Show prompt pill -> tap Atla -> seeks to seg.end & hides pill
+      ctrl.setActiveSkipSegment(
+        const SkipSegment(
+          uuid: 'u1',
+          category: 'sponsor',
+          start: Duration(seconds: 10),
+          end: Duration(seconds: 35),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('sponsorblock_skip_pill')), findsOneWidget);
+      expect(find.text('Atla'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.byKey(const Key('sponsorblock_skip_btn')));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.skipSegmentCalls, equals(1));
+      expect(ctrl.lastSeek, equals(const Duration(seconds: 35)));
+      expect(find.byKey(const Key('sponsorblock_skip_pill')), findsNothing);
+
+      // Show another segment -> tap X -> dismisses without seeking
+      final prevSeek = ctrl.lastSeek;
+      ctrl.setActiveSkipSegment(
+        const SkipSegment(
+          uuid: 'u2',
+          category: 'music_offtopic',
+          start: Duration(seconds: 50),
+          end: Duration(seconds: 70),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('sponsorblock_skip_pill')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('sponsorblock_dismiss_btn')));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.dismissSegmentCalls, equals(1));
+      expect(ctrl.lastSeek, equals(prevSeek));
+      expect(find.byKey(const Key('sponsorblock_skip_pill')), findsNothing);
+    });
+
+    testWidgets(
+        'Settings SponsorBlock selector and Offline AudioCache controls fit on 360px',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()
+        ..seedCacheState(maxMb: 500, bytes: 120 * 1024 * 1024);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('header_settings_btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('settings_sponsorblock_card')), findsOneWidget);
+      expect(find.byKey(const Key('settings_cache_tile')), findsOneWidget);
+      expect(find.text('120 MB / 500 MB'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // SponsorBlock mode switches: off -> auto -> prompt
+      await tester.tap(find.byKey(const Key('settings_sb_off')));
+      await tester.pumpAndSettle();
+      expect(ctrl.sponsorBlockMode, equals(SponsorBlockMode.off));
+
+      await tester.tap(find.byKey(const Key('settings_sb_auto')));
+      await tester.pumpAndSettle();
+      expect(ctrl.sponsorBlockMode, equals(SponsorBlockMode.auto));
+
+      await tester.tap(find.byKey(const Key('settings_sb_prompt')));
+      await tester.pumpAndSettle();
+      expect(ctrl.sponsorBlockMode, equals(SponsorBlockMode.prompt));
+
+      // AudioCache limit selector updates display
+      final limit1024 = find.byKey(const Key('settings_cache_limit_1024'));
+      await tester.ensureVisible(limit1024);
+      await tester.pumpAndSettle();
+      await tester.tap(limit1024);
+      await tester.pumpAndSettle();
+      expect(ctrl.audioCacheMaxMb, equals(1024));
+      expect(find.text('120 MB / 1 GB'), findsOneWidget);
+
+      final limit200 = find.byKey(const Key('settings_cache_limit_200'));
+      await tester.ensureVisible(limit200);
+      await tester.tap(limit200);
+      await tester.pumpAndSettle();
+      expect(ctrl.audioCacheMaxMb, equals(200));
+      expect(find.text('120 MB / 200 MB'), findsOneWidget);
+
+      // Clear cache button resets usage
+      final clearBtn = find.byKey(const Key('settings_cache_clear_btn'));
+      await tester.ensureVisible(clearBtn);
+      await tester.tap(clearBtn);
+      await tester.pumpAndSettle();
+      expect(ctrl.clearAudioCacheCalls, equals(1));
+      expect(find.text('0 MB / 200 MB'), findsOneWidget);
+
+      // Disable cache limit (0 MB -> Kapalı)
+      final limit0 = find.byKey(const Key('settings_cache_limit_0'));
+      await tester.ensureVisible(limit0);
+      await tester.tap(limit0);
+      await tester.pumpAndSettle();
+      expect(ctrl.audioCacheMaxMb, equals(0));
+      expect(find.text('0 MB • Kapalı'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'Now Playing cache button and synced/plain/empty LRCLIB lyrics modal on 360px',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          queue: const [
+            Track(
+              videoId: 'lyr1',
+              title: 'Sözler Test',
+              artist: 'Test Sanatçı',
+              durationSeconds: 180,
+            ),
+          ],
+          currentIndex: 0,
+          duration: const Duration(seconds: 180),
+        );
+      ctrl.stubLyricsResult = const LyricsResult(
+        trackTitle: 'Sözler Test',
+        artistName: 'Test Sanatçı',
+        syncedLines: [
+          LyricLine(time: Duration(seconds: 0), text: 'İlk satır'),
+          LyricLine(time: Duration(seconds: 15), text: 'İkinci satır'),
+          LyricLine(time: Duration(seconds: 30), text: 'Üçüncü satır'),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open Now Playing
+      await tester.tap(find.text('Sözler Test').first);
+      await tester.pumpAndSettle();
+
+      // Cache button toggles Önbelleğe Kaydet -> Çevrimdışı Hazır
+      final cacheBtn = find.byKey(const Key('now_playing_cache_btn'));
+      expect(cacheBtn, findsOneWidget);
+      expect(find.text('Önbelleğe Kaydet'), findsOneWidget);
+      await tester.ensureVisible(cacheBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(cacheBtn);
+      await tester.pumpAndSettle();
+      expect(ctrl.cacheCurrentTrackCalls, equals(1));
+      expect(find.text('Çevrimdışı Hazır'), findsOneWidget);
+
+      // Synced lyrics modal opens on pure #000000 AMOLED background
+      final lyricsBtn = find.byKey(const Key('now_playing_lyrics_btn'));
+      expect(lyricsBtn, findsOneWidget);
+      await tester.ensureVisible(lyricsBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(lyricsBtn);
+      await tester.pumpAndSettle();
+
+      expect(ctrl.fetchLyricsCalls, equals(1));
+      final modalContainer = tester.widget<Container>(
+        find.byKey(const Key('lyrics_modal_sheet')),
+      );
+      expect(modalContainer.color, equals(const Color(0xFF000000)));
+      expect(find.text('SENKRON'), findsOneWidget);
+      expect(find.text('İlk satır'), findsOneWidget);
+      expect(find.text('İkinci satır'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Advance position -> highlights active synced line smoothly
+      ctrl.debugHandlePosition(const Duration(seconds: 18));
+      await tester.pumpAndSettle();
+
+      final activeText = tester.widget<Text>(find.text('İkinci satır'));
+      final inactiveText = tester.widget<Text>(find.text('Üçüncü satır'));
+      expect(activeText.style?.color, equals(TerminalTheme.accent));
+      expect(activeText.style?.fontWeight, equals(FontWeight.w700));
+      expect(inactiveText.style?.color, equals(TerminalTheme.textSecondary));
+
+      // Close and reopen with plain lyrics fallback
+      await tester.tap(find.byTooltip('Kapat').last);
+      await tester.pumpAndSettle();
+
+      ctrl.stubLyricsResult = const LyricsResult(
+        trackTitle: 'Sözler Test',
+        artistName: 'Test Sanatçı',
+        syncedLines: [],
+        plainLyrics: 'Düz metin satır bir\nDüz metin satır iki',
+      );
+      await tester.tap(find.byKey(const Key('now_playing_lyrics_btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('lyrics_plain_view')), findsOneWidget);
+      expect(find.text('DÜZ METİN'), findsOneWidget);
+      expect(find.text('Düz metin satır bir\nDüz metin satır iki'), findsOneWidget);
+
+      // Close and reopen with empty lyrics state
+      await tester.tap(find.byTooltip('Kapat').last);
+      await tester.pumpAndSettle();
+
+      ctrl.stubLyricsResult = null;
+      await tester.tap(find.byKey(const Key('now_playing_lyrics_btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('lyrics_empty_state')), findsOneWidget);
+      expect(find.text('Şarkı sözü bulunamadı'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
   });
+}
+
+class _FakeSbHttpClient extends http.BaseClient {
+  final String body;
+  Uri? lastRequestUri;
+
+  _FakeSbHttpClient(this.body);
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    lastRequestUri = request.url;
+    return http.StreamedResponse(
+      Stream<List<int>>.value(utf8.encode(body)),
+      200,
+      headers: const {'content-type': 'application/json'},
+    );
+  }
 }
 
 class _StubSignatureUpdateService extends UpdateService {

@@ -1,4 +1,4 @@
-# YTM Terminal (`v1.4.0+11`)
+# YTM Terminal (`v1.5.0+12`)
 
 Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouTube & YouTube Music** oynatıcısı — hem **Android** (Flutter) hem de **taşınabilir Windows** (Python + PyQt5 / PyInstaller) için.
 
@@ -53,6 +53,10 @@ Her platform için dosyalar **[GitHub Releases](https://github.com/CagatayKorogl
   - **YouTube Linkinden Doğrudan Çalma:** Android `Paylaş / Aç` intent yakalayıcı (`ACTION_VIEW` / `ACTION_SEND`, sıkı HTTPS + host allowlist + `videoId` doğrulaması) ve hem Android hem Windows arama çubuğuna link yapıştırıp çalma.
   - **Android SAF Yedek Seçici:** `ACTION_OPEN_DOCUMENT` (`5 MiB` sınır) ile kaldırma/yeniden kurma sonrası `ytm_library_backup.json` dosyasını tek dokunuşla geri yükleme.
   - **Sabitlenmiş Windows Bağımlılıkları:** `windows_tui/requirements.txt` ile tekrarlanabilir CI derlemesi.
+- **Paket B (`v1.5.0+12`):**
+  - **SponsorBlock (`music_offtopic` & `sponsor`):** Gizlilik dostu **k-anonymity** (SHA-256 yalnızca ilk 4 hex karakter gönderilir, `64 KB` sınır); `Kapalı / Sor (Atla) / Otomatik` modları (döngü korumalı).
+  - **Çevrimdışı Ses Önbelleği (LRU):** Uygulamaya özel klasörde ham Opus/M4A önbellek (`Kapalı / 200 MB / 500 MB / 1 GB`), atomik `.part` yazım, `60 MiB`/dosya sınırı, symlink/traversal koruması ve çevrimdışı sıfır-veri oynatma (`-protocol_whitelist file`).
+  - **Senkronize Şarkı Sözleri (`LRCLIB`):** İstek üzerine çalışan, saf `#000000` AMOLED monospace `.lrc` görünümü (`512 KB` sınır, düz metin yedeği, satıra dokunup sarma).
 - **Veri Koruma & Otomatik Yedekleme (`v1.3.4+9`):**
   - Kurulum öncesi **APK imza uyuşmazlığı uyarısı** (`checkApkSignatureMatch`): yeni APK farklı bir anahtarla imzalanmışsa kurulumdan önce uyarır ve tek dokunuşla yedekleme sunar.
   - **Sıfır gizli bilgi içeren** otomatik yerel kütüphane yedeği ve tek dokunuşla geri yükleme şeridi (yalnızca favoriler, takip/engelli sanatçılar ve çalma listeleri; token, şifre veya DPAPI verisi içermez).
@@ -110,8 +114,8 @@ Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamal
 ├── ytm_terminal/
 │   ├── lib/                        # Flutter Android uygulaması
 │   ├── android/                    # Android native (Keystore & APK yükleyici)
-│   ├── test/                       # 115 Flutter birim & widget testi
-│   ├── windows_tui/                # Taşınabilir Windows (PyQt5 + PyInstaller, 36 Windows birim testi)
+│   ├── test/                       # 144 Flutter birim & widget testi
+│   ├── windows_tui/                # Taşınabilir Windows (PyQt5 + PyInstaller, 42 Windows birim testi)
 │   ├── .github/workflows/release.yml
 │   ├── DESIGN.md
 │   ├── GUNCELLEME_REHBERI.md

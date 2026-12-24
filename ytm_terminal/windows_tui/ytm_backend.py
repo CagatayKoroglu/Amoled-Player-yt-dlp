@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import hmac
 import json
@@ -23,7 +24,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 import yt_dlp
 import re
@@ -39,7 +40,7 @@ from google_sync import (
     SecureVault,
 )
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 DEFAULT_GITHUB_REPO = "CagatayKoroglu/Amoled-Player-yt-dlp"
 AUTO_UPDATE_CHECK_INTERVAL_SECONDS = 6 * 3600
 
@@ -49,8 +50,37 @@ PREF_AUTO_UPDATE_DOWNLOAD = "auto_update_download"
 PREF_LAST_UPDATE_CHECK_TS = "last_update_check_ts"
 PREF_LOUDNESS_NORMALIZATION_ENABLED = "loudness_normalization_enabled"
 PREF_REPEAT_MODE = "repeat_mode"
+PREF_SPONSORBLOCK_MODE = "sponsorblock_mode"
+PREF_AUDIO_CACHE_MAX_MB = "audio_cache_max_mb"
 
 REPEAT_MODES: tuple[str, ...] = ("off", "all", "one")
+SPONSORBLOCK_MODES: tuple[str, ...] = ("prompt", "auto", "off")
+AUDIO_CACHE_LIMIT_OPTIONS_MB: tuple[int, ...] = (0, 200, 500, 1024)
+DEFAULT_AUDIO_CACHE_MAX_MB = 500
+
+_SPONSORBLOCK_API_BASE = "https://api.sponsor.ajay.app/api/skipSegments"
+_SPONSORBLOCK_CATEGORIES: tuple[str, ...] = ("music_offtopic", "sponsor")
+_SPONSORBLOCK_ALLOWED_CATEGORIES = frozenset(_SPONSORBLOCK_CATEGORIES)
+_SPONSORBLOCK_PREFIX_RE = re.compile(r"^[0-9a-f]{4}$")
+_SPONSORBLOCK_TIMEOUT_SECONDS = 4.0
+_SPONSORBLOCK_MAX_BYTES = 64 * 1024
+_SPONSORBLOCK_CACHE_MAX_ENTRIES = 50
+_SPONSORBLOCK_CACHE_TTL_SECONDS = 3600
+
+_AUDIO_CACHE_ALLOWED_EXTS = frozenset({".webm", ".m4a"})
+_AUDIO_CACHE_MAX_FILE_BYTES = 60 * 1024 * 1024
+_AUDIO_CACHE_MAX_REDIRECTS = 5
+_AUDIO_CACHE_TIMEOUT_SECONDS = 20.0
+_AUDIO_CACHE_CHUNK_BYTES = 64 * 1024
+
+_LYRICS_API_GET_URL = "https://lrclib.net/api/get"
+_LYRICS_API_SEARCH_URL = "https://lrclib.net/api/search"
+_LYRICS_TIMEOUT_SECONDS = 5.0
+_LYRICS_MAX_BYTES = 512 * 1024
+_LYRICS_CACHE_MAX_ENTRIES = 30
+_LYRICS_DURATION_TOLERANCE_SECONDS = 4.0
+_LRC_TAG_RE = re.compile(r"\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?\]")
+_LRC_META_RE = re.compile(r"^\[[a-zA-Z]+:.*\]$")
 
 _STREAM_CACHE_MAX_ENTRIES = 50
 _STREAM_CACHE_TTL_SECONDS = 1200  # 20 minutes
@@ -273,6 +303,925 @@ def next_repeat_mode(mode: object) -> str:
     cur = normalize_repeat_mode(mode)
     idx = REPEAT_MODES.index(cur)
     return REPEAT_MODES[(idx + 1) % len(REPEAT_MODES)]
+
+
+def normalize_sponsorblock_mode(value: object) -> str:
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in SPONSORBLOCK_MODES:
+            return norm
+    return "prompt"
+
+
+def next_sponsorblock_mode(mode: object) -> str:
+    cur = normalize_sponsorblock_mode(mode)
+    idx = SPONSORBLOCK_MODES.index(cur)
+    return SPONSORBLOCK_MODES[(idx + 1) % len(SPONSORBLOCK_MODES)]
+
+
+def normalize_audio_cache_max_mb(value: object) -> int:
+    if isinstance(value, bool) or value is None:
+        return DEFAULT_AUDIO_CACHE_MAX_MB
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_AUDIO_CACHE_MAX_MB
+    if parsed in AUDIO_CACHE_LIMIT_OPTIONS_MB:
+        return parsed
+    return DEFAULT_AUDIO_CACHE_MAX_MB
+
+
+def _read_capped_response_bytes(resp: requests.Response, max_bytes: int) -> bytes:
+    """Read an HTTP response body enforcing a hard byte cap."""
+    cl_raw = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
+    if cl_raw is not None:
+        try:
+            if int(str(cl_raw).strip()) > max_bytes:
+                raise ValueError("Yanıt boyutu sınırı aştı.")
+        except ValueError as exc:
+            if "sınırı aştı" in str(exc):
+                raise
+    buf = bytearray()
+    for chunk in resp.iter_content(chunk_size=16 * 1024):
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ValueError("Yanıt boyutu sınırı aştı.")
+    return bytes(buf)
+
+
+def sponsor_category_label(category: str) -> str:
+    if category == "music_offtopic":
+        return "Müzik dışı bölüm"
+    if category == "sponsor":
+        return "Sponsor"
+    return "Bölüm"
+
+
+@dataclass(frozen=True)
+class SponsorSegment:
+    start: float
+    end: float
+    category: str
+    uuid: str
+
+
+def _merge_sponsor_segments(segments: Sequence[SponsorSegment]) -> list[SponsorSegment]:
+    if not segments:
+        return []
+    ordered = sorted(segments, key=lambda s: (s.start, s.end))
+    merged: list[SponsorSegment] = [ordered[0]]
+    for seg in ordered[1:]:
+        prev = merged[-1]
+        if seg.start <= prev.end:
+            cat = prev.category if prev.category == "music_offtopic" else seg.category
+            merged[-1] = SponsorSegment(
+                start=prev.start,
+                end=max(prev.end, seg.end),
+                category=cat,
+                uuid=prev.uuid,
+            )
+        else:
+            merged.append(seg)
+    return merged
+
+
+def find_active_sponsor_segment(
+    segments: Sequence[SponsorSegment],
+    position_seconds: float,
+    handled_uuids: set[str] | frozenset[str] = frozenset(),
+) -> SponsorSegment | None:
+    """Return the first unhandled SponsorSegment containing position_seconds (no-loop safe)."""
+    if not segments or isinstance(position_seconds, bool):
+        return None
+    try:
+        pos = float(position_seconds)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(pos) or pos < 0.0:
+        return None
+    for seg in segments:
+        if seg.uuid in handled_uuids:
+            continue
+        if seg.start <= pos < seg.end:
+            return seg
+    return None
+
+
+class SponsorBlockClient:
+    """Privacy-preserving SponsorBlock client using 4-hex-char SHA-256 k-anonymity."""
+
+    def __init__(
+        self,
+        *,
+        http_session: requests.Session | None = None,
+        timeout: float = _SPONSORBLOCK_TIMEOUT_SECONDS,
+        max_bytes: int = _SPONSORBLOCK_MAX_BYTES,
+        cache_max_entries: int = _SPONSORBLOCK_CACHE_MAX_ENTRIES,
+        cache_ttl_seconds: float = _SPONSORBLOCK_CACHE_TTL_SECONDS,
+    ) -> None:
+        self._http = http_session if http_session is not None else requests.Session()
+        self._timeout = float(timeout)
+        self._max_bytes = int(max_bytes)
+        self._cache_max_entries = max(1, int(cache_max_entries))
+        self._cache_ttl_seconds = float(cache_ttl_seconds)
+        self._cache: OrderedDict[str, tuple[tuple[SponsorSegment, ...], float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def hash_prefix(video_id: str) -> str:
+        digest = hashlib.sha256(video_id.encode("utf-8")).hexdigest().lower()
+        prefix = digest[:4]
+        if not _SPONSORBLOCK_PREFIX_RE.fullmatch(prefix):
+            raise ValueError("Geçersiz önek.")
+        return prefix
+
+    @classmethod
+    def parse_response(cls, data: object, video_id: str) -> list[SponsorSegment]:
+        if not isinstance(data, list):
+            return []
+        valid: list[SponsorSegment] = []
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("videoID") != video_id:
+                continue
+            raw_segments = entry.get("segments")
+            if not isinstance(raw_segments, list):
+                continue
+            for raw in raw_segments:
+                if not isinstance(raw, dict):
+                    continue
+                category = str(raw.get("category") or "").strip()
+                if category not in _SPONSORBLOCK_ALLOWED_CATEGORIES:
+                    continue
+                bounds = raw.get("segment")
+                if not isinstance(bounds, (list, tuple)) or len(bounds) < 2:
+                    continue
+                start_raw, end_raw = bounds[0], bounds[1]
+                if isinstance(start_raw, bool) or isinstance(end_raw, bool):
+                    continue
+                try:
+                    start = float(start_raw)
+                    end = float(end_raw)
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(start) and math.isfinite(end)):
+                    continue
+                if start < 0.0 or start >= end:
+                    continue
+                uuid = str(raw.get("UUID") or "").strip()
+                if not uuid:
+                    uuid = f"{category}:{start:.2f}:{end:.2f}"
+                valid.append(
+                    SponsorSegment(start=start, end=end, category=category, uuid=uuid)
+                )
+        return _merge_sponsor_segments(valid)
+
+    def _get_cached(self, video_id: str) -> list[SponsorSegment] | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._cache.get(video_id)
+            if entry is None:
+                return None
+            segs, ts = entry
+            if (now - ts) >= self._cache_ttl_seconds:
+                self._cache.pop(video_id, None)
+                return None
+            self._cache.move_to_end(video_id)
+            return list(segs)
+
+    def _put_cached(self, video_id: str, segments: Sequence[SponsorSegment]) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._cache[video_id] = (tuple(segments), now)
+            self._cache.move_to_end(video_id)
+            while len(self._cache) > self._cache_max_entries:
+                self._cache.popitem(last=False)
+
+    def fetch_segments(self, video_id: str) -> list[SponsorSegment]:
+        """Fetch skip segments fail-open using only first 4 SHA-256 hex chars."""
+        if not is_valid_video_id(video_id):
+            return []
+        cached = self._get_cached(video_id)
+        if cached is not None:
+            return cached
+
+        prefix = self.hash_prefix(video_id)
+        categories_param = json.dumps(list(_SPONSORBLOCK_CATEGORIES), separators=(",", ":"))
+        url = f"{_SPONSORBLOCK_API_BASE}/{prefix}"
+        resp: requests.Response | None = None
+        try:
+            resp = self._http.get(
+                url,
+                params={"categories": categories_param},
+                headers={"User-Agent": f"YTM-Terminal/{APP_VERSION}"},
+                timeout=self._timeout,
+                stream=True,
+                allow_redirects=False,
+            )
+            if resp.status_code == 404:
+                self._put_cached(video_id, ())
+                return []
+            if resp.status_code != 200:
+                return []
+            body = _read_capped_response_bytes(resp, self._max_bytes)
+            data = json.loads(body.decode("utf-8"))
+            segments = self.parse_response(data, video_id)
+            self._put_cached(video_id, segments)
+            return segments
+        except Exception:
+            return []
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+
+def _is_confined_regular_file(
+    raw_path: str | Path,
+    allowed_dir: str | Path,
+    *,
+    allowed_exts: frozenset[str] = _AUDIO_CACHE_ALLOWED_EXTS,
+    must_exist: bool = True,
+) -> Path:
+    """Strictly confine a path directly inside allowed_dir with zero symlink/traversal escape."""
+    try:
+        raw_str = os.fspath(raw_path)
+    except TypeError:
+        raise ValueError("Geçersiz dosya yolu.") from None
+    if not isinstance(raw_str, str) or not raw_str or _has_control_chars(raw_str):
+        raise ValueError("Geçersiz dosya yolu.")
+    if raw_str.lstrip().startswith("-"):
+        raise ValueError("Geçersiz dosya yolu.")
+
+    candidate = Path(raw_str)
+    if candidate.name.startswith("-"):
+        raise ValueError("Geçersiz dosya adı.")
+    if ".." in candidate.parts:
+        raise ValueError("Dizin dışına erişim engellendi.")
+
+    try:
+        root_str = os.fspath(allowed_dir)
+    except TypeError:
+        raise ValueError("Geçersiz önbellek dizini.") from None
+    if not isinstance(root_str, str) or not root_str or _has_control_chars(root_str):
+        raise ValueError("Geçersiz önbellek dizini.")
+
+    root_resolved = Path(os.path.realpath(root_str))
+    if must_exist and not root_resolved.is_dir():
+        raise ValueError("Önbellek dizini bulunamadı.")
+
+    if candidate.is_symlink():
+        raise ValueError("Sembolik bağlantılara izin verilmiyor.")
+
+    if candidate.is_absolute():
+        abs_candidate = Path(os.path.abspath(raw_str))
+    else:
+        abs_candidate = Path(os.path.abspath(os.path.join(str(root_resolved), raw_str)))
+    if abs_candidate.is_symlink():
+        raise ValueError("Sembolik bağlantılara izin verilmiyor.")
+
+    resolved = Path(os.path.realpath(abs_candidate))
+    if resolved.name.startswith("-") or _has_control_chars(str(resolved)):
+        raise ValueError("Geçersiz dosya yolu.")
+    if resolved.parent != root_resolved:
+        raise ValueError("Dosya önbellek dizini dışındadır.")
+    if resolved.suffix.lower() not in allowed_exts:
+        raise ValueError("Yalnızca .webm veya .m4a dosyalarına izin verilir.")
+    if must_exist and not resolved.is_file():
+        raise ValueError("Önbellek dosyası bulunamadı.")
+    return resolved
+
+
+def _detect_audio_cache_ext(content_type: str | None, url: str) -> str:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct:
+        if ct.startswith(("text/", "image/")) or ct in (
+            "application/json",
+            "application/xml",
+            "application/javascript",
+            "application/xhtml+xml",
+        ):
+            raise ValueError("Geçersiz ses içerik türü.")
+        if "webm" in ct or "opus" in ct:
+            return ".webm"
+        if "mp4" in ct or "m4a" in ct or "aac" in ct:
+            return ".m4a"
+    try:
+        parsed = urllib.parse.urlparse(url)
+        path_lower = parsed.path.lower()
+        if path_lower.endswith(".m4a"):
+            return ".m4a"
+        if path_lower.endswith(".webm"):
+            return ".webm"
+        qs = urllib.parse.parse_qs(parsed.query)
+        mime = (qs.get("mime") or [""])[0].lower()
+        if "mp4" in mime or "m4a" in mime or "aac" in mime:
+            return ".m4a"
+        if "webm" in mime or "opus" in mime:
+            return ".webm"
+    except Exception:
+        pass
+    return ".webm"
+
+
+class AudioCacheManager:
+    """Portable offline audio cache confined to <db_dir>/audio_cache/ with LRU eviction."""
+
+    def __init__(
+        self,
+        cache_dir: str | Path,
+        *,
+        max_mb: int = DEFAULT_AUDIO_CACHE_MAX_MB,
+        max_bytes: int | None = None,
+        max_file_bytes: int = _AUDIO_CACHE_MAX_FILE_BYTES,
+        http_session: requests.Session | None = None,
+        timeout: float = _AUDIO_CACHE_TIMEOUT_SECONDS,
+    ) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._max_file_bytes = int(max_file_bytes)
+        if max_bytes is not None:
+            self._max_bytes = max(0, int(max_bytes))
+            self._max_mb = max(0, int(round(self._max_bytes / (1024 * 1024))))
+        else:
+            self._max_mb = normalize_audio_cache_max_mb(max_mb)
+            self._max_bytes = self._max_mb * 1024 * 1024
+        self._http = http_session if http_session is not None else requests.Session()
+        self._timeout = float(timeout)
+        self._lock = threading.Lock()
+        self._active_downloads: set[str] = set()
+        self.cleanup_orphan_parts()
+
+    @property
+    def max_mb(self) -> int:
+        with self._lock:
+            return self._max_mb
+
+    @property
+    def max_bytes(self) -> int:
+        with self._lock:
+            return self._max_bytes
+
+    def set_max_mb(self, max_mb: int) -> int:
+        normalized = normalize_audio_cache_max_mb(max_mb)
+        with self._lock:
+            self._max_mb = normalized
+            self._max_bytes = normalized * 1024 * 1024
+        self.evict_to_limit()
+        return normalized
+
+    def _root_resolved(self) -> Path:
+        return Path(os.path.realpath(str(self.cache_dir)))
+
+    def _iter_cache_files_locked(self) -> list[tuple[Path, int, float]]:
+        root = self._root_resolved()
+        if not root.is_dir():
+            return []
+        entries: list[tuple[Path, int, float]] = []
+        try:
+            for item in root.iterdir():
+                if item.is_symlink() or not item.is_file():
+                    continue
+                if item.name.startswith("-") or _has_control_chars(item.name):
+                    continue
+                if item.suffix.lower() not in _AUDIO_CACHE_ALLOWED_EXTS:
+                    continue
+                resolved = Path(os.path.realpath(str(item)))
+                if resolved.parent != root:
+                    continue
+                try:
+                    st = resolved.stat()
+                except OSError:
+                    continue
+                entries.append((resolved, int(st.st_size), float(st.st_mtime)))
+        except OSError:
+            return []
+        return entries
+
+    def cleanup_orphan_parts(self) -> int:
+        removed = 0
+        with self._lock:
+            root = self._root_resolved()
+            if not root.is_dir():
+                return 0
+            try:
+                for item in root.iterdir():
+                    if item.is_symlink() or not item.is_file():
+                        continue
+                    if not item.name.endswith(".part"):
+                        continue
+                    resolved = Path(os.path.realpath(str(item)))
+                    if resolved.parent != root:
+                        continue
+                    try:
+                        resolved.unlink()
+                        removed += 1
+                    except OSError:
+                        continue
+            except OSError:
+                return removed
+        return removed
+
+    def _find_cached_locked(self, video_id: str) -> Path | None:
+        if not is_valid_video_id(video_id):
+            return None
+        root = self._root_resolved()
+        for ext in (".webm", ".m4a"):
+            candidate = root / f"{video_id}{ext}"
+            if not candidate.exists() and not candidate.is_symlink():
+                continue
+            try:
+                confined = _is_confined_regular_file(
+                    candidate, root, allowed_exts=_AUDIO_CACHE_ALLOWED_EXTS, must_exist=True
+                )
+                if confined.stat().st_size > 0:
+                    return confined
+            except (ValueError, OSError):
+                continue
+        return None
+
+    def has_cached(self, video_id: str) -> bool:
+        with self._lock:
+            return self._find_cached_locked(video_id) is not None
+
+    def get_cached_path(self, video_id: str, *, touch: bool = True) -> Path | None:
+        with self._lock:
+            path = self._find_cached_locked(video_id)
+            if path is not None and touch:
+                try:
+                    os.utime(path, None)
+                except OSError:
+                    pass
+            return path
+
+    def get_stats(self) -> dict[str, int]:
+        with self._lock:
+            files = self._iter_cache_files_locked()
+            total_bytes = sum(sz for _, sz, _ in files)
+            return {
+                "file_count": len(files),
+                "total_bytes": total_bytes,
+                "max_bytes": self._max_bytes,
+                "max_mb": self._max_mb,
+            }
+
+    def get_total_bytes(self) -> int:
+        return self.get_stats()["total_bytes"]
+
+    def get_file_count(self) -> int:
+        return self.get_stats()["file_count"]
+
+    def evict_to_limit(self, max_bytes: int | None = None) -> int:
+        evicted = 0
+        with self._lock:
+            limit = self._max_bytes if max_bytes is None else max(0, int(max_bytes))
+            files = self._iter_cache_files_locked()
+            total = sum(sz for _, sz, _ in files)
+            if total <= limit:
+                return 0
+            files.sort(key=lambda item: (item[2], item[0].name))
+            for path, size, _ in files:
+                if total <= limit:
+                    break
+                try:
+                    path.unlink()
+                    total -= size
+                    evicted += 1
+                except OSError:
+                    continue
+        return evicted
+
+    def remove(self, video_id: str) -> bool:
+        if not is_valid_video_id(video_id):
+            return False
+        removed = False
+        with self._lock:
+            root = self._root_resolved()
+            for ext in (".webm", ".m4a"):
+                candidate = root / f"{video_id}{ext}"
+                if candidate.is_symlink():
+                    continue
+                if candidate.is_file():
+                    try:
+                        resolved = _is_confined_regular_file(
+                            candidate, root, allowed_exts=_AUDIO_CACHE_ALLOWED_EXTS, must_exist=True
+                        )
+                        resolved.unlink()
+                        removed = True
+                    except (ValueError, OSError):
+                        continue
+        return removed
+
+    def clear(self) -> int:
+        removed = 0
+        with self._lock:
+            for path, _, _ in self._iter_cache_files_locked():
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    continue
+        removed += self.cleanup_orphan_parts()
+        return removed
+
+    def _open_allowed_stream(
+        self, url: str, *, user_agent: str | None = None
+    ) -> tuple[requests.Response, str]:
+        current = url.strip() if isinstance(url, str) else ""
+        if not is_allowed_stream_url(current):
+            raise ValueError("Yalnızca güvenilir HTTPS ses akışları önbelleğe alınabilir.")
+
+        headers: dict[str, str] = {}
+        ua = user_agent or user_agent_for_stream_url(current)
+        if ua and not _has_control_chars(ua) and not ua.strip().startswith("-"):
+            headers["User-Agent"] = ua.strip()
+
+        for _ in range(_AUDIO_CACHE_MAX_REDIRECTS + 1):
+            resp = self._http.get(
+                current,
+                headers=headers,
+                timeout=self._timeout,
+                stream=True,
+                allow_redirects=False,
+            )
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("Location")
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                if not loc or not isinstance(loc, str) or _has_control_chars(loc):
+                    raise ValueError("Geçersiz yönlendirme adresi.")
+                next_url = urllib.parse.urljoin(current, loc.strip())
+                if not is_allowed_stream_url(next_url):
+                    raise ValueError("Güvenilmeyen yönlendirme adresi engellendi.")
+                current = next_url
+                continue
+            if resp.status_code != 200:
+                status = resp.status_code
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                raise RuntimeError(f"Ses indirilemedi (HTTP {status}).")
+            return resp, current
+        raise RuntimeError("Çok fazla yönlendirme.")
+
+    def download_track(
+        self,
+        video_id: str,
+        url: str,
+        *,
+        user_agent: str | None = None,
+    ) -> Path:
+        if not is_valid_video_id(video_id):
+            raise ValueError("Geçersiz video kimliği.")
+        if not is_allowed_stream_url(url):
+            raise ValueError("Yalnızca güvenilir HTTPS ses akışları önbelleğe alınabilir.")
+
+        with self._lock:
+            if self._max_bytes <= 0:
+                raise ValueError("Çevrimdışı önbellek kapalı (0 MB).")
+            max_allowed_bytes = min(self._max_file_bytes, self._max_bytes)
+            if video_id in self._active_downloads:
+                raise RuntimeError("Bu şarkı zaten indiriliyor.")
+            self._active_downloads.add(video_id)
+
+        part_path: Path | None = None
+        resp: requests.Response | None = None
+        try:
+            resp, final_url = self._open_allowed_stream(url, user_agent=user_agent)
+            cl_raw = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
+            if cl_raw is not None:
+                try:
+                    declared = int(str(cl_raw).strip())
+                except ValueError:
+                    declared = -1
+                if declared > self._max_file_bytes:
+                    raise ValueError("Dosya boyutu 60 MiB sınırını aşıyor.")
+                if declared > max_allowed_bytes:
+                    raise ValueError("Dosya boyutu önbellek limitini aşıyor.")
+
+            content_type = resp.headers.get("Content-Type") if getattr(resp, "headers", None) else None
+            ext = _detect_audio_cache_ext(content_type, final_url)
+            root = self._root_resolved()
+            root.mkdir(parents=True, exist_ok=True)
+            final_path = root / f"{video_id}{ext}"
+            part_path = root / f"{video_id}{ext}.part"
+            if part_path.is_symlink() or final_path.is_symlink():
+                raise ValueError("Sembolik bağlantılara izin verilmiyor.")
+            if Path(os.path.realpath(str(part_path))).parent != root:
+                raise ValueError("Geçersiz önbellek yolu.")
+
+            total_read = 0
+            with open(part_path, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=_AUDIO_CACHE_CHUNK_BYTES):
+                    if not chunk:
+                        continue
+                    total_read += len(chunk)
+                    if total_read > self._max_file_bytes:
+                        raise ValueError("Dosya boyutu 60 MiB sınırını aşıyor.")
+                    if total_read > max_allowed_bytes:
+                        raise ValueError("Dosya boyutu önbellek limitini aşıyor.")
+                    fh.write(chunk)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+
+            if total_read <= 0:
+                raise RuntimeError("İndirilen ses dosyası boş.")
+
+            os.replace(part_path, final_path)
+            part_path = None
+            os.utime(final_path, None)
+
+            # Remove stale alternate-extension copy of the same video_id
+            for other_ext in _AUDIO_CACHE_ALLOWED_EXTS:
+                if other_ext == ext:
+                    continue
+                other = root / f"{video_id}{other_ext}"
+                if other.is_file() and not other.is_symlink():
+                    try:
+                        other.unlink()
+                    except OSError:
+                        pass
+
+            self.evict_to_limit()
+            return _is_confined_regular_file(
+                final_path, root, allowed_exts=_AUDIO_CACHE_ALLOWED_EXTS, must_exist=True
+            )
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            if part_path is not None:
+                try:
+                    if not part_path.is_symlink() and part_path.exists():
+                        part_path.unlink()
+                except OSError:
+                    pass
+            with self._lock:
+                self._active_downloads.discard(video_id)
+
+
+@dataclass(frozen=True)
+class LyricLine:
+    time_seconds: float
+    text: str
+
+
+@dataclass(frozen=True)
+class LyricsResult:
+    synced_lines: tuple[LyricLine, ...] = ()
+    plain_lyrics: str | None = None
+    source: str = "lrclib"
+    instrumental: bool = False
+
+    @property
+    def has_synced(self) -> bool:
+        return bool(self.synced_lines)
+
+    @property
+    def has_any(self) -> bool:
+        return bool(self.synced_lines) or bool(self.plain_lyrics and self.plain_lyrics.strip())
+
+
+def parse_lrc(lrc: str | None) -> list[LyricLine]:
+    """Parse LRC synced lyrics supporting multi-tags, millis, metadata skipping, and malformed lines."""
+    if not isinstance(lrc, str) or not lrc:
+        return []
+    cleaned = lrc.replace("\x00", "")
+    parsed: list[tuple[float, int, str]] = []
+    seq = 0
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        matches = list(_LRC_TAG_RE.finditer(line))
+        if not matches:
+            # Skip metadata headers like [ar:...], [ti:...], [offset:...] and untagged lines
+            continue
+        # Only consume contiguous leading timestamp tags (supports [00:10][01:20]text)
+        leading_matches: list[re.Match[str]] = []
+        cursor = 0
+        for m in matches:
+            if m.start() != cursor:
+                break
+            leading_matches.append(m)
+            cursor = m.end()
+        if not leading_matches:
+            continue
+        text = line[cursor:].strip()
+        if not text:
+            continue
+        for m in leading_matches:
+            try:
+                mins = int(m.group(1))
+                secs = int(m.group(2))
+                frac_str = m.group(3)
+                if mins < 0 or secs < 0 or secs >= 60:
+                    continue
+                frac = 0.0
+                if frac_str is not None:
+                    frac = int(frac_str) / (10 ** len(frac_str))
+                ts = mins * 60.0 + secs + frac
+                if not math.isfinite(ts) or ts < 0.0:
+                    continue
+                parsed.append((ts, seq, text))
+                seq += 1
+            except (TypeError, ValueError):
+                continue
+    parsed.sort(key=lambda item: (item[0], item[1]))
+    return [LyricLine(time_seconds=ts, text=txt) for ts, _, txt in parsed]
+
+
+def active_lyric_line_index(lines: Sequence[LyricLine], position_s: float) -> int:
+    """Binary search for the active lyric line index at position_s; returns -1 before first line."""
+    if not lines or isinstance(position_s, bool):
+        return -1
+    try:
+        pos = float(position_s)
+    except (TypeError, ValueError):
+        return -1
+    if not math.isfinite(pos) or pos < 0.0:
+        return -1
+    times = [line.time_seconds for line in lines]
+    idx = bisect.bisect_right(times, pos) - 1
+    return idx if idx >= 0 else -1
+
+
+class LyricsClient:
+    """On-demand LRCLIB synced lyrics client with bounded LRU cache and hard byte cap."""
+
+    def __init__(
+        self,
+        *,
+        http_session: requests.Session | None = None,
+        timeout: float = _LYRICS_TIMEOUT_SECONDS,
+        max_bytes: int = _LYRICS_MAX_BYTES,
+        cache_max_entries: int = _LYRICS_CACHE_MAX_ENTRIES,
+    ) -> None:
+        self._http = http_session if http_session is not None else requests.Session()
+        self._timeout = float(timeout)
+        self._max_bytes = int(max_bytes)
+        self._cache_max_entries = max(1, int(cache_max_entries))
+        self._cache: OrderedDict[tuple[str, str, int], LyricsResult] = OrderedDict()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _clean_plain(value: object) -> str | None:
+        if not isinstance(value, str):
+            return None
+        cleaned = value.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        return cleaned or None
+
+    @classmethod
+    def _build_result(cls, item: dict) -> LyricsResult:
+        instrumental = bool(item.get("instrumental"))
+        synced_raw = item.get("syncedLyrics")
+        plain_raw = item.get("plainLyrics")
+        synced = tuple(parse_lrc(synced_raw)) if isinstance(synced_raw, str) else ()
+        plain = cls._clean_plain(plain_raw)
+        return LyricsResult(
+            synced_lines=synced,
+            plain_lyrics=plain,
+            source="lrclib",
+            instrumental=instrumental,
+        )
+
+    def _get_json_capped(self, url: str, params: dict[str, str]) -> tuple[int, object]:
+        resp: requests.Response | None = None
+        try:
+            resp = self._http.get(
+                url,
+                params=params,
+                headers={"User-Agent": f"YTM-Terminal/{APP_VERSION}"},
+                timeout=self._timeout,
+                stream=True,
+                allow_redirects=False,
+            )
+            status = resp.status_code
+            if status != 200:
+                return status, None
+            body = _read_capped_response_bytes(resp, self._max_bytes)
+            return 200, json.loads(body.decode("utf-8"))
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+    @classmethod
+    def _pick_search_candidate(
+        cls,
+        items: object,
+        duration_seconds: int | None,
+    ) -> LyricsResult | None:
+        if not isinstance(items, list) or not items:
+            return None
+        candidates: list[tuple[int, float, LyricsResult]] = []
+        target_dur = float(duration_seconds) if (duration_seconds and duration_seconds > 0) else None
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            cand_dur_raw = entry.get("duration")
+            diff = 0.0
+            if target_dur is not None:
+                if isinstance(cand_dur_raw, bool) or cand_dur_raw is None:
+                    continue
+                try:
+                    cand_dur = float(cand_dur_raw)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(cand_dur):
+                    continue
+                diff = abs(cand_dur - target_dur)
+                if diff > _LYRICS_DURATION_TOLERANCE_SECONDS:
+                    continue
+            res = cls._build_result(entry)
+            if not res.has_any and not res.instrumental:
+                continue
+            priority = 0 if res.has_synced else (1 if res.plain_lyrics else 2)
+            candidates.append((priority, diff, res))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return candidates[0][2]
+
+    def fetch_lyrics(
+        self,
+        title: str,
+        artist: str,
+        duration_seconds: int | None = None,
+    ) -> LyricsResult:
+        """Fetch lyrics on-demand from LRCLIB (/api/get with /api/search ±4s fallback)."""
+        clean_title = (title or "").replace("\x00", "").strip()
+        clean_artist = (artist or "").replace("\x00", "").strip()
+        if not clean_title:
+            return LyricsResult(source="lrclib")
+
+        dur_int = int(duration_seconds) if (duration_seconds and duration_seconds > 0) else 0
+        key = (clean_title.lower(), clean_artist.lower(), dur_int)
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                return cached
+
+        result: LyricsResult | None = None
+        saw_network_error = False
+
+        # 1. Exact lookup via /api/get
+        get_params: dict[str, str] = {
+            "track_name": clean_title,
+            "artist_name": clean_artist,
+        }
+        if dur_int > 0:
+            get_params["duration"] = str(dur_int)
+        try:
+            status, payload = self._get_json_capped(_LYRICS_API_GET_URL, get_params)
+            if status == 200 and isinstance(payload, dict):
+                cand = self._build_result(payload)
+                if cand.has_any or cand.instrumental:
+                    result = cand
+        except Exception:
+            saw_network_error = True
+
+        # 2. Fallback via /api/search with ±4s duration matching
+        if result is None or (not result.has_synced and not result.instrumental):
+            try:
+                status, payload = self._get_json_capped(
+                    _LYRICS_API_SEARCH_URL,
+                    {"track_name": clean_title, "artist_name": clean_artist},
+                )
+                if status == 200:
+                    fallback = self._pick_search_candidate(
+                        payload, dur_int if dur_int > 0 else None
+                    )
+                    if fallback is not None:
+                        if result is None or (fallback.has_synced and not result.has_synced):
+                            result = fallback
+            except Exception:
+                saw_network_error = True
+
+        final_res = result if result is not None else LyricsResult(source="lrclib")
+        if result is not None or not saw_network_error:
+            with self._lock:
+                self._cache[key] = final_res
+                self._cache.move_to_end(key)
+                while len(self._cache) > self._cache_max_entries:
+                    self._cache.popitem(last=False)
+        return final_res
 
 
 def sanitize_error_message(message: object, max_len: int = 160) -> str:
@@ -2269,10 +3218,17 @@ def find_ffplay() -> str | None:
 class AudioPlayerProcess:
     """Lightweight ffplay subprocess wrapper with pause/resume/seek tracking."""
 
-    def __init__(self, on_complete: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self,
+        on_complete: Callable[[], None] | None = None,
+        cache_dir: str | Path | None = None,
+    ) -> None:
         self._proc: subprocess.Popen | None = None
         self._on_complete = on_complete
+        self._cache_dir: Path | None = Path(cache_dir) if cache_dir is not None else None
         self._url: str | None = None
+        self._local_path: str | None = None
+        self._local_allowed_dir: Path | None = None
         self._user_agent: str | None = None
         self._volume_filter: str | None = None
         self._start_offset: float = 0.0
@@ -2313,6 +3269,77 @@ class AudioPlayerProcess:
         if not _LOUDNESS_FILTER_RE.fullmatch(cleaned):
             raise ValueError("Geçersiz ses filtresi.")
         return cleaned
+
+    def play_local_file(
+        self,
+        path: str | Path,
+        *,
+        allowed_dir: str | Path | None = None,
+        start_seconds: float = 0.0,
+        volume_filter: str | None = None,
+    ) -> None:
+        root_dir = allowed_dir if allowed_dir is not None else self._cache_dir
+        if root_dir is None:
+            raise ValueError("Önbellek dizini tanımlı değil.")
+        resolved_path = _is_confined_regular_file(
+            path,
+            root_dir,
+            allowed_exts=_AUDIO_CACHE_ALLOWED_EXTS,
+            must_exist=True,
+        )
+        safe_af = self._validate_volume_filter(volume_filter)
+        ffplay = find_ffplay()
+        if not ffplay:
+            raise RuntimeError("ffplay.exe not found in app folder or PATH")
+
+        resolved_root = Path(os.path.realpath(os.fspath(root_dir)))
+        with self._lock:
+            self._stop_proc_locked()
+            self._generation += 1
+            gen = self._generation
+            self._url = None
+            self._local_path = str(resolved_path)
+            self._local_allowed_dir = resolved_root
+            self._user_agent = None
+            self._volume_filter = safe_af
+            self._start_offset = max(0.0, start_seconds)
+            self._started_at = time.monotonic()
+            self._paused = False
+            self._playing = True
+
+            cmd = [
+                ffplay,
+                "-nodisp",
+                "-autoexit",
+                "-vn",
+                "-sn",
+                "-dn",
+                "-threads",
+                "1",
+                "-loglevel",
+                "quiet",
+                "-protocol_whitelist",
+                "file",
+            ]
+            if safe_af:
+                cmd.extend(["-af", safe_af])
+            if self._start_offset > 0.0:
+                cmd.extend(["-ss", f"{self._start_offset:.1f}"])
+            cmd.extend(["-i", str(resolved_path)])
+            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+            proc = self._proc
+
+        threading.Thread(
+            target=self._watch_proc,
+            args=(proc, gen),
+            daemon=True,
+        ).start()
 
     def play_url(
         self,
@@ -2355,6 +3382,8 @@ class AudioPlayerProcess:
             self._generation += 1
             gen = self._generation
             self._url = clean_url
+            self._local_path = None
+            self._local_allowed_dir = None
             self._user_agent = safe_ua
             self._volume_filter = safe_af
             self._start_offset = max(0.0, start_seconds)
@@ -2420,7 +3449,7 @@ class AudioPlayerProcess:
 
     def toggle_pause(self) -> bool:
         with self._lock:
-            if not self._url or (not self._playing and not self._paused):
+            if (not self._url and not self._local_path) or (not self._playing and not self._paused):
                 return False
             if not self._paused:
                 self._start_offset += time.monotonic() - self._started_at
@@ -2428,10 +3457,20 @@ class AudioPlayerProcess:
                 self._stop_proc_locked()
                 return False
             url = self._url
+            local_path = self._local_path
+            local_root = self._local_allowed_dir
             offset = self._start_offset
             ua = self._user_agent
             af = self._volume_filter
-        self.play_url(url, start_seconds=offset, user_agent=ua, volume_filter=af)
+        if local_path:
+            self.play_local_file(
+                local_path,
+                allowed_dir=local_root,
+                start_seconds=offset,
+                volume_filter=af,
+            )
+        elif url:
+            self.play_url(url, start_seconds=offset, user_agent=ua, volume_filter=af)
         return True
 
     def set_volume_filter(self, volume_filter: str | None) -> None:
@@ -2440,19 +3479,43 @@ class AudioPlayerProcess:
             if safe_af == self._volume_filter:
                 return
             self._volume_filter = safe_af
-            should_restart = self._playing and not self._paused and bool(self._url)
+            has_source = bool(self._url or self._local_path)
+            should_restart = self._playing and not self._paused and has_source
             url = self._url
+            local_path = self._local_path
+            local_root = self._local_allowed_dir
             ua = self._user_agent
-            offset = max(0.0, self._start_offset + (time.monotonic() - self._started_at)) if should_restart else 0.0
-        if should_restart and url:
-            self.play_url(url, start_seconds=offset, user_agent=ua, volume_filter=safe_af)
+            offset = (
+                max(0.0, self._start_offset + (time.monotonic() - self._started_at))
+                if should_restart
+                else 0.0
+            )
+        if should_restart:
+            if local_path:
+                self.play_local_file(
+                    local_path,
+                    allowed_dir=local_root,
+                    start_seconds=offset,
+                    volume_filter=safe_af,
+                )
+            elif url:
+                self.play_url(url, start_seconds=offset, user_agent=ua, volume_filter=safe_af)
 
     def seek(self, seconds: float) -> None:
         with self._lock:
             url = self._url
+            local_path = self._local_path
+            local_root = self._local_allowed_dir
             ua = self._user_agent
             af = self._volume_filter
-        if url:
+        if local_path:
+            self.play_local_file(
+                local_path,
+                allowed_dir=local_root,
+                start_seconds=max(0.0, seconds),
+                volume_filter=af,
+            )
+        elif url:
             self.play_url(url, start_seconds=max(0.0, seconds), user_agent=ua, volume_filter=af)
 
     def stop(self) -> None:
@@ -2461,6 +3524,8 @@ class AudioPlayerProcess:
             self._playing = False
             self._paused = False
             self._start_offset = 0.0
+            self._local_path = None
+            self._local_allowed_dir = None
             self._stop_proc_locked()
 
     def _stop_proc_locked(self) -> None:

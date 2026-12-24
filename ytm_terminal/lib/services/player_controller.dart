@@ -10,8 +10,11 @@ import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../models/track.dart';
+import 'audio_cache_service.dart';
 import 'google_sync_service.dart';
 import 'local_store.dart';
+import 'lyrics_service.dart';
+import 'sponsorblock_service.dart';
 import 'stream_service.dart';
 import 'update_service.dart';
 import 'ytm_client.dart';
@@ -119,6 +122,10 @@ class PlayerController extends ChangeNotifier {
   static const String prefRepeatMode = 'repeat_mode';
   static const String prefLoudnessNormalization =
       'loudness_normalization_enabled';
+  static const String prefSponsorBlockMode = 'sponsorblock_mode';
+  static const String prefAudioCacheMaxMb = 'audio_cache_max_mb';
+  static const int defaultAudioCacheMaxMb = 500;
+  static const List<int> audioCacheLimitOptionsMb = [0, 200, 500, 1024];
   static final RegExp youtubeVideoIdRegex = RegExp(r'^[A-Za-z0-9_-]{6,32}$');
   static const Set<String> _allowedYoutubeHosts = {
     'youtube.com',
@@ -146,6 +153,9 @@ class PlayerController extends ChangeNotifier {
   final GoogleSyncService googleSyncService;
   final SecureVault _secureVault;
   final UpdateService updateService;
+  final SponsorBlockService sponsorBlockService;
+  final AudioCacheService audioCacheService;
+  final LyricsService lyricsService;
   final AudioPlayer _player;
 
   TerminalAudioHandler? _audioHandler;
@@ -210,6 +220,16 @@ class PlayerController extends ChangeNotifier {
   bool _sleepTimerEndOfTrack = false;
   final ValueNotifier<Duration?> _sleepTimerRemainingNotifier =
       ValueNotifier<Duration?>(null);
+  SponsorBlockMode _sponsorBlockMode = SponsorBlockMode.prompt;
+  List<SkipSegment> _currentSkipSegments = const [];
+  final Set<String> _skippedSegmentUuids = <String>{};
+  final ValueNotifier<SkipSegment?> _activeSkipSegmentNotifier =
+      ValueNotifier<SkipSegment?>(null);
+  int _audioCacheMaxMb = defaultAudioCacheMaxMb;
+  int _audioCacheBytes = 0;
+  bool _isCurrentTrackCached = false;
+  bool _isCachingTrack = false;
+  double _cacheDownloadProgress = 0.0;
   String? _statusMessage;
   String? _currentAudioQualityLabel;
 
@@ -220,6 +240,9 @@ class PlayerController extends ChangeNotifier {
     GoogleSyncService? googleSyncService,
     SecureVault? secureVault,
     UpdateService? updateService,
+    SponsorBlockService? sponsorBlockService,
+    AudioCacheService? audioCacheService,
+    LyricsService? lyricsService,
     AudioPlayer? player,
   })  : ytmClient = ytmClient ?? YtmClient(),
         streamService = streamService ?? StreamService(),
@@ -227,6 +250,9 @@ class PlayerController extends ChangeNotifier {
         googleSyncService = googleSyncService ?? GoogleSyncService(),
         _secureVault = secureVault ?? (googleSyncService?.vault ?? InMemorySecureVault()),
         updateService = updateService ?? UpdateService(),
+        sponsorBlockService = sponsorBlockService ?? SponsorBlockService(),
+        audioCacheService = audioCacheService ?? AudioCacheService(),
+        lyricsService = lyricsService ?? LyricsService(),
         _player = player ??
             AudioPlayer(
               audioLoadConfiguration: const AudioLoadConfiguration(
@@ -309,6 +335,14 @@ class PlayerController extends ChangeNotifier {
       _sleepTimerRemainingNotifier;
   bool get hasSleepTimer =>
       _sleepTimerEndOfTrack || _sleepTimerRemainingNotifier.value != null;
+  SponsorBlockMode get sponsorBlockMode => _sponsorBlockMode;
+  ValueListenable<SkipSegment?> get activeSkipSegment =>
+      _activeSkipSegmentNotifier;
+  int get audioCacheMaxMb => _audioCacheMaxMb;
+  int get audioCacheBytes => _audioCacheBytes;
+  bool get isCurrentTrackCached => _isCurrentTrackCached;
+  bool get isCachingCurrentTrack => _isCachingTrack;
+  double get cacheDownloadProgress => _cacheDownloadProgress;
   String? get statusMessage => _statusMessage;
   String? get currentAudioQualityLabel => _currentAudioQualityLabel;
   UpdateInfo? get availableUpdate => _availableUpdate;
@@ -345,20 +379,7 @@ class PlayerController extends ChangeNotifier {
       }
     }
 
-    _posSub = _player.positionStream.listen((pos) {
-      _position = pos;
-      if (!_disposed) {
-        _positionNotifier.value = pos;
-      }
-      final sec = pos.inSeconds;
-      if (pos == Duration.zero ||
-          sec != _lastNotifiedPositionSec ||
-          (pos - _lastNotifiedPosition).abs() >= const Duration(seconds: 1)) {
-        _lastNotifiedPosition = pos;
-        _lastNotifiedPositionSec = sec;
-        notifyListeners();
-      }
-    });
+    _posSub = _player.positionStream.listen(_handlePositionTick);
     _durSub = _player.durationStream.listen((dur) {
       if (dur != null && dur != _duration) {
         _duration = dur;
@@ -397,6 +418,7 @@ class PlayerController extends ChangeNotifier {
     // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
     unawaited(streamService.warmUp());
     await _loadPlaybackPrefs();
+    unawaited(refreshAudioCacheState());
     await refreshLibrary();
     await _checkPendingDeviceBackup();
     await _migrateLegacyGithubToken();
@@ -464,9 +486,302 @@ class PlayerController extends ChangeNotifier {
           defaultValue: true,
         );
       }
+      final rawSb = (await localStore.getPref(prefSponsorBlockMode))?.trim();
+      _sponsorBlockMode = parseSponsorBlockMode(rawSb);
+      final rawCacheMb =
+          (await localStore.getPref(prefAudioCacheMaxMb))?.trim();
+      _audioCacheMaxMb = parseAudioCacheMaxMb(rawCacheMb);
+      await audioCacheService.setMaxBytes(_audioCacheMaxMb * 1024 * 1024);
     } catch (_) {
       // Non-fatal: keep defaults if prefs read fails.
     }
+  }
+
+  static int parseAudioCacheMaxMb(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return defaultAudioCacheMaxMb;
+    final parsed = int.tryParse(raw.trim());
+    if (parsed == null || parsed < 0) return defaultAudioCacheMaxMb;
+    return parsed;
+  }
+
+  void _handlePositionTick(Duration pos) {
+    _position = pos;
+    if (!_disposed) {
+      _positionNotifier.value = pos;
+      _updateSponsorBlockForPosition(pos);
+    }
+    final sec = pos.inSeconds;
+    if (pos == Duration.zero ||
+        sec != _lastNotifiedPositionSec ||
+        (pos - _lastNotifiedPosition).abs() >= const Duration(seconds: 1)) {
+      _lastNotifiedPosition = pos;
+      _lastNotifiedPositionSec = sec;
+      notifyListeners();
+    }
+  }
+
+  @visibleForTesting
+  void debugHandlePosition(Duration pos) => _handlePositionTick(pos);
+
+  void _resetSponsorBlockForTrack() {
+    _currentSkipSegments = const [];
+    _skippedSegmentUuids.clear();
+    if (!_disposed && _activeSkipSegmentNotifier.value != null) {
+      _activeSkipSegmentNotifier.value = null;
+    }
+  }
+
+  Future<void> _fetchSponsorBlockSegmentsAsync(String videoId, int gen) async {
+    if (_disposed || _sponsorBlockMode == SponsorBlockMode.off) return;
+    try {
+      final segments = await sponsorBlockService.fetchSegments(videoId);
+      if (_disposed || gen != _playGeneration) return;
+      _currentSkipSegments = segments;
+      _updateSponsorBlockForPosition(_position);
+    } catch (_) {
+      // SponsorBlock is fail-open; never interrupt playback.
+    }
+  }
+
+  void _updateSponsorBlockForPosition(Duration pos) {
+    if (_disposed ||
+        _sponsorBlockMode == SponsorBlockMode.off ||
+        _currentSkipSegments.isEmpty ||
+        currentTrack == null) {
+      if (_activeSkipSegmentNotifier.value != null) {
+        _activeSkipSegmentNotifier.value = null;
+      }
+      return;
+    }
+    final seg = SponsorBlockService.activeSegmentAt(
+      _currentSkipSegments,
+      pos,
+      _skippedSegmentUuids,
+    );
+    if (seg == null) {
+      if (_activeSkipSegmentNotifier.value != null) {
+        _activeSkipSegmentNotifier.value = null;
+      }
+      return;
+    }
+    if (_sponsorBlockMode == SponsorBlockMode.auto) {
+      // Mark UUID before seeking so auto-skip runs at most once per segment.
+      _skippedSegmentUuids.add(seg.uuid);
+      if (_activeSkipSegmentNotifier.value != null) {
+        _activeSkipSegmentNotifier.value = null;
+      }
+      _statusMessage = '${seg.displayLabel} otomatik atlandı';
+      unawaited(_player.seek(seg.end).catchError((_) {}));
+      return;
+    }
+    if (_activeSkipSegmentNotifier.value != seg) {
+      _activeSkipSegmentNotifier.value = seg;
+    }
+  }
+
+  Future<void> setSponsorBlockMode(SponsorBlockMode mode) async {
+    _sponsorBlockMode = mode;
+    final label = switch (mode) {
+      SponsorBlockMode.off => 'Kapalı',
+      SponsorBlockMode.prompt => 'Sor',
+      SponsorBlockMode.auto => 'Otomatik',
+    };
+    _statusMessage = 'SponsorBlock: $label';
+    if (mode == SponsorBlockMode.off) {
+      if (!_disposed && _activeSkipSegmentNotifier.value != null) {
+        _activeSkipSegmentNotifier.value = null;
+      }
+    } else {
+      final track = currentTrack;
+      if (track != null && _currentSkipSegments.isEmpty) {
+        unawaited(_fetchSponsorBlockSegmentsAsync(track.videoId, _playGeneration));
+      } else {
+        _updateSponsorBlockForPosition(_position);
+      }
+    }
+    notifyListeners();
+    try {
+      await localStore.setPref(prefSponsorBlockMode, mode.name);
+    } catch (_) {
+      // Non-fatal persistence failure.
+    }
+  }
+
+  Future<void> cycleSponsorBlockMode() {
+    final next = switch (_sponsorBlockMode) {
+      SponsorBlockMode.off => SponsorBlockMode.prompt,
+      SponsorBlockMode.prompt => SponsorBlockMode.auto,
+      SponsorBlockMode.auto => SponsorBlockMode.off,
+    };
+    return setSponsorBlockMode(next);
+  }
+
+  Future<void> skipActiveSegment() async {
+    final seg = _activeSkipSegmentNotifier.value;
+    if (seg == null) return;
+    _skippedSegmentUuids.add(seg.uuid);
+    _activeSkipSegmentNotifier.value = null;
+    _statusMessage = '${seg.displayLabel} atlandı';
+    try {
+      await _player.seek(seg.end);
+    } catch (_) {
+      // Non-fatal seek error.
+    }
+  }
+
+  void dismissActiveSegment() {
+    final seg = _activeSkipSegmentNotifier.value;
+    if (seg == null) return;
+    _skippedSegmentUuids.add(seg.uuid);
+    _activeSkipSegmentNotifier.value = null;
+  }
+
+  Future<void> refreshAudioCacheState() async {
+    try {
+      await audioCacheService.init();
+      final total = await audioCacheService.getTotalBytes();
+      final track = currentTrack;
+      final cachedNow = track != null
+          ? await audioCacheService.isCached(track.videoId)
+          : false;
+      if (_disposed) return;
+      final changed =
+          total != _audioCacheBytes || cachedNow != _isCurrentTrackCached;
+      _audioCacheBytes = total;
+      _isCurrentTrackCached = cachedNow;
+      if (changed) notifyListeners();
+    } catch (_) {
+      // Non-fatal: cache dir may be unavailable in headless tests.
+    }
+  }
+
+  Future<bool> isTrackCached(String videoId) {
+    return audioCacheService.isCached(videoId).catchError((_) => false);
+  }
+
+  Future<void> setAudioCacheMaxMb(int maxMb) async {
+    final cleanMb = maxMb < 0 ? 0 : maxMb;
+    _audioCacheMaxMb = cleanMb;
+    _statusMessage = cleanMb == 0
+        ? 'Çevrimdışı önbellek kapatıldı'
+        : 'Önbellek limiti: ${cleanMb >= 1024 ? "${cleanMb ~/ 1024} GB" : "$cleanMb MB"}';
+    try {
+      await audioCacheService.setMaxBytes(cleanMb * 1024 * 1024);
+      _audioCacheBytes = await audioCacheService.getTotalBytes();
+      final track = currentTrack;
+      _isCurrentTrackCached = track != null
+          ? await audioCacheService.isCached(track.videoId)
+          : false;
+    } catch (_) {
+      // Non-fatal cache resize failure.
+    }
+    notifyListeners();
+    try {
+      await localStore.setPref(prefAudioCacheMaxMb, cleanMb.toString());
+    } catch (_) {
+      // Non-fatal persistence failure.
+    }
+  }
+
+  Future<bool> cacheCurrentTrack() async {
+    final track = currentTrack;
+    if (track == null) return false;
+    if (_audioCacheMaxMb <= 0) {
+      _statusMessage = 'Çevrimdışı önbellek ayarlardan kapalı';
+      notifyListeners();
+      return false;
+    }
+    if (_isCachingTrack) return false;
+
+    try {
+      if (await audioCacheService.isCached(track.videoId)) {
+        _isCurrentTrackCached = true;
+        _audioCacheBytes = await audioCacheService.getTotalBytes();
+        notifyListeners();
+        return true;
+      }
+    } catch (_) {}
+
+    _isCachingTrack = true;
+    _cacheDownloadProgress = 0.0;
+    notifyListeners();
+
+    try {
+      final sources = await streamService.resolveAudioSources(
+        track.videoId,
+        lowDataMode: _lowDataMode,
+      );
+      for (final source in sources) {
+        if (!LocalStreamProxy.isAllowedUpstreamUrl(source.url)) continue;
+        final mime = source.cleanMimeType;
+        if (AudioCacheService.extensionForMimeType(mime) == null) continue;
+        final entry = await audioCacheService.cacheStreamFromUrl(
+          track.videoId,
+          source.url,
+          mimeType: mime,
+          userAgent: source.effectiveUserAgent,
+          urlValidator: LocalStreamProxy.isAllowedUpstreamUrl,
+          onProgress: (p) {
+            if (_disposed) return;
+            _cacheDownloadProgress = p.clamp(0.0, 1.0);
+          },
+        );
+        if (entry != null) {
+          if (_disposed) return true;
+          _audioCacheBytes = await audioCacheService.getTotalBytes();
+          if (currentTrack?.videoId == track.videoId) {
+            _isCurrentTrackCached = true;
+          }
+          _statusMessage = 'Çevrimdışı önbelleğe kaydedildi: ${track.title}';
+          return true;
+        }
+      }
+      if (!_disposed) {
+        _statusMessage = 'Önbelleğe kaydetme başarısız';
+      }
+      return false;
+    } catch (e) {
+      if (!_disposed) {
+        _statusMessage =
+            'Önbelleğe kaydetme hatası: ${sanitizeErrorMessage(e)}';
+      }
+      return false;
+    } finally {
+      if (!_disposed) {
+        _isCachingTrack = false;
+        _cacheDownloadProgress = 0.0;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> clearAudioCache() async {
+    try {
+      await audioCacheService.clear();
+    } catch (_) {
+      // Non-fatal clear error.
+    }
+    _audioCacheBytes = 0;
+    _isCurrentTrackCached = false;
+    _statusMessage = 'Çevrimdışı önbellek temizlendi';
+    notifyListeners();
+  }
+
+  /// On-demand lyrics fetch from LRCLIB (never called automatically in background).
+  Future<LyricsResult?> fetchCurrentLyrics({bool forceRefresh = false}) {
+    final track = currentTrack;
+    if (track == null) return Future<LyricsResult?>.value(null);
+    final dur = _duration > Duration.zero
+        ? _duration
+        : (track.durationSeconds != null
+            ? Duration(seconds: track.durationSeconds!)
+            : null);
+    return lyricsService.fetchLyrics(
+      title: track.title,
+      artist: track.artist,
+      duration: dur,
+      forceRefresh: forceRefresh,
+    );
   }
 
   static RepeatMode parseRepeatMode(String? raw) {
@@ -1606,33 +1921,62 @@ class PlayerController extends ChangeNotifier {
     }
     _currentAudioQualityLabel = null;
     _currentLoudnessDb = null;
+    _isCurrentTrackCached = false;
+    _resetSponsorBlockForTrack();
     _duration = track.durationSeconds != null
         ? Duration(seconds: track.durationSeconds!)
         : Duration.zero;
     _statusMessage = 'resolving stream: ${track.title}';
     notifyListeners();
 
+    // Fetch SponsorBlock skip segments in background without delaying playback.
+    unawaited(_fetchSponsorBlockSegmentsAsync(track.videoId, gen));
+
     try {
       _audioHandler?.setTrack(track);
       Object? lastErr;
       var loaded = false;
 
+      // Prefer verified offline cached audio file (zero network / radio battery).
       try {
-        final proxyUri = await streamService.getProxyStreamUri(
-          track.videoId,
-          lowDataMode: _lowDataMode,
-        );
+        final cached = await audioCacheService.getCached(track.videoId);
         if (gen != _playGeneration || _disposed) return;
-        _currentAudioQualityLabel = streamService.getCachedQualityLabel(
-          track.videoId,
-          lowDataMode: _lowDataMode,
-        );
-        _currentLoudnessDb = streamService.getCachedLoudnessDb(track.videoId);
-        await _applyCurrentVolume();
-        await _player.setAudioSource(AudioSource.uri(proxyUri));
-        loaded = true;
-      } catch (err) {
-        lastErr = err;
+        if (cached != null) {
+          try {
+            _currentLoudnessDb = streamService.getCachedLoudnessDb(track.videoId);
+            await _applyCurrentVolume();
+            await _player.setAudioSource(AudioSource.file(cached.file.path));
+            _isCurrentTrackCached = true;
+            _currentAudioQualityLabel = 'ÇEVRİMDIŞI';
+            loaded = true;
+          } catch (err) {
+            lastErr = err;
+            _isCurrentTrackCached = false;
+            unawaited(audioCacheService.remove(track.videoId));
+          }
+        }
+      } catch (_) {
+        // Ignore cache lookup failure and fall back to normal streaming.
+      }
+
+      if (!loaded) {
+        try {
+          final proxyUri = await streamService.getProxyStreamUri(
+            track.videoId,
+            lowDataMode: _lowDataMode,
+          );
+          if (gen != _playGeneration || _disposed) return;
+          _currentAudioQualityLabel = streamService.getCachedQualityLabel(
+            track.videoId,
+            lowDataMode: _lowDataMode,
+          );
+          _currentLoudnessDb = streamService.getCachedLoudnessDb(track.videoId);
+          await _applyCurrentVolume();
+          await _player.setAudioSource(AudioSource.uri(proxyUri));
+          loaded = true;
+        } catch (err) {
+          lastErr = err;
+        }
       }
 
       if (!loaded) {
@@ -2076,6 +2420,9 @@ class PlayerController extends ChangeNotifier {
     _player.dispose();
     _positionNotifier.dispose();
     _sleepTimerRemainingNotifier.dispose();
+    _activeSkipSegmentNotifier.dispose();
+    sponsorBlockService.dispose();
+    lyricsService.dispose();
     ytmClient.dispose();
     streamService.dispose();
     localStore.close();

@@ -6,7 +6,9 @@ import 'package:flutter/services.dart';
 import '../models/track.dart';
 import '../services/google_sync_service.dart';
 import '../services/local_store.dart';
+import '../services/lyrics_service.dart';
 import '../services/player_controller.dart';
+import '../services/sponsorblock_service.dart';
 import '../services/update_service.dart';
 import '../services/ytm_client.dart';
 import '../theme/terminal_theme.dart';
@@ -203,6 +205,11 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
       _c.loudnessNormalizationEnabled,
       _c.hasSleepTimer,
       _c.sleepTimerEndOfTrack,
+      _c.sponsorBlockMode,
+      _c.audioCacheMaxMb,
+      _c.audioCacheBytes,
+      _c.isCurrentTrackCached,
+      _c.isCachingCurrentTrack,
       _c.statusMessage,
       _c.currentAudioQualityLabel,
       _c.duration.inMilliseconds,
@@ -631,13 +638,16 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
           final effectiveUpdate = _effectiveUpdate;
           final hasUpdate = effectiveUpdate?.hasUpdate == true;
           final isReady = _isUpdateReadyToInstall(effectiveUpdate);
+          final maxHeight = MediaQuery.of(ctx).size.height * 0.88;
           return SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxHeight),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
                   const _SheetHandle(),
                   const SizedBox(height: 12),
                   Row(
@@ -719,6 +729,217 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
                       HapticFeedback.selectionClick();
                       _c.toggleLoudnessNormalization();
                     },
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    key: const Key('settings_sponsorblock_card'),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: TerminalTheme.surfaceElevated,
+                      borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+                      border: Border.all(color: TerminalTheme.border),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.fast_forward_rounded,
+                              color: _c.sponsorBlockMode == SponsorBlockMode.off
+                                  ? TerminalTheme.textSecondary
+                                  : TerminalTheme.accent,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 10),
+                            const Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'SponsorBlock',
+                                    style: TextStyle(
+                                      color: TerminalTheme.textPrimary,
+                                      fontWeight: FontWeight.w600,
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                  SizedBox(height: 1),
+                                  Text(
+                                    'Müzik dışı bölüm & sponsor atlama (k-anonim)',
+                                    style: TextStyle(
+                                      color: TerminalTheme.textSecondary,
+                                      fontSize: 11.5,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _SegmentButton(
+                                key: const Key('settings_sb_off'),
+                                label: 'Kapalı',
+                                active:
+                                    _c.sponsorBlockMode == SponsorBlockMode.off,
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  _c.setSponsorBlockMode(SponsorBlockMode.off);
+                                },
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: _SegmentButton(
+                                key: const Key('settings_sb_prompt'),
+                                label: 'Sor',
+                                active: _c.sponsorBlockMode ==
+                                    SponsorBlockMode.prompt,
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  _c.setSponsorBlockMode(
+                                    SponsorBlockMode.prompt,
+                                  );
+                                },
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: _SegmentButton(
+                                key: const Key('settings_sb_auto'),
+                                label: 'Otomatik',
+                                active:
+                                    _c.sponsorBlockMode == SponsorBlockMode.auto,
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  _c.setSponsorBlockMode(SponsorBlockMode.auto);
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    key: const Key('settings_cache_tile'),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: TerminalTheme.surfaceElevated,
+                      borderRadius: BorderRadius.circular(TerminalTheme.radiusMd),
+                      border: Border.all(color: TerminalTheme.border),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.offline_pin_rounded,
+                              color: _c.audioCacheMaxMb > 0
+                                  ? TerminalTheme.accent
+                                  : TerminalTheme.textSecondary,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    'Çevrimdışı Ses Önbelleği',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: TerminalTheme.textPrimary,
+                                      fontWeight: FontWeight.w600,
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 1),
+                                  Text(
+                                    _c.audioCacheMaxMb <= 0
+                                        ? '${_formatCacheBytes(_c.audioCacheBytes)} • Kapalı'
+                                        : '${_formatCacheBytes(_c.audioCacheBytes)} / ${_formatCacheLimitMb(_c.audioCacheMaxMb)}',
+                                    key: const Key('settings_cache_usage_text'),
+                                    style: const TextStyle(
+                                      fontFamily: TerminalTheme.monoFont,
+                                      color: TerminalTheme.textSecondary,
+                                      fontSize: 11.5,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            TextButton(
+                              key: const Key('settings_cache_clear_btn'),
+                              style: TextButton.styleFrom(
+                                foregroundColor: TerminalTheme.danger,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 6,
+                                ),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: _c.audioCacheBytes > 0
+                                  ? () async {
+                                      HapticFeedback.selectionClick();
+                                      await _c.clearAudioCache();
+                                      _showSnack('Önbellek temizlendi');
+                                    }
+                                  : null,
+                              child: const Text(
+                                'Önbelleği Temizle',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            for (var i = 0;
+                                i <
+                                    PlayerController
+                                        .audioCacheLimitOptionsMb.length;
+                                i++) ...[
+                              if (i > 0) const SizedBox(width: 5),
+                              Expanded(
+                                child: _SegmentButton(
+                                  key: Key(
+                                    'settings_cache_limit_${PlayerController.audioCacheLimitOptionsMb[i]}',
+                                  ),
+                                  label: _formatCacheLimitMb(
+                                    PlayerController
+                                        .audioCacheLimitOptionsMb[i],
+                                  ),
+                                  active: _c.audioCacheMaxMb ==
+                                      PlayerController
+                                          .audioCacheLimitOptionsMb[i],
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    _c.setAudioCacheMaxMb(
+                                      PlayerController
+                                          .audioCacheLimitOptionsMb[i],
+                                    );
+                                  },
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                   const SizedBox(height: 12),
                   const Divider(height: 1, color: TerminalTheme.border),
@@ -843,6 +1064,7 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
                     },
                   ),
                 ],
+                ),
               ),
             ),
           );
@@ -3636,6 +3858,13 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              _SponsorBlockSkipPill(
+                pillKey: const Key('sponsorblock_skip_pill'),
+                skipButtonKey: const Key('sponsorblock_skip_btn'),
+                dismissButtonKey: const Key('sponsorblock_dismiss_btn'),
+                controller: _c,
+                compact: true,
+              ),
               RepaintBoundary(
                 child: SizedBox(
                   height: 2.5,
@@ -4032,6 +4261,7 @@ class _SegmentButton extends StatelessWidget {
   final VoidCallback onTap;
 
   const _SegmentButton({
+    super.key,
     required this.label,
     required this.active,
     required this.onTap,
@@ -4200,6 +4430,7 @@ class _EmptyState extends StatelessWidget {
   final VoidCallback? onAction;
 
   const _EmptyState({
+    super.key,
     required this.icon,
     required this.title,
     required this.subtitle,
@@ -4311,6 +4542,10 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
         _c.loudnessNormalizationEnabled,
         _c.hasSleepTimer,
         _c.sleepTimerEndOfTrack,
+        _c.sponsorBlockMode,
+        _c.isCurrentTrackCached,
+        _c.isCachingCurrentTrack,
+        _c.audioCacheMaxMb,
         _c.queue.length,
         _c.currentIndex,
         _c.canShuffleQueue,
@@ -4652,7 +4887,16 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                     ),
                   ),
                 ],
-                const SizedBox(height: 20),
+                const SizedBox(height: 16),
+                _SponsorBlockSkipPill(
+                  pillKey: const Key('now_playing_sponsorblock_pill'),
+                  skipButtonKey: const Key('now_playing_sponsorblock_skip_btn'),
+                  dismissButtonKey:
+                      const Key('now_playing_sponsorblock_dismiss_btn'),
+                  controller: _c,
+                  compact: false,
+                ),
+                const SizedBox(height: 4),
                 _NowPlayingProgressSection(controller: _c),
                 const SizedBox(height: 18),
                 Row(
@@ -4854,6 +5098,49 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                       onTap: () {
                         HapticFeedback.selectionClick();
                         _c.toggleLoudnessNormalization();
+                      },
+                    ),
+                    _ActionPill(
+                      key: const Key('now_playing_lyrics_btn'),
+                      icon: Icons.lyrics_rounded,
+                      label: 'Sözler',
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        _showLyricsSheet(context, _c);
+                      },
+                    ),
+                    _ActionPill(
+                      key: const Key('now_playing_cache_btn'),
+                      icon: _c.isCurrentTrackCached
+                          ? Icons.offline_pin_rounded
+                          : Icons.download_for_offline_outlined,
+                      label: _c.isCachingCurrentTrack
+                          ? 'Kaydediliyor...'
+                          : _c.isCurrentTrackCached
+                              ? 'Çevrimdışı Hazır'
+                              : 'Önbelleğe Kaydet',
+                      active: _c.isCurrentTrackCached,
+                      onTap: () async {
+                        if (_c.isCachingCurrentTrack) return;
+                        HapticFeedback.selectionClick();
+                        if (_c.isCurrentTrackCached) {
+                          widget.onMessage(
+                            'Bu şarkı çevrimdışı oynatma için hazır',
+                          );
+                          return;
+                        }
+                        if (_c.audioCacheMaxMb <= 0) {
+                          widget.onMessage(
+                            'Önbellek ayarlardan kapalı',
+                          );
+                          return;
+                        }
+                        final ok = await _c.cacheCurrentTrack();
+                        widget.onMessage(
+                          ok
+                              ? 'Çevrimdışı önbelleğe kaydedildi'
+                              : 'Önbelleğe kaydedilemedi',
+                        );
                       },
                     ),
                     _ActionPill(
@@ -6993,6 +7280,501 @@ class _FieldLabel extends StatelessWidget {
         fontSize: 10.5,
         fontWeight: FontWeight.w700,
         letterSpacing: 0.4,
+      ),
+    );
+  }
+}
+
+String _formatCacheBytes(int bytes) {
+  if (bytes <= 0) return '0 MB';
+  final mb = bytes / (1024 * 1024);
+  if (mb < 1) return '< 1 MB';
+  if (mb >= 1024) {
+    return '${(mb / 1024).toStringAsFixed(1)} GB';
+  }
+  return '${mb.round()} MB';
+}
+
+String _formatCacheLimitMb(int maxMb) {
+  if (maxMb <= 0) return 'Kapalı';
+  if (maxMb >= 1024 && maxMb % 1024 == 0) {
+    return '${maxMb ~/ 1024} GB';
+  }
+  return '$maxMb MB';
+}
+
+class _SponsorBlockSkipPill extends StatelessWidget {
+  final Key pillKey;
+  final Key skipButtonKey;
+  final Key dismissButtonKey;
+  final PlayerController controller;
+  final bool compact;
+
+  const _SponsorBlockSkipPill({
+    required this.pillKey,
+    required this.skipButtonKey,
+    required this.dismissButtonKey,
+    required this.controller,
+    required this.compact,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<SkipSegment?>(
+      valueListenable: controller.activeSkipSegment,
+      builder: (context, seg, _) {
+        if (seg == null) return const SizedBox.shrink();
+        return Container(
+          key: pillKey,
+          margin: compact
+              ? const EdgeInsets.fromLTRB(8, 6, 8, 2)
+              : const EdgeInsets.only(bottom: 10),
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 10 : 12,
+            vertical: compact ? 6 : 8,
+          ),
+          decoration: BoxDecoration(
+            color: TerminalTheme.accentDim,
+            borderRadius: BorderRadius.circular(TerminalTheme.radiusPill),
+            border: Border.all(
+              color: TerminalTheme.accent.withValues(alpha: 0.55),
+            ),
+          ),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.fast_forward_rounded,
+                size: 16,
+                color: TerminalTheme.accent,
+              ),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  seg.displayLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: TerminalTheme.textPrimary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              TextButton(
+                key: skipButtonKey,
+                style: TextButton.styleFrom(
+                  backgroundColor: TerminalTheme.accent,
+                  foregroundColor: TerminalTheme.bg,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 5,
+                  ),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: const StadiumBorder(),
+                ),
+                onPressed: () {
+                  HapticFeedback.selectionClick();
+                  controller.skipActiveSegment();
+                },
+                child: const Text(
+                  'Atla',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                key: dismissButtonKey,
+                tooltip: 'Kapat',
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(
+                  minWidth: 26,
+                  minHeight: 26,
+                ),
+                iconSize: 16,
+                color: TerminalTheme.textSecondary,
+                onPressed: () {
+                  HapticFeedback.selectionClick();
+                  controller.dismissActiveSegment();
+                },
+                icon: const Icon(Icons.close_rounded),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+Future<void> _showLyricsSheet(
+  BuildContext context,
+  PlayerController controller,
+) async {
+  await showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: TerminalTheme.bg,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      side: BorderSide(color: TerminalTheme.border),
+    ),
+    builder: (ctx) => _LyricsSheet(controller: controller),
+  );
+}
+
+class _LyricsSheet extends StatefulWidget {
+  final PlayerController controller;
+
+  const _LyricsSheet({required this.controller});
+
+  @override
+  State<_LyricsSheet> createState() => _LyricsSheetState();
+}
+
+class _LyricsSheetState extends State<_LyricsSheet> {
+  final ScrollController _scrollController = ScrollController();
+  bool _loading = true;
+  String? _error;
+  LyricsResult? _result;
+  int _lastActiveIdx = -1;
+  bool _userDragging = false;
+  final Map<int, GlobalKey> _lineKeys = <int, GlobalKey>{};
+
+  PlayerController get _c => widget.controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadLyrics();
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadLyrics({bool forceRefresh = false}) async {
+    setState(() {
+      _loading = true;
+      _error = null;
+      _lastActiveIdx = -1;
+      _lineKeys.clear();
+    });
+    try {
+      final res = await _c.fetchCurrentLyrics(forceRefresh: forceRefresh);
+      if (!mounted) return;
+      setState(() {
+        _result = res;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = PlayerController.sanitizeErrorMessage(
+          e,
+          fallback: 'Şarkı sözleri alınamadı',
+        );
+        _loading = false;
+      });
+    }
+  }
+
+  void _maybeScrollToLine(int idx) {
+    if (idx < 0 || idx == _lastActiveIdx || _userDragging) return;
+    _lastActiveIdx = idx;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _userDragging) return;
+      final ctx = _lineKeys[idx]?.currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.35,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final track = _c.currentTrack;
+    final sheetHeight = MediaQuery.of(context).size.height * 0.78;
+    final res = _result;
+    final badgeText = res == null || res.isEmpty
+        ? null
+        : res.isSynced
+            ? 'SENKRON'
+            : 'DÜZ METİN';
+
+    return SafeArea(
+      child: Container(
+        key: const Key('lyrics_modal_sheet'),
+        color: TerminalTheme.bg,
+        height: sheetHeight,
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const _SheetHandle(),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        track?.title ?? 'Şarkı Sözleri',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: TerminalTheme.textPrimary,
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        track?.artist ?? '',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: TerminalTheme.textSecondary,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (badgeText != null) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: TerminalTheme.accentDim,
+                      borderRadius: BorderRadius.circular(
+                        TerminalTheme.radiusPill,
+                      ),
+                      border: Border.all(
+                        color: TerminalTheme.accent.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Text(
+                      badgeText,
+                      style: const TextStyle(
+                        fontFamily: TerminalTheme.monoFont,
+                        color: TerminalTheme.accent,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+                IconButton(
+                  tooltip: 'Yenile',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 34,
+                    minHeight: 34,
+                  ),
+                  onPressed:
+                      _loading ? null : () => _loadLyrics(forceRefresh: true),
+                  icon: const Icon(
+                    Icons.refresh_rounded,
+                    color: TerminalTheme.textSecondary,
+                    size: 20,
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Kapat',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 34,
+                    minHeight: 34,
+                  ),
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(
+                    Icons.close_rounded,
+                    color: TerminalTheme.textSecondary,
+                    size: 22,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            const Divider(height: 1, color: TerminalTheme.border),
+            const SizedBox(height: 12),
+            Expanded(
+              child: _loading
+                  ? const _LoadingState(label: 'Şarkı sözleri aranıyor...')
+                  : _error != null
+                      ? _EmptyState(
+                          icon: Icons.error_outline_rounded,
+                          title: 'Şarkı sözleri yüklenemedi',
+                          subtitle: _error!,
+                          actionLabel: 'Tekrar Dene',
+                          onAction: () => _loadLyrics(forceRefresh: true),
+                        )
+                      : (res == null || res.isEmpty)
+                          ? const _EmptyState(
+                              key: Key('lyrics_empty_state'),
+                              icon: Icons.lyrics_outlined,
+                              title: 'Şarkı sözü bulunamadı',
+                              subtitle:
+                                  'Bu parça için LRCLIB veritabanında eşleşen söz bulunamadı.',
+                            )
+                          : res.isSynced
+                              ? NotificationListener<ScrollNotification>(
+                                  onNotification: (n) {
+                                    if (n is ScrollStartNotification &&
+                                        n.dragDetails != null) {
+                                      _userDragging = true;
+                                    } else if (n is ScrollEndNotification) {
+                                      _userDragging = false;
+                                    }
+                                    return false;
+                                  },
+                                  child: ValueListenableBuilder<Duration>(
+                                    valueListenable: _c.positionListenable,
+                                    builder: (context, pos, _) {
+                                      final activeIdx =
+                                          LyricsService.activeLineIndex(
+                                        res.syncedLines,
+                                        pos,
+                                      );
+                                      _maybeScrollToLine(activeIdx);
+                                      return ListView.builder(
+                                        controller: _scrollController,
+                                        padding: const EdgeInsets.symmetric(
+                                          vertical: 12,
+                                        ),
+                                        itemCount: res.syncedLines.length,
+                                        itemBuilder: (context, idx) {
+                                          final line = res.syncedLines[idx];
+                                          final isActive = idx == activeIdx;
+                                          final isPast = activeIdx >= 0 &&
+                                              idx < activeIdx;
+                                          final lineKey = _lineKeys.putIfAbsent(
+                                            idx,
+                                            () => GlobalKey(),
+                                          );
+                                          return InkWell(
+                                            key: lineKey,
+                                            borderRadius:
+                                                BorderRadius.circular(6),
+                                            onTap: () => _c.seek(line.time),
+                                            child: Container(
+                                              key: Key('lyric_line_$idx'),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 10,
+                                                vertical: 8,
+                                              ),
+                                              margin: const EdgeInsets.only(
+                                                bottom: 4,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: isActive
+                                                    ? TerminalTheme.accentDim
+                                                    : Colors.transparent,
+                                                borderRadius:
+                                                    BorderRadius.circular(6),
+                                                border: Border(
+                                                  left: BorderSide(
+                                                    color: isActive
+                                                        ? TerminalTheme.accent
+                                                        : Colors.transparent,
+                                                    width: 2.5,
+                                                  ),
+                                                ),
+                                              ),
+                                              child: Row(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  SizedBox(
+                                                    width: 44,
+                                                    child: Text(
+                                                      _formatClock(
+                                                        line.time.inSeconds,
+                                                      ),
+                                                      style: TextStyle(
+                                                        fontFamily:
+                                                            TerminalTheme
+                                                                .monoFont,
+                                                        fontSize: 11,
+                                                        color: isActive
+                                                            ? TerminalTheme
+                                                                .accent
+                                                            : TerminalTheme
+                                                                .textMuted,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  Expanded(
+                                                    child: Text(
+                                                      line.text,
+                                                      style: TextStyle(
+                                                        fontFamily:
+                                                            TerminalTheme
+                                                                .monoFont,
+                                                        fontSize: isActive
+                                                            ? 14.5
+                                                            : 13.5,
+                                                        fontWeight: isActive
+                                                            ? FontWeight.w700
+                                                            : FontWeight.w400,
+                                                        height: 1.4,
+                                                        color: isActive
+                                                            ? TerminalTheme
+                                                                .accent
+                                                            : isPast
+                                                                ? TerminalTheme
+                                                                    .textMuted
+                                                                : TerminalTheme
+                                                                    .textSecondary,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                      );
+                                    },
+                                  ),
+                                )
+                              : SingleChildScrollView(
+                                  key: const Key('lyrics_plain_view'),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 8,
+                                  ),
+                                  child: Text(
+                                    res.plainLyrics ?? '',
+                                    style: const TextStyle(
+                                      fontFamily: TerminalTheme.monoFont,
+                                      color: TerminalTheme.textPrimary,
+                                      fontSize: 13.5,
+                                      height: 1.65,
+                                    ),
+                                  ),
+                                ),
+            ),
+          ],
+        ),
       ),
     );
   }
