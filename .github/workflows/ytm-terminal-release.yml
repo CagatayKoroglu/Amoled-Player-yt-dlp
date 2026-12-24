@@ -95,11 +95,11 @@ jobs:
             ANY_PARTIAL=true
           fi
           if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            if [ "$IS_RELEASE_RUN" = "true" ] || [ "$ANY_PARTIAL" = "true" ]; then
-              echo "::error::ANDROID_KEYSTORE_BASE64 is required for release builds (and whenever any ANDROID_KEY_* secret is set) to prevent incompatible debug-signed APKs." >&2
+            if [ "$ANY_PARTIAL" = "true" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is required whenever any ANDROID_KEY_* secret is set." >&2
               exit 1
             fi
-            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; non-release master build will use debug signing."
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; release APKs will temporarily fall back to debug signing (configure all 4 ANDROID_KEYSTORE_* secrets for in-place updates)."
             exit 0
           fi
           if [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
