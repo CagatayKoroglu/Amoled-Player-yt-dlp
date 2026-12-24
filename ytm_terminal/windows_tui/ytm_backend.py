@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import random
 import secrets
@@ -38,7 +39,7 @@ from google_sync import (
     SecureVault,
 )
 
-APP_VERSION = "1.3.5"
+APP_VERSION = "1.4.0"
 DEFAULT_GITHUB_REPO = "CagatayKoroglu/Amoled-Player-yt-dlp"
 AUTO_UPDATE_CHECK_INTERVAL_SECONDS = 6 * 3600
 
@@ -46,6 +47,10 @@ PREF_GITHUB_UPDATE_REPO = "github_update_repo"
 PREF_AUTO_UPDATE_ENABLED = "auto_update_enabled"
 PREF_AUTO_UPDATE_DOWNLOAD = "auto_update_download"
 PREF_LAST_UPDATE_CHECK_TS = "last_update_check_ts"
+PREF_LOUDNESS_NORMALIZATION_ENABLED = "loudness_normalization_enabled"
+PREF_REPEAT_MODE = "repeat_mode"
+
+REPEAT_MODES: tuple[str, ...] = ("off", "all", "one")
 
 _STREAM_CACHE_MAX_ENTRIES = 50
 _STREAM_CACHE_TTL_SECONDS = 1200  # 20 minutes
@@ -138,6 +143,16 @@ _INNERTUBE_CLIENTS: tuple[dict, ...] = (
 )
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
+_LOUDNESS_FILTER_RE = re.compile(r"^volume=-?\d{1,2}\.\d{2}dB$")
+_ALLOWED_YOUTUBE_LINK_HOSTS = frozenset(
+    {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+    }
+)
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _GIST_ID_RE = re.compile(r"^[a-fA-F0-9]+$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -178,6 +193,86 @@ _K_GITHUB_TOKEN = "github_token"
 
 def is_valid_video_id(video_id: object) -> bool:
     return isinstance(video_id, str) and bool(VIDEO_ID_RE.match(video_id))
+
+
+def extract_youtube_video_id(text: object) -> str | None:
+    """Strictly parse a YouTube or YouTube Music https:// link and return its video ID."""
+    if not isinstance(text, str) or _has_control_chars(text):
+        return None
+    cleaned = text.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return None
+    if not cleaned.lower().startswith("https://"):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.port not in (None, 443):
+        return None
+    host = parsed.hostname.lower().rstrip(".")
+    if host not in _ALLOWED_YOUTUBE_LINK_HOSTS:
+        return None
+
+    parts = [p for p in parsed.path.split("/") if p]
+    candidate: str | None = None
+    if host == "youtu.be":
+        if parts:
+            candidate = parts[0]
+    else:
+        if parsed.path.rstrip("/") == "/watch":
+            qs = urllib.parse.parse_qs(parsed.query)
+            vals = qs.get("v") or []
+            if vals:
+                candidate = vals[0]
+        elif len(parts) >= 2 and parts[0] in ("shorts", "live", "embed"):
+            candidate = parts[1]
+
+    if candidate and is_valid_video_id(candidate):
+        return candidate
+    return None
+
+
+def loudness_db_to_volume_filter(
+    loudness_db: float | None,
+    *,
+    enabled: bool = True,
+) -> str | None:
+    """Convert YouTube loudnessDb to a safe, clamped ffplay volume filter ([-12.0, 0.0] dB)."""
+    if not enabled or loudness_db is None or isinstance(loudness_db, bool):
+        return None
+    try:
+        value = float(loudness_db)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    delta = max(-12.0, min(0.0, -value))
+    rounded = round(delta, 2)
+    if rounded >= 0.0:
+        return None
+    flt = f"volume={rounded:.2f}dB"
+    if not _LOUDNESS_FILTER_RE.fullmatch(flt):
+        return None
+    return flt
+
+
+def normalize_repeat_mode(value: object) -> str:
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in REPEAT_MODES:
+            return norm
+    return "off"
+
+
+def next_repeat_mode(mode: object) -> str:
+    cur = normalize_repeat_mode(mode)
+    idx = REPEAT_MODES.index(cur)
+    return REPEAT_MODES[(idx + 1) % len(REPEAT_MODES)]
 
 
 def sanitize_error_message(message: object, max_len: int = 160) -> str:
@@ -312,25 +407,61 @@ def shuffle_upcoming_queue(
     queue: list[Track] | tuple[Track, ...],
     current_index: int,
     rng: random.Random | None = None,
+    *,
+    blocked_artists: object = None,
+    deduplicate: bool = True,
+    is_blocked: Callable[[Track], bool] | None = None,
 ) -> tuple[list[Track], int]:
     """Shuffle upcoming queue tracks after current_index without interrupting playback.
 
-    If no track is active (current_index out of range), shuffles the entire queue copy.
+    Scrubs duplicates (when deduplicate=True) and blocked tracks (when blocked_artists
+    or is_blocked is supplied) from the upcoming segment while preserving 0..current_index.
+    If no track is active (current_index out of range), cleans and shuffles the whole copy.
     Returns (new_queue, shuffled_count).
     """
     items = list(queue) if queue else []
-    if len(items) <= 1:
-        return (items, 0)
+    if not items:
+        return ([], 0)
+    blocked_tuple = tuple(blocked_artists) if blocked_artists else ()
     shuffler = rng if rng is not None else random.SystemRandom()
+
+    def _filter_segment(segment: list[Track], initial_seen: set[str]) -> list[Track]:
+        cleaned: list[Track] = []
+        seen = set(initial_seen)
+        for track in segment:
+            if not isinstance(track, Track):
+                continue
+            vid = (track.video_id or "").strip()
+            if deduplicate:
+                if not vid or vid in seen:
+                    continue
+            if is_blocked is not None and is_blocked(track):
+                continue
+            if blocked_tuple and _is_track_in_blocked_artists(track, blocked_tuple):
+                continue
+            if deduplicate:
+                seen.add(vid)
+            cleaned.append(track)
+        return cleaned
+
     if 0 <= current_index < len(items):
         prefix = items[: current_index + 1]
-        upcoming = items[current_index + 1 :]
+        prefix_seen = (
+            {(t.video_id or "").strip() for t in prefix if isinstance(t, Track) and (t.video_id or "").strip()}
+            if deduplicate
+            else set()
+        )
+        upcoming = _filter_segment(items[current_index + 1 :], prefix_seen)
         if len(upcoming) <= 1:
-            return (items, 0)
+            return (prefix + upcoming, 0)
         shuffler.shuffle(upcoming)
         return (prefix + upcoming, len(upcoming))
-    shuffler.shuffle(items)
-    return (items, len(items))
+
+    cleaned_all = _filter_segment(items, set())
+    if len(cleaned_all) <= 1:
+        return (cleaned_all, 0)
+    shuffler.shuffle(cleaned_all)
+    return (cleaned_all, len(cleaned_all))
 
 
 def collect_artist_shuffle_tracks(
@@ -1213,6 +1344,7 @@ class YtmBackend:
         self._http = requests.Session()
         self._url_cache: OrderedDict[tuple[str, bool], tuple[str, float]] = OrderedDict()
         self._quality_cache: OrderedDict[tuple[str, bool], str] = OrderedDict()
+        self._loudness_cache: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self._cache_lock = threading.Lock()
         self._inflight: dict[tuple[str, bool], threading.Event] = {}
         self._inflight_results: dict[tuple[str, bool], tuple[str | None, Exception | None]] = {}
@@ -1711,6 +1843,40 @@ class YtmBackend:
             while len(self._quality_cache) > _STREAM_CACHE_MAX_ENTRIES:
                 self._quality_cache.popitem(last=False)
 
+    def get_track_info(self, video_id: str) -> Track | None:
+        """Fetch lightweight track metadata for a validated YouTube video ID."""
+        if not is_valid_video_id(video_id):
+            return None
+        try:
+            data = self._ytm.get_song(video_id)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        vd = data.get("videoDetails")
+        if not isinstance(vd, dict):
+            return None
+        title = str(vd.get("title") or "").strip()
+        if not title:
+            return None
+        artist = str(vd.get("author") or "Unknown").strip() or "Unknown"
+        raw_len = vd.get("lengthSeconds")
+        duration: int | None = None
+        if raw_len is not None and not isinstance(raw_len, bool):
+            try:
+                parsed_len = int(str(raw_len))
+                if parsed_len > 0:
+                    duration = parsed_len
+            except ValueError:
+                duration = None
+        return Track(
+            video_id=video_id,
+            title=title,
+            artist=artist,
+            duration_seconds=duration,
+            source_type="LINK",
+        )
+
     def get_audio_quality_label(
         self, video_id: str, low_data: bool = False
     ) -> str | None:
@@ -1718,6 +1884,58 @@ class YtmBackend:
         key = (video_id, low_data)
         with self._cache_lock:
             return self._quality_cache.get(key)
+
+    def _put_cached_loudness_db(self, video_id: str, loudness_db: float) -> None:
+        if not is_valid_video_id(video_id) or isinstance(loudness_db, bool):
+            return
+        try:
+            val = float(loudness_db)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(val):
+            return
+        now = time.time()
+        with self._cache_lock:
+            self._loudness_cache[video_id] = (val, now)
+            self._loudness_cache.move_to_end(video_id)
+            while len(self._loudness_cache) > _STREAM_CACHE_MAX_ENTRIES:
+                self._loudness_cache.popitem(last=False)
+
+    def get_audio_loudness_db(self, video_id: str) -> float | None:
+        """Return cached InnerTube loudnessDb / perceptualLoudnessDb value if fresh."""
+        now = time.time()
+        with self._cache_lock:
+            cached = self._loudness_cache.get(video_id)
+            if not cached:
+                return None
+            val, cached_at = cached
+            if (now - cached_at) >= _STREAM_CACHE_TTL_SECONDS:
+                self._loudness_cache.pop(video_id, None)
+                return None
+            self._loudness_cache.move_to_end(video_id)
+            return val
+
+    @staticmethod
+    def _extract_loudness_db(data: dict) -> float | None:
+        if not isinstance(data, dict):
+            return None
+        player_cfg = data.get("playerConfig")
+        if not isinstance(player_cfg, dict):
+            return None
+        audio_cfg = player_cfg.get("audioConfig")
+        if not isinstance(audio_cfg, dict):
+            return None
+        for key in ("loudnessDb", "perceptualLoudnessDb"):
+            raw = audio_cfg.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val):
+                return val
+        return None
 
     def _ordered_innertube_clients(self) -> list[dict]:
         with self._client_lock:
@@ -1851,6 +2069,9 @@ class YtmBackend:
                     continue
                 selected = self._select_innertube_audio_format(data, low_data=low_data)
                 if selected:
+                    loudness_db = self._extract_loudness_db(data)
+                    if loudness_db is not None:
+                        self._put_cached_loudness_db(video_id, loudness_db)
                     with self._client_lock:
                         self._last_winning_client = client["key"]
                     return selected
@@ -2053,6 +2274,7 @@ class AudioPlayerProcess:
         self._on_complete = on_complete
         self._url: str | None = None
         self._user_agent: str | None = None
+        self._volume_filter: str | None = None
         self._start_offset: float = 0.0
         self._started_at: float = 0.0
         self._paused: bool = False
@@ -2079,17 +2301,33 @@ class AudioPlayerProcess:
                 return int(self._start_offset)
             return max(0, int(self._start_offset + (time.monotonic() - self._started_at)))
 
+    @staticmethod
+    def _validate_volume_filter(volume_filter: str | None) -> str | None:
+        if volume_filter is None:
+            return None
+        if not isinstance(volume_filter, str) or _has_control_chars(volume_filter):
+            raise ValueError("Geçersiz ses filtresi.")
+        cleaned = volume_filter.strip()
+        if not cleaned:
+            return None
+        if not _LOUDNESS_FILTER_RE.fullmatch(cleaned):
+            raise ValueError("Geçersiz ses filtresi.")
+        return cleaned
+
     def play_url(
         self,
         url: str,
         start_seconds: float = 0.0,
         user_agent: str | None = None,
+        volume_filter: str | None = None,
     ) -> None:
         if not isinstance(url, str) or _has_control_chars(url):
             raise ValueError("Geçersiz ses akışı adresi.")
         clean_url = url.strip()
         if not clean_url or clean_url.startswith("-") or not is_allowed_stream_url(clean_url):
             raise ValueError("Yalnızca güvenilir HTTPS ses akışları oynatılabilir.")
+
+        safe_af = self._validate_volume_filter(volume_filter)
 
         safe_ua: str | None = None
         if user_agent is not None:
@@ -2118,6 +2356,7 @@ class AudioPlayerProcess:
             gen = self._generation
             self._url = clean_url
             self._user_agent = safe_ua
+            self._volume_filter = safe_af
             self._start_offset = max(0.0, start_seconds)
             self._started_at = time.monotonic()
             self._paused = False
@@ -2149,6 +2388,8 @@ class AudioPlayerProcess:
             ]
             if safe_ua:
                 cmd.extend(["-user_agent", safe_ua])
+            if safe_af:
+                cmd.extend(["-af", safe_af])
             if self._start_offset > 0.0:
                 cmd.extend(["-ss", f"{self._start_offset:.1f}"])
             cmd.extend(["-i", clean_url])
@@ -2189,15 +2430,30 @@ class AudioPlayerProcess:
             url = self._url
             offset = self._start_offset
             ua = self._user_agent
-        self.play_url(url, start_seconds=offset, user_agent=ua)
+            af = self._volume_filter
+        self.play_url(url, start_seconds=offset, user_agent=ua, volume_filter=af)
         return True
+
+    def set_volume_filter(self, volume_filter: str | None) -> None:
+        safe_af = self._validate_volume_filter(volume_filter)
+        with self._lock:
+            if safe_af == self._volume_filter:
+                return
+            self._volume_filter = safe_af
+            should_restart = self._playing and not self._paused and bool(self._url)
+            url = self._url
+            ua = self._user_agent
+            offset = max(0.0, self._start_offset + (time.monotonic() - self._started_at)) if should_restart else 0.0
+        if should_restart and url:
+            self.play_url(url, start_seconds=offset, user_agent=ua, volume_filter=safe_af)
 
     def seek(self, seconds: float) -> None:
         with self._lock:
             url = self._url
             ua = self._user_agent
+            af = self._volume_filter
         if url:
-            self.play_url(url, start_seconds=max(0.0, seconds), user_agent=ua)
+            self.play_url(url, start_seconds=max(0.0, seconds), user_agent=ua, volume_filter=af)
 
     def stop(self) -> None:
         with self._lock:

@@ -19,6 +19,7 @@ class ProxyStreamSource {
   final int? sampleRate;
   final String? audioQuality;
   final int? itag;
+  final double? loudnessDb;
 
   const ProxyStreamSource({
     required this.url,
@@ -29,6 +30,7 @@ class ProxyStreamSource {
     this.sampleRate,
     this.audioQuality,
     this.itag,
+    this.loudnessDb,
   });
 
   static final RegExp _safeMimeRegex =
@@ -1381,10 +1383,12 @@ class InnerTubePlayerExtractor {
         final streamingData = decoded['streamingData'];
         if (streamingData is! Map) continue;
 
+        final loudnessDb = parseLoudnessDb(decoded);
         final candidates = _parseAudioFormats(
           streamingData,
           userAgent: client.userAgent,
           lowDataMode: lowDataMode,
+          loudnessDb: loudnessDb,
         );
         if (candidates.isEmpty) continue;
 
@@ -1410,10 +1414,31 @@ class InnerTubePlayerExtractor {
     return const <ProxyStreamSource>[];
   }
 
+  /// Safely extracts `playerConfig.audioConfig.loudnessDb` (or
+  /// `perceptualLoudnessDb`) from an InnerTube `/youtubei/v1/player` payload.
+  /// Returns `null` when missing, non-numeric, or non-finite.
+  static double? parseLoudnessDb(Map<dynamic, dynamic> playerResponse) {
+    final playerConfig = playerResponse['playerConfig'];
+    if (playerConfig is! Map) return null;
+    final audioConfig = playerConfig['audioConfig'];
+    if (audioConfig is! Map) return null;
+    for (final key in const <String>['loudnessDb', 'perceptualLoudnessDb']) {
+      final raw = audioConfig[key];
+      if (raw is num) {
+        final value = raw.toDouble();
+        if (value.isFinite) {
+          return value;
+        }
+      }
+    }
+    return null;
+  }
+
   List<ProxyStreamSource> _parseAudioFormats(
     Map<dynamic, dynamic> streamingData, {
     required String userAgent,
     required bool lowDataMode,
+    double? loudnessDb,
   }) {
     final adaptive = streamingData['adaptiveFormats'];
     final rawFormats = <Map<dynamic, dynamic>>[];
@@ -1547,6 +1572,7 @@ class InnerTubePlayerExtractor {
         sampleRate: sr > 0 ? sr : null,
         audioQuality: (aq != null && aq.isNotEmpty) ? aq : null,
         itag: itag,
+        loudnessDb: loudnessDb,
       );
     }).toList();
   }
@@ -1660,6 +1686,33 @@ class StreamService {
       return null;
     }
     return cached.sources.first.qualityLabel;
+  }
+
+  /// Returns the cached InnerTube `loudnessDb` value for [videoId] when
+  /// available and still within cache TTL.
+  double? getCachedLoudnessDb(String videoId) {
+    final cached = _cache[videoId];
+    if (cached == null ||
+        cached.sources.isEmpty ||
+        DateTime.now().difference(cached.fetchedAt) >= _cacheTtl) {
+      return null;
+    }
+    return cached.sources.first.loudnessDb;
+  }
+
+  /// Converts a YouTube InnerTube `loudnessDb` offset (relative to ~`-14.0`
+  /// LUFS / `0.0 dB` target) to a safe linear gain in `[0.25, 1.0]`.
+  ///
+  /// Positive values (louder than target) are attenuated down to `-12.0 dB`.
+  /// Negative values are clamped at `0.0 dB` (`1.0`) so Android `just_audio`
+  /// never clips or exceeds unity gain. Non-finite or `null` values return `1.0`.
+  static double loudnessDbToLinearGain(double? loudnessDb) {
+    if (loudnessDb == null || !loudnessDb.isFinite) {
+      return 1.0;
+    }
+    final deltaDb = (-loudnessDb).clamp(-12.0, 0.0);
+    final gain = pow(10.0, deltaDb / 20.0).toDouble();
+    return gain.clamp(0.25, 1.0);
   }
 
   static bool isValidVideoId(String? videoId) =>

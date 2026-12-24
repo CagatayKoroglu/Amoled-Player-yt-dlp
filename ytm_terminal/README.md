@@ -1,4 +1,4 @@
-# YTM Terminal (`v1.3.5+10`)
+# YTM Terminal (`v1.4.0+11`)
 
 Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouTube & YouTube Music** oynatıcısı (Android Flutter + taşınabilir Windows PyQt5/PyInstaller).
 
@@ -31,7 +31,8 @@ En güncel hazır derlemeleri **[GitHub Releases](https://github.com/CagatayKoro
 - **Ses Kalitesi & Codec Rozeti (`v1.3.3+8`):** Opus 160k / AAC kalite öncelikli akış sıralaması ve aktif codec rozeti.
 - **Düşük RAM / CPU / Pil (`v1.3.3+8`):** `maxBufferDuration: 35s`, yalıtılmış `positionListenable` + `RepaintBoundary`, `ffplay -vn -sn -dn -threads 1` ve boşta kalma (idle) zamanlayıcısı.
 - **Ek Güvenlik Korumaları (`v1.3.3+8`):** `expectedSha256` regex doğrulaması, symlink kontrolü ve `ffplay` URL / User-Agent enjeksiyon koruması.
-- **Sanatçı Profili `Karıştır` (`v1.3.3+8`):** Tekilleştirilmiş, engellenen sanatçılardan arındırılmış ve CSPRNG Fisher-Yates ile karıştırılan çalma sırası.
+- **Tüm Listelerde `Karıştır`:** Keşfet, Arama, Sanatçı Profili, Takip Edilenler, Beğenilenler, Çalma Listesi, Sıra ve Şimdi Çalıyor / Mini Oynatıcı (tekilleştirilmiş, engelli-filtreli, CSPRNG Fisher-Yates).
+- **Paket A (`v1.4.0+11`):** Tekrar Modu (`Kapalı / Liste / Tek`), Uyku Zamanlayıcısı (`15/30/45/60 dk / Şarkı Sonu`), `loudnessDb` otomatik ses dengeleme, YouTube link yakalama/yapıştırıp çalma (sıkı host + `videoId` doğrulamalı), Android SAF yedek seçici ve sabitlenmiş `windows_tui/requirements.txt`.
 - **Veri Koruma & Otomatik Yedekleme (`v1.3.4+9`):** Kurulum öncesi **APK imza uyuşmazlığı uyarısı** (`checkApkSignatureMatch`), token/şifre **içermeyen** otomatik yerel kütüphane yedeği ve tek dokunuşla geri yükleme şeridi (Android: `Downloads/YTM_Terminal/ytm_library_backup.json`; Windows: atomik `data/backups/ytm_library_backup.json`).
 - **Doğrudan Otomatik Güncelleme (`v1.3.2+7`):** `CagatayKoroglu/Amoled-Player-yt-dlp` deposundan 6 saatlik otomatik kontrol, arka planda fail-closed SHA-256 doğrulamalı indirme ve tek dokunuşla **`Güncelle`** şeridi ([GUNCELLEME_REHBERI.md](GUNCELLEME_REHBERI.md)).
 
@@ -45,5 +46,5 @@ Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamal
 - **Android:** `flutter build apk --release --split-per-abi`
 - **Windows Taşınabilir:** `cd windows_tui; python build_portable.py` (çıktı: `dist_portable\YTM_Terminal.exe` + `SHA256SUMS.txt`)
 - **Testler & Analiz:**
-  - Flutter: `flutter analyze` ve `flutter test` (**98** Flutter birim & widget testi: `track_test.dart`, `stream_proxy_test.dart`, `google_sync_test.dart`, `update_service_test.dart`, `local_store_test.dart`, `app_test.dart`)
-  - Windows: `cd windows_tui; python -m unittest test_backend.py -v` (**30** Windows birim testi)
+  - Flutter: `flutter analyze` ve `flutter test` (**115** Flutter birim & widget testi: `track_test.dart`, `stream_proxy_test.dart`, `google_sync_test.dart`, `update_service_test.dart`, `local_store_test.dart`, `app_test.dart`)
+  - Windows: `cd windows_tui; python -m unittest test_backend.py -v` (**36** Windows birim testi)

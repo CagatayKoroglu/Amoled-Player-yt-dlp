@@ -202,7 +202,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           python -m pip install --upgrade pip
-          pip install pyinstaller PyQt5 ytmusicapi yt-dlp requests textual
+          pip install -r requirements.txt
 
       - name: Run Windows backend tests
         shell: pwsh

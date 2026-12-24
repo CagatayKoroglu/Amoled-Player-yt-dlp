@@ -1,4 +1,4 @@
-# YTM Terminal (`v1.3.5+10`)
+# YTM Terminal (`v1.4.0+11`)
 
 Saf **`#000000` AMOLED** tasarımlı, reklamsız, düşük pil tüketimli **YouTube & YouTube Music** oynatıcısı — hem **Android** (Flutter) hem de **taşınabilir Windows** (Python + PyQt5 / PyInstaller) için.
 
@@ -45,7 +45,14 @@ Her platform için dosyalar **[GitHub Releases](https://github.com/CagatayKorogl
 - **Ses Kalitesi & Codec Rozeti (`v1.3.3+8`):** Opus 160k / AAC kalite öncelikli akış sıralaması ve arayüzde aktif codec rozeti.
 - **Düşük RAM / CPU / Pil Tüketimi (`v1.3.3+8`):** `maxBufferDuration: 35s`, yalıtılmış `positionListenable` + `RepaintBoundary`, `ffplay -vn -sn -dn -threads 1` ve boşta kalma (idle) zamanlayıcısı.
 - **Ek Güvenlik Korumaları (`v1.3.3+8`):** `expectedSha256` regex doğrulaması, symlink kontrolü ve `ffplay` URL / User-Agent enjeksiyon koruması.
-- **Sanatçı Profili `Karıştır` (`v1.3.3+8`):** Tekilleştirilmiş, engellenen sanatçılardan arındırılmış ve CSPRNG Fisher-Yates ile karıştırılan sanatçı çalma sırası.
+- **Sanatçı Profili & Tüm Listelerde `Karıştır`:** Tüm oynatılabilir görünümlerde (Keşfet, Arama, Sanatçı Profili, Takip Edilenler, Beğenilenler, Çalma Listesi, Sıra, Şimdi Çalıyor / Mini Oynatıcı) tekilleştirilmiş, engelli-filtreli CSPRNG Fisher-Yates `Karıştır`.
+- **Paket A (`v1.4.0+11`):**
+  - **Tekrar Modu (`Kapalı / Liste / Tek`):** Android & Windows oynatıcılarda kalıcı döngü modu.
+  - **Uyku Zamanlayıcısı:** `15 / 30 / 45 / 60 dk` veya `Şarkı Sonunda Dur` (hafif geri sayım, pil dostu).
+  - **Otomatik Ses Dengeleme (`loudnessDb`):** InnerTube `loudnessDb` değeriyle parçalar arası ses sıçramalarını yumuşatma (Android `setVolume`, Windows sıkı doğrulanmış `ffplay -af volume=...dB`).
+  - **YouTube Linkinden Doğrudan Çalma:** Android `Paylaş / Aç` intent yakalayıcı (`ACTION_VIEW` / `ACTION_SEND`, sıkı HTTPS + host allowlist + `videoId` doğrulaması) ve hem Android hem Windows arama çubuğuna link yapıştırıp çalma.
+  - **Android SAF Yedek Seçici:** `ACTION_OPEN_DOCUMENT` (`5 MiB` sınır) ile kaldırma/yeniden kurma sonrası `ytm_library_backup.json` dosyasını tek dokunuşla geri yükleme.
+  - **Sabitlenmiş Windows Bağımlılıkları:** `windows_tui/requirements.txt` ile tekrarlanabilir CI derlemesi.
 - **Veri Koruma & Otomatik Yedekleme (`v1.3.4+9`):**
   - Kurulum öncesi **APK imza uyuşmazlığı uyarısı** (`checkApkSignatureMatch`): yeni APK farklı bir anahtarla imzalanmışsa kurulumdan önce uyarır ve tek dokunuşla yedekleme sunar.
   - **Sıfır gizli bilgi içeren** otomatik yerel kütüphane yedeği ve tek dokunuşla geri yükleme şeridi (yalnızca favoriler, takip/engelli sanatçılar ve çalma listeleri; token, şifre veya DPAPI verisi içermez).
@@ -103,8 +110,8 @@ Ayrıntılı güvenlik politikası, uygulanan kontroller ve bilinen sınırlamal
 ├── ytm_terminal/
 │   ├── lib/                        # Flutter Android uygulaması
 │   ├── android/                    # Android native (Keystore & APK yükleyici)
-│   ├── test/                       # 98 Flutter birim & widget testi
-│   ├── windows_tui/                # Taşınabilir Windows (PyQt5 + PyInstaller, 30 Windows birim testi)
+│   ├── test/                       # 115 Flutter birim & widget testi
+│   ├── windows_tui/                # Taşınabilir Windows (PyQt5 + PyInstaller, 36 Windows birim testi)
 │   ├── .github/workflows/release.yml
 │   ├── DESIGN.md
 │   ├── GUNCELLEME_REHBERI.md

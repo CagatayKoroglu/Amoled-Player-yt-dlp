@@ -21,6 +21,9 @@ class TerminalPlayerScreen extends StatefulWidget {
 }
 
 class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
+  static const MethodChannel _intentsChannel =
+      MethodChannel('com.ytmterminal/intents');
+
   final TextEditingController _searchController = TextEditingController();
   final TextEditingController _artistSearchController = TextEditingController();
   final FocusNode _searchFocusNode = FocusNode();
@@ -96,11 +99,50 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
     _lastNonPositionSig = _computeNonPositionSig();
     _c.addListener(_onUpdate);
     _searchFocusNode.addListener(_onUpdate);
+    _intentsChannel.setMethodCallHandler(_handleIntentCall);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         unawaited(_startAutoUpdateFlow());
+        unawaited(_checkInitialIntentVideoId());
       }
     });
+  }
+
+  Future<dynamic> _handleIntentCall(MethodCall call) async {
+    if (call.method == 'onVideoId') {
+      final raw = call.arguments;
+      if (raw is String && raw.trim().isNotEmpty) {
+        await _playIncomingVideoId(raw.trim());
+      }
+    }
+    return null;
+  }
+
+  Future<void> _checkInitialIntentVideoId() async {
+    try {
+      final rawId = await _intentsChannel.invokeMethod<String>(
+        'getInitialVideoId',
+      );
+      if (!mounted || rawId == null || rawId.trim().isEmpty) return;
+      await _playIncomingVideoId(rawId.trim());
+    } catch (_) {
+      // Intents channel may be unavailable on non-Android platforms or tests.
+    }
+  }
+
+  Future<void> _playIncomingVideoId(String videoId) async {
+    try {
+      final ok = await _c.playVideoId(videoId);
+      if (!mounted) return;
+      _showSnack(
+        ok ? 'Bağlantıdan oynatılıyor' : 'Geçersiz YouTube bağlantısı',
+      );
+    } catch (e) {
+      if (!mounted) return;
+      _showSnack(
+        'Oynatma başlatılamadı: ${PlayerController.sanitizeErrorMessage(e)}',
+      );
+    }
   }
 
   int _computeNonPositionSig() {
@@ -157,6 +199,10 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
       _c.isLoadingArtists,
       _c.autoRadio,
       _c.lowDataMode,
+      _c.repeatMode,
+      _c.loudnessNormalizationEnabled,
+      _c.hasSleepTimer,
+      _c.sleepTimerEndOfTrack,
       _c.statusMessage,
       _c.currentAudioQualityLabel,
       _c.duration.inMilliseconds,
@@ -488,6 +534,7 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
 
   @override
   void dispose() {
+    _intentsChannel.setMethodCallHandler(null);
     _c.removeListener(_onUpdate);
     _searchFocusNode.removeListener(_onUpdate);
     _searchFocusNode.dispose();
@@ -500,6 +547,15 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
     final q = _searchController.text.trim();
     if (q.isEmpty) {
       setState(() => _showingSearch = false);
+      return;
+    }
+    final linkedVideoId = PlayerController.extractYoutubeVideoId(q);
+    if (linkedVideoId != null) {
+      HapticFeedback.selectionClick();
+      _searchController.clear();
+      setState(() => _showingSearch = false);
+      FocusScope.of(context).unfocus();
+      unawaited(_playIncomingVideoId(linkedVideoId));
       return;
     }
     HapticFeedback.selectionClick();
@@ -650,9 +706,66 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
                       _c.toggleAutoRadio();
                     },
                   ),
+                  const SizedBox(height: 8),
+                  _SettingsToggleTile(
+                    key: const Key('settings_loudness_toggle'),
+                    icon: Icons.graphic_eq_rounded,
+                    title: 'Ses Dengeleme',
+                    subtitle: 'Şarkılar arası ses yüksekliğini otomatik dengeler',
+                    value: _c.loudnessNormalizationEnabled,
+                    activeLabel:
+                        _c.loudnessNormalizationEnabled ? 'AÇIK' : 'KAPALI',
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      _c.toggleLoudnessNormalization();
+                    },
+                  ),
                   const SizedBox(height: 12),
                   const Divider(height: 1, color: TerminalTheme.border),
                   const SizedBox(height: 8),
+                  ListTile(
+                    key: const Key('settings_sleep_timer_tile'),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                    leading: Icon(
+                      Icons.bedtime_rounded,
+                      color: _c.hasSleepTimer
+                          ? TerminalTheme.accent
+                          : TerminalTheme.textSecondary,
+                    ),
+                    title: const Text(
+                      'Uyku Zamanlayıcısı',
+                      style: TextStyle(
+                        color: TerminalTheme.textPrimary,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
+                      ),
+                    ),
+                    subtitle: ValueListenableBuilder<Duration?>(
+                      valueListenable: _c.sleepTimerRemaining,
+                      builder: (_, rem, __) {
+                        final text = _c.sleepTimerEndOfTrack
+                            ? 'Şarkı sonunda durdurulacak'
+                            : rem != null
+                                ? '${_formatSleepRemaining(rem)} kaldı'
+                                : 'Kapalı';
+                        return Text(
+                          text,
+                          style: const TextStyle(
+                            color: TerminalTheme.textSecondary,
+                            fontSize: 12,
+                          ),
+                        );
+                      },
+                    ),
+                    trailing: const Icon(
+                      Icons.chevron_right_rounded,
+                      color: TerminalTheme.textMuted,
+                    ),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _showSleepTimerSheet(context, _c, _showSnack);
+                    },
+                  ),
                   ListTile(
                     contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                     leading: Icon(
@@ -2538,7 +2651,7 @@ class _TerminalPlayerScreenState extends State<TerminalPlayerScreen> {
                     decoration: const InputDecoration(
                       isDense: true,
                       border: InputBorder.none,
-                      hintText: 'Şarkı, sanatçı veya albüm ara...',
+                      hintText: 'Şarkı, sanatçı veya YouTube linki...',
                       hintStyle: TextStyle(
                         color: TerminalTheme.textMuted,
                         fontSize: 14,
@@ -3966,6 +4079,7 @@ class _SettingsToggleTile extends StatelessWidget {
   final VoidCallback onTap;
 
   const _SettingsToggleTile({
+    super.key,
     required this.icon,
     required this.title,
     required this.subtitle,
@@ -4193,6 +4307,10 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
         _c.currentAudioQualityLabel,
         _c.autoRadio,
         _c.lowDataMode,
+        _c.repeatMode,
+        _c.loudnessNormalizationEnabled,
+        _c.hasSleepTimer,
+        _c.sleepTimerEndOfTrack,
         _c.queue.length,
         _c.currentIndex,
         _c.canShuffleQueue,
@@ -4302,6 +4420,77 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                     ),
                   ],
                   const Spacer(),
+                    ValueListenableBuilder<Duration?>(
+                      valueListenable: _c.sleepTimerRemaining,
+                      builder: (_, remaining, __) {
+                        if (!_c.sleepTimerEndOfTrack && remaining == null) {
+                          return const SizedBox.shrink();
+                        }
+                        final label = _c.sleepTimerEndOfTrack
+                            ? 'Şarkı sonu'
+                            : _formatSleepRemaining(remaining!);
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 4),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(
+                              TerminalTheme.radiusPill,
+                            ),
+                            onTap: () => _showSleepTimerSheet(
+                              context,
+                              _c,
+                              widget.onMessage,
+                            ),
+                            child: Container(
+                              key: const Key('now_playing_sleep_pill'),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: TerminalTheme.accentDim,
+                                borderRadius: BorderRadius.circular(
+                                  TerminalTheme.radiusPill,
+                                ),
+                                border: Border.all(
+                                  color: TerminalTheme.accent.withValues(
+                                    alpha: 0.45,
+                                  ),
+                                ),
+                              ),
+                              child: Text(
+                                label,
+                                style: const TextStyle(
+                                  fontFamily: TerminalTheme.monoFont,
+                                  color: TerminalTheme.accent,
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                    IconButton(
+                      key: const Key('now_playing_sleep_btn'),
+                      constraints: const BoxConstraints(
+                        minWidth: 36,
+                        minHeight: 36,
+                      ),
+                      padding: EdgeInsets.zero,
+                      iconSize: 20,
+                      tooltip: 'Uyku Zamanlayıcısı',
+                      onPressed: () {
+                        HapticFeedback.selectionClick();
+                        _showSleepTimerSheet(context, _c, widget.onMessage);
+                      },
+                      icon: Icon(
+                        Icons.bedtime_rounded,
+                        color: _c.hasSleepTimer
+                            ? TerminalTheme.accent
+                            : TerminalTheme.textSecondary,
+                      ),
+                    ),
                     IconButton(
                       tooltip: 'Kapat',
                       onPressed: () => Navigator.of(context).pop(),
@@ -4469,9 +4658,40 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    const SizedBox(width: 40),
                     IconButton(
-                      iconSize: 34,
+                      key: const Key('now_playing_repeat_btn'),
+                      constraints: const BoxConstraints(
+                        minWidth: 40,
+                        minHeight: 40,
+                      ),
+                      padding: EdgeInsets.zero,
+                      iconSize: 22,
+                      tooltip: switch (_c.repeatMode) {
+                        RepeatMode.off => 'Tekrar: Kapalı',
+                        RepeatMode.all => 'Tekrar: Liste',
+                        RepeatMode.one => 'Tekrar: Tek Şarkı',
+                      },
+                      onPressed: () {
+                        HapticFeedback.selectionClick();
+                        _c.cycleRepeatMode();
+                      },
+                      icon: Icon(
+                        _c.repeatMode == RepeatMode.one
+                            ? Icons.repeat_one_rounded
+                            : Icons.repeat_rounded,
+                        color: _c.repeatMode == RepeatMode.off
+                            ? TerminalTheme.textMuted.withValues(alpha: 0.55)
+                            : TerminalTheme.accent,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    IconButton(
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
+                      ),
+                      padding: EdgeInsets.zero,
+                      iconSize: 32,
                       tooltip: 'Önceki',
                       onPressed: () {
                         HapticFeedback.selectionClick();
@@ -4507,7 +4727,12 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                     ),
                     const SizedBox(width: 8),
                     IconButton(
-                      iconSize: 34,
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
+                      ),
+                      padding: EdgeInsets.zero,
+                      iconSize: 32,
                       tooltip: 'Sonraki',
                       onPressed: () {
                         HapticFeedback.selectionClick();
@@ -4518,6 +4743,7 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                         color: TerminalTheme.textPrimary,
                       ),
                     ),
+                    const SizedBox(width: 4),
                     IconButton(
                       key: const Key('now_playing_shuffle_btn'),
                       constraints: const BoxConstraints(
@@ -4619,6 +4845,18 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
                       },
                     ),
                     _ActionPill(
+                      key: const Key('now_playing_loudness_pill'),
+                      icon: Icons.graphic_eq_rounded,
+                      label: _c.loudnessNormalizationEnabled
+                          ? 'Ses Dengeleme: Açık'
+                          : 'Ses Dengeleme: Kapalı',
+                      active: _c.loudnessNormalizationEnabled,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        _c.toggleLoudnessNormalization();
+                      },
+                    ),
+                    _ActionPill(
                       icon: Icons.queue_music_rounded,
                       label: 'Sıra (${_c.queue.length})',
                       onTap: widget.onOpenQueue,
@@ -4630,6 +4868,131 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet> {
           ),
         );
   }
+}
+
+String _formatSleepRemaining(Duration d) {
+  final totalSeconds = d.inSeconds < 0 ? 0 : d.inSeconds;
+  final hours = totalSeconds ~/ 3600;
+  final minutes = (totalSeconds % 3600) ~/ 60;
+  final seconds = totalSeconds % 60;
+  final mm = minutes.toString().padLeft(2, '0');
+  final ss = seconds.toString().padLeft(2, '0');
+  if (hours > 0) {
+    return '$hours:$mm:$ss';
+  }
+  return '$mm:$ss';
+}
+
+Future<void> _showSleepTimerSheet(
+  BuildContext context,
+  PlayerController controller,
+  void Function(String msg) onMessage,
+) async {
+  await showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: TerminalTheme.surface,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      side: BorderSide(color: TerminalTheme.border),
+    ),
+    builder: (ctx) => SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 18),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const _SheetHandle(),
+            const SizedBox(height: 12),
+            const Text(
+              'Uyku Zamanlayıcısı',
+              style: TextStyle(
+                color: TerminalTheme.textPrimary,
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 10),
+            for (final mins in const [15, 30, 45, 60])
+              ListTile(
+                key: Key('sleep_opt_$mins'),
+                dense: true,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                leading: const Icon(
+                  Icons.timer_outlined,
+                  color: TerminalTheme.accent,
+                  size: 20,
+                ),
+                title: Text(
+                  '$mins dk',
+                  style: const TextStyle(
+                    color: TerminalTheme.textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                onTap: () {
+                  controller.setSleepTimerMinutes(mins);
+                  Navigator.pop(ctx);
+                  onMessage('Uyku zamanlayıcısı: $mins dk');
+                },
+              ),
+            ListTile(
+              key: const Key('sleep_opt_eot'),
+              dense: true,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+              leading: Icon(
+                Icons.music_off_rounded,
+                color: controller.sleepTimerEndOfTrack
+                    ? TerminalTheme.accent
+                    : TerminalTheme.textSecondary,
+                size: 20,
+              ),
+              title: Text(
+                'Şarkı Sonunda Dur',
+                style: TextStyle(
+                  color: controller.sleepTimerEndOfTrack
+                      ? TerminalTheme.accent
+                      : TerminalTheme.textPrimary,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              onTap: () {
+                controller.setSleepTimerEndOfTrack();
+                Navigator.pop(ctx);
+                onMessage('Şarkı sonunda durdurulacak');
+              },
+            ),
+            if (controller.hasSleepTimer)
+              ListTile(
+                key: const Key('sleep_opt_cancel'),
+                dense: true,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                leading: const Icon(
+                  Icons.close_rounded,
+                  color: TerminalTheme.danger,
+                  size: 20,
+                ),
+                title: const Text(
+                  'İptal',
+                  style: TextStyle(
+                    color: TerminalTheme.danger,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                onTap: () {
+                  controller.cancelSleepTimer();
+                  Navigator.pop(ctx);
+                  onMessage('Uyku zamanlayıcısı iptal edildi');
+                },
+              ),
+          ],
+        ),
+      ),
+    ),
+  );
 }
 
 class _NowPlayingProgressSection extends StatefulWidget {
@@ -4724,6 +5087,7 @@ class _ActionPill extends StatelessWidget {
   final VoidCallback onTap;
 
   const _ActionPill({
+    super.key,
     required this.icon,
     required this.label,
     this.active = false,
@@ -6273,6 +6637,51 @@ class _SyncSheetState extends State<_SyncSheet> {
                             icon: const Icon(Icons.restore_rounded, size: 15),
                             label: const Text(
                               'Cihaz Yedeğinden Geri Yükle',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                          ),
+                          OutlinedButton.icon(
+                            key: const Key('saf_restore_btn'),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: TerminalTheme.accent,
+                              side: const BorderSide(color: TerminalTheme.border),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                            ),
+                            onPressed: _busy
+                                ? null
+                                : () async {
+                                    setState(() => _busy = true);
+                                    try {
+                                      final count =
+                                          await _c.restoreLibraryViaFilePicker();
+                                      if (!mounted) return;
+                                      setState(() {
+                                        _isError = false;
+                                        _feedback = count > 0
+                                            ? '$count öğe dosyadan geri yüklendi.'
+                                            : 'İptal edildi veya yeni öğe bulunamadı.';
+                                      });
+                                      widget.onMessage(_feedback!);
+                                    } catch (e) {
+                                      if (!mounted) return;
+                                      setState(() {
+                                        _isError = true;
+                                        _feedback =
+                                            'Dosya geri yükleme hatası: ${PlayerController.sanitizeErrorMessage(e)}';
+                                      });
+                                      widget.onMessage(_feedback!);
+                                    } finally {
+                                      if (mounted) {
+                                        setState(() => _busy = false);
+                                      }
+                                    }
+                                  },
+                            icon: const Icon(Icons.folder_open_rounded, size: 15),
+                            label: const Text(
+                              'Dosyadan Seç (SAF)',
                               style: TextStyle(fontSize: 12),
                             ),
                           ),

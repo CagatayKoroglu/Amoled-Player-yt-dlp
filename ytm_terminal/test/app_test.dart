@@ -58,6 +58,12 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   final bool _isLoadingList = false;
   bool _autoRadio = true;
   bool _lowDataMode = false;
+  RepeatMode _repeatMode = RepeatMode.off;
+  bool _loudnessNormalizationEnabled = true;
+  double? _currentLoudnessDb;
+  bool _sleepTimerEndOfTrack = false;
+  final ValueNotifier<Duration?> _sleepTimerRemainingNotifier =
+      ValueNotifier<Duration?>(null);
   String? _statusMessage;
   String? _currentAudioQualityLabel;
   UpdateInfo? _availableUpdate;
@@ -81,6 +87,9 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   int googleDisconnectCalls = 0;
   int backupLibraryCalls = 0;
   int restoreLibraryCalls = 0;
+  int safRestoreCalls = 0;
+  int playVideoIdCalls = 0;
+  String? lastPlayedVideoId;
   int dismissBackupBannerCalls = 0;
   int stubRestoreCount = 3;
   Future<void> Function()? onBackupLibrary;
@@ -255,6 +264,30 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   }
 
   @override
+  Future<int> restoreLibraryViaFilePicker() async {
+    safRestoreCalls++;
+    _hasPendingBackupRestore = false;
+    notifyListeners();
+    return stubRestoreCount;
+  }
+
+  @override
+  Future<bool> playVideoId(String videoId) async {
+    if (!PlayerController.youtubeVideoIdRegex.hasMatch(videoId.trim())) {
+      return false;
+    }
+    playVideoIdCalls++;
+    lastPlayedVideoId = videoId.trim();
+    return playTrack(
+      Track(
+        videoId: videoId.trim(),
+        title: 'YouTube Parçası',
+        artist: 'Bağlantıdan Oynatılıyor',
+      ),
+    ).then((_) => true);
+  }
+
+  @override
   Future<void> checkForUpdatesSilently() async {}
 
   @override
@@ -321,6 +354,61 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   bool get autoRadio => _autoRadio;
   @override
   bool get lowDataMode => _lowDataMode;
+  @override
+  RepeatMode get repeatMode => _repeatMode;
+  @override
+  bool get loudnessNormalizationEnabled => _loudnessNormalizationEnabled;
+  @override
+  double? get currentLoudnessDb => _currentLoudnessDb;
+  @override
+  bool get sleepTimerEndOfTrack => _sleepTimerEndOfTrack;
+  @override
+  ValueListenable<Duration?> get sleepTimerRemaining =>
+      _sleepTimerRemainingNotifier;
+  @override
+  bool get hasSleepTimer =>
+      _sleepTimerEndOfTrack || _sleepTimerRemainingNotifier.value != null;
+  @override
+  Future<void> setRepeatMode(RepeatMode mode) async {
+    _repeatMode = mode;
+    notifyListeners();
+  }
+  @override
+  Future<void> cycleRepeatMode() {
+    final nextMode = switch (_repeatMode) {
+      RepeatMode.off => RepeatMode.all,
+      RepeatMode.all => RepeatMode.one,
+      RepeatMode.one => RepeatMode.off,
+    };
+    return setRepeatMode(nextMode);
+  }
+  @override
+  void setSleepTimerMinutes(int minutes) {
+    _sleepTimerEndOfTrack = false;
+    _sleepTimerRemainingNotifier.value =
+        minutes > 0 ? Duration(minutes: minutes) : null;
+    notifyListeners();
+  }
+  @override
+  void setSleepTimerEndOfTrack() {
+    _sleepTimerEndOfTrack = true;
+    _sleepTimerRemainingNotifier.value = null;
+    notifyListeners();
+  }
+  @override
+  void cancelSleepTimer() {
+    _sleepTimerEndOfTrack = false;
+    _sleepTimerRemainingNotifier.value = null;
+    notifyListeners();
+  }
+  @override
+  Future<void> setLoudnessNormalizationEnabled(bool enabled) async {
+    _loudnessNormalizationEnabled = enabled;
+    notifyListeners();
+  }
+  @override
+  Future<void> toggleLoudnessNormalization() =>
+      setLoudnessNormalizationEnabled(!_loudnessNormalizationEnabled);
   @override
   String? get statusMessage => _statusMessage;
   @override
@@ -573,6 +661,7 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   @override
   void dispose() {
     _positionNotifier.dispose();
+    _sleepTimerRemainingNotifier.dispose();
     super.dispose();
   }
 
@@ -583,7 +672,9 @@ class FakePlayerController extends ChangeNotifier implements PlayerController {
   }
 
   @override
-  Future<void> next() async {}
+  Future<void> debugHandleTrackCompleted() async {}
+  @override
+  Future<void> next({bool fromNaturalCompletion = false}) async {}
   @override
   Future<void> previous() async {}
   @override
@@ -1855,6 +1946,271 @@ void main() {
         ctrl.lastPlayedFromList!.map((t) => t.videoId).toSet(),
         equals({'a1', 'a2', 'a3'}),
       );
+    });
+
+    testWidgets(
+        'Now Playing repeat, sleep timer, and loudness pill fit cleanly on 360px',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()
+        ..seed(
+          queue: const [
+            Track(
+              videoId: 'r1',
+              title: 'Tekrar Test',
+              artist: 'Sanatçı',
+              durationSeconds: 180,
+            ),
+            Track(
+              videoId: 'r2',
+              title: 'Sıradaki Şarkı',
+              artist: 'Sanatçı',
+              durationSeconds: 200,
+            ),
+            Track(
+              videoId: 'r3',
+              title: 'Üçüncü Şarkı',
+              artist: 'Sanatçı',
+              durationSeconds: 210,
+            ),
+          ],
+          currentIndex: 0,
+          duration: const Duration(seconds: 180),
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Tekrar Test').first);
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('now_playing_repeat_btn')), findsOneWidget);
+      expect(find.byKey(const Key('now_playing_shuffle_btn')), findsOneWidget);
+      expect(find.byKey(const Key('now_playing_sleep_btn')), findsOneWidget);
+      expect(find.byKey(const Key('now_playing_loudness_pill')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Cycle repeat: off -> all -> one -> off
+      await tester.tap(find.byKey(const Key('now_playing_repeat_btn')));
+      await tester.pumpAndSettle();
+      expect(ctrl.repeatMode, equals(RepeatMode.all));
+
+      await tester.tap(find.byKey(const Key('now_playing_repeat_btn')));
+      await tester.pumpAndSettle();
+      expect(ctrl.repeatMode, equals(RepeatMode.one));
+
+      await tester.tap(find.byKey(const Key('now_playing_repeat_btn')));
+      await tester.pumpAndSettle();
+      expect(ctrl.repeatMode, equals(RepeatMode.off));
+
+      // Toggle loudness normalization pill
+      expect(ctrl.loudnessNormalizationEnabled, isTrue);
+      await tester.tap(find.byKey(const Key('now_playing_loudness_pill')));
+      await tester.pumpAndSettle();
+      expect(ctrl.loudnessNormalizationEnabled, isFalse);
+
+      // Open sleep timer picker, select 15 dk, verify pill, then cancel
+      await tester.tap(find.byKey(const Key('now_playing_sleep_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('sleep_opt_15')), findsOneWidget);
+      expect(find.byKey(const Key('sleep_opt_30')), findsOneWidget);
+      expect(find.byKey(const Key('sleep_opt_45')), findsOneWidget);
+      expect(find.byKey(const Key('sleep_opt_60')), findsOneWidget);
+      expect(find.byKey(const Key('sleep_opt_eot')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('sleep_opt_15')));
+      await tester.pumpAndSettle();
+      expect(ctrl.hasSleepTimer, isTrue);
+      expect(find.byKey(const Key('now_playing_sleep_pill')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.byKey(const Key('now_playing_sleep_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('sleep_opt_cancel')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('sleep_opt_cancel')));
+      await tester.pumpAndSettle();
+      expect(ctrl.hasSleepTimer, isFalse);
+    });
+
+    testWidgets(
+        'Sync sheet displays SAF restore button on 360px and invokes picker',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctrl = FakePlayerController()..seed(autoBackupAvailable: true);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('header_sync_btn')));
+      await tester.pumpAndSettle();
+
+      final safBtn = find.byKey(const Key('saf_restore_btn'));
+      expect(safBtn, findsOneWidget);
+      expect(find.text('Dosyadan Seç (SAF)'), findsOneWidget);
+      await tester.ensureVisible(safBtn);
+      await tester.tap(safBtn);
+      await tester.pumpAndSettle();
+
+      expect(ctrl.safRestoreCalls, equals(1));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('pasting YouTube Music link in Search plays videoId directly',
+        (tester) async {
+      final ctrl = FakePlayerController();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: TerminalTheme.build(),
+          home: TerminalPlayerScreen(controller: ctrl),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byType(TextField).first,
+        'https://music.youtube.com/watch?v=dQw4w9WgXcQ',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+
+      expect(ctrl.playVideoIdCalls, equals(1));
+      expect(ctrl.lastPlayedVideoId, equals('dQw4w9WgXcQ'));
+    });
+
+    test('extractYoutubeVideoId enforces strict https host allowlist and ID format',
+        () {
+      expect(
+        PlayerController.extractYoutubeVideoId(
+          'https://youtube.com/watch?v=dQw4w9WgXcQ',
+        ),
+        equals('dQw4w9WgXcQ'),
+      );
+      expect(
+        PlayerController.extractYoutubeVideoId(
+          'https://www.youtube.com/watch?v=abc_123-XYZ&list=PL123',
+        ),
+        equals('abc_123-XYZ'),
+      );
+      expect(
+        PlayerController.extractYoutubeVideoId(
+          'https://m.youtube.com/shorts/shortVid99',
+        ),
+        equals('shortVid99'),
+      );
+      expect(
+        PlayerController.extractYoutubeVideoId(
+          'https://music.youtube.com/watch?v=musicId_12',
+        ),
+        equals('musicId_12'),
+      );
+      expect(
+        PlayerController.extractYoutubeVideoId(
+          'https://www.youtube.com/live/liveId_789',
+        ),
+        equals('liveId_789'),
+      );
+      expect(
+        PlayerController.extractYoutubeVideoId('https://youtu.be/dQw4w9WgXcQ'),
+        equals('dQw4w9WgXcQ'),
+      );
+
+      for (final bad in [
+        '',
+        'http://youtube.com/watch?v=dQw4w9WgXcQ',
+        'javascript:alert(1)',
+        'file:///sdcard/watch?v=dQw4w9WgXcQ',
+        'https://youtube.com@evil.com/watch?v=dQw4w9WgXcQ',
+        'https://user:pass@music.youtube.com/watch?v=dQw4w9WgXcQ',
+        'https://evil.com/watch?v=dQw4w9WgXcQ',
+        'https://evil-youtube.com/watch?v=dQw4w9WgXcQ',
+        'https://youtu.be/dQw4w9WgXcQ/extra',
+        'https://youtube.com/watch?v=abc',
+        'https://youtube.com/watch?v=bad!chars',
+        'https://youtube.com/watch?v=dQw4w9WgXcQ\n',
+        r'https://youtube.com\watch?v=dQw4w9WgXcQ',
+      ]) {
+        expect(
+          PlayerController.extractYoutubeVideoId(bad),
+          isNull,
+          reason: 'Should reject "$bad"',
+        );
+      }
+    });
+
+    test('PlayerController repeatMode, sleepTimer, loudness toggle, and playVideoId',
+        () async {
+      final store = LocalStore(dbPath: inMemoryDatabasePath);
+      final ctrl = PlayerController(localStore: store);
+      addTearDown(ctrl.dispose);
+
+      // Repeat mode parsing and cycling + pref persistence
+      expect(PlayerController.parseRepeatMode(null), equals(RepeatMode.off));
+      expect(PlayerController.parseRepeatMode('all'), equals(RepeatMode.all));
+      expect(PlayerController.parseRepeatMode('one'), equals(RepeatMode.one));
+      expect(PlayerController.parseRepeatMode('bogus'), equals(RepeatMode.off));
+
+      await ctrl.cycleRepeatMode();
+      expect(ctrl.repeatMode, equals(RepeatMode.all));
+      expect(await store.getPref(PlayerController.prefRepeatMode), 'all');
+      await ctrl.cycleRepeatMode();
+      expect(ctrl.repeatMode, equals(RepeatMode.one));
+      expect(await store.getPref(PlayerController.prefRepeatMode), 'one');
+      await ctrl.cycleRepeatMode();
+      expect(ctrl.repeatMode, equals(RepeatMode.off));
+      expect(await store.getPref(PlayerController.prefRepeatMode), 'off');
+
+      // Loudness normalization toggle + pref persistence
+      expect(ctrl.loudnessNormalizationEnabled, isTrue);
+      await ctrl.toggleLoudnessNormalization();
+      expect(ctrl.loudnessNormalizationEnabled, isFalse);
+      expect(
+        await store.getPref(PlayerController.prefLoudnessNormalization),
+        'false',
+      );
+      await ctrl.setLoudnessNormalizationEnabled(true);
+      expect(ctrl.loudnessNormalizationEnabled, isTrue);
+      expect(
+        await store.getPref(PlayerController.prefLoudnessNormalization),
+        'true',
+      );
+
+      // Sleep timer state + ValueListenable
+      ctrl.setSleepTimerMinutes(15);
+      expect(ctrl.hasSleepTimer, isTrue);
+      expect(ctrl.sleepTimerEndOfTrack, isFalse);
+      expect(ctrl.sleepTimerRemaining.value, equals(const Duration(minutes: 15)));
+
+      ctrl.setSleepTimerEndOfTrack();
+      expect(ctrl.hasSleepTimer, isTrue);
+      expect(ctrl.sleepTimerEndOfTrack, isTrue);
+      expect(ctrl.sleepTimerRemaining.value, isNull);
+
+      ctrl.cancelSleepTimer();
+      expect(ctrl.hasSleepTimer, isFalse);
+      expect(ctrl.sleepTimerEndOfTrack, isFalse);
+
+      // playVideoId rejects invalid IDs
+      expect(await ctrl.playVideoId('bad'), isFalse);
+      expect(await ctrl.playVideoId('https://evil.com/x'), isFalse);
+      expect(await ctrl.playVideoId('abc;drop'), isFalse);
     });
   });
 }

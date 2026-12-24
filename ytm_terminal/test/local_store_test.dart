@@ -199,6 +199,7 @@ void main() {
     expect(await DeviceBackupService.hasLibraryBackup(), isFalse);
     expect(await DeviceBackupService.readLibraryBackup(), isNull);
     expect(await DeviceBackupService.saveLibraryBackup('{}'), isFalse);
+    expect(await DeviceBackupService.pickAndReadLibraryBackup(), isNull);
   });
 
   test('UpdateService.checkApkSignatureMatch handles mismatch and non-Android', () async {

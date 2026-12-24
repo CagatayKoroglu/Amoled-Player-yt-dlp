@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import sys
 import threading
+import time
 from pathlib import Path
 
 from PyQt5.QtCore import QEvent, QObject, QSize, Qt, QTimer, pyqtSignal
@@ -42,6 +44,8 @@ from ytm_backend import (
     PREF_AUTO_UPDATE_DOWNLOAD,
     PREF_AUTO_UPDATE_ENABLED,
     PREF_GITHUB_UPDATE_REPO,
+    PREF_LOUDNESS_NORMALIZATION_ENABLED,
+    PREF_REPEAT_MODE,
     AudioPlayerProcess,
     LanSyncServer,
     LocalStore,
@@ -54,11 +58,15 @@ from ytm_backend import (
     disconnect_google_sync,
     download_and_apply_windows_update,
     download_and_verify_windows_update,
+    extract_youtube_video_id,
     get_effective_update_repo,
     get_github_token,
     get_google_sync_status,
     get_local_lan_ip,
     has_github_token,
+    loudness_db_to_volume_filter,
+    next_repeat_mode,
+    normalize_repeat_mode,
     record_update_check,
     sanitize_error_message,
     should_auto_check_update,
@@ -179,6 +187,12 @@ QPushButton#transportBtn {
 QPushButton#transportBtn:hover {
     border: 1px solid #00FF66;
     color: #00FF66;
+}
+QPushButton#transportBtn[active="true"] {
+    background-color: #0A2617;
+    color: #00FF66;
+    border: 1px solid #00FF66;
+    font-weight: bold;
 }
 QListWidget {
     background-color: #000000;
@@ -457,8 +471,9 @@ class YtmDesktopApp(QMainWindow):
     track_finished = pyqtSignal()
     artist_latest_loaded = pyqtSignal(list)
     artist_search_done = pyqtSignal(list)
-    artist_detail_loaded = pyqtSignal(dict)
+    artist_detail_loaded = pyqtSignal(str, dict)
     artist_follow_done = pyqtSignal()
+    link_metadata_loaded = pyqtSignal(object)
     sync_received = pyqtSignal()
     auto_update_found = pyqtSignal(dict)
     auto_update_progress = pyqtSignal(int, str)
@@ -488,6 +503,15 @@ class YtmDesktopApp(QMainWindow):
         self.showing_search: bool = False
         self.auto_radio: bool = True
         self.low_data: bool = False
+        self.loudness_normalization: bool = self.store.get_bool_pref(
+            PREF_LOUDNESS_NORMALIZATION_ENABLED, default=True
+        )
+        self.repeat_mode: str = normalize_repeat_mode(
+            self.store.get_pref(PREF_REPEAT_MODE)
+        )
+        self._sleep_deadline_mono: float | None = None
+        self._sleep_end_of_track: bool = False
+        self._sleep_last_label: str = ""
         self.active_playlist_id: int | None = None
         self.showing_favorites: bool = False
         self.playlist_tracks: list[Track] = []
@@ -524,6 +548,14 @@ class YtmDesktopApp(QMainWindow):
         self._timer.setInterval(500)
         self._timer.timeout.connect(self._update_progress)
 
+        self._sleep_timer = QTimer(self)
+        self._sleep_timer.setInterval(1000)
+        self._sleep_timer.timeout.connect(self._on_sleep_tick)
+
+        self._update_loudness_button()
+        self._update_repeat_button()
+        self._update_sleep_button()
+
         self._load_discover_feed("Tümü")
         self._check_local_backup_restore()
         QTimer.singleShot(1500, self._maybe_auto_check_update)
@@ -543,23 +575,34 @@ class YtmDesktopApp(QMainWindow):
 
         # Top Bar
         top = QHBoxLayout()
+        top.setSpacing(5)
         brand = QLabel("● YTM://PLAY")
         brand.setStyleSheet(
-            "font-family: Consolas; font-weight: bold; color: #00FF66; font-size: 14px;"
+            "font-family: Consolas; font-weight: bold; color: #00FF66; font-size: 13px;"
         )
         top.addWidget(brand)
         top.addStretch()
 
+        top_btn_style = "padding: 4px 7px; font-size: 10.5px;"
         self.btn_quality = QPushButton("YÜKSEK SES")
+        self.btn_quality.setStyleSheet(top_btn_style)
         self.btn_quality.clicked.connect(self._toggle_quality)
+        self.btn_loudness = QPushButton("DENGE: ON")
+        self.btn_loudness.setStyleSheet(top_btn_style)
+        self.btn_loudness.setToolTip("Otomatik ses seviyesi dengeleme (loudnessDb)")
+        self.btn_loudness.clicked.connect(self._toggle_loudness_normalization)
         self.btn_radio = QPushButton("RADYO: ON")
+        self.btn_radio.setStyleSheet(top_btn_style)
         self.btn_radio.setProperty("active", "true")
         self.btn_radio.clicked.connect(self._toggle_radio)
         self.btn_sync = QPushButton("SYNC")
+        self.btn_sync.setStyleSheet(top_btn_style)
         self.btn_sync.clicked.connect(self._show_sync_dialog)
         self.btn_update = QPushButton("Güncelle")
+        self.btn_update.setStyleSheet(top_btn_style)
         self.btn_update.clicked.connect(self._show_update_dialog)
         top.addWidget(self.btn_quality)
+        top.addWidget(self.btn_loudness)
         top.addWidget(self.btn_radio)
         top.addWidget(self.btn_sync)
         top.addWidget(self.btn_update)
@@ -692,10 +735,21 @@ class YtmDesktopApp(QMainWindow):
         self.btn_dock_shuffle.setToolTip("Sıradaki şarkıları karıştır")
         self.btn_dock_shuffle.setEnabled(False)
         self.btn_dock_shuffle.clicked.connect(self._shuffle_queue)
+        self.btn_dock_repeat = QPushButton("↻")
+        self.btn_dock_repeat.setObjectName("transportBtn")
+        self.btn_dock_repeat.setToolTip("Tekrar: Kapalı (tıkla: Liste → Tek)")
+        self.btn_dock_repeat.clicked.connect(self._cycle_repeat_mode)
+        self.btn_dock_sleep = QPushButton("⏱")
+        self.btn_dock_sleep.setObjectName("transportBtn")
+        self.btn_dock_sleep.setToolTip("Uyku zamanlayıcısı")
+        self.btn_dock_sleep.clicked.connect(self._show_sleep_menu)
+        row1.setSpacing(4)
         row1.addWidget(btn_prev)
         row1.addWidget(self.btn_play)
         row1.addWidget(btn_next)
         row1.addWidget(self.btn_dock_shuffle)
+        row1.addWidget(self.btn_dock_repeat)
+        row1.addWidget(self.btn_dock_sleep)
         dock_l.addLayout(row1)
 
         seek_row = QHBoxLayout()
@@ -721,7 +775,7 @@ class YtmDesktopApp(QMainWindow):
 
         search_row = QHBoxLayout()
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Şarkı, sanatçı veya YouTube ara...")
+        self.search_input.setPlaceholderText("Şarkı, sanatçı veya YouTube linki yapıştır...")
         self.search_input.returnPressed.connect(self._run_search)
         btn_clear = QPushButton("Temizle")
         btn_clear.clicked.connect(self._clear_search)
@@ -1097,11 +1151,12 @@ class YtmDesktopApp(QMainWindow):
         self.playback_started.connect(self._on_playback_started)
         self.playback_error.connect(self._on_playback_error)
         self.similar_loaded.connect(self._on_similar_loaded)
-        self.track_finished.connect(self._next_track)
+        self.track_finished.connect(self._on_track_finished)
         self.artist_latest_loaded.connect(self._on_followed_latest_loaded)
         self.artist_search_done.connect(self._on_artist_search_done)
         self.artist_detail_loaded.connect(self._on_artist_detail_loaded)
         self.artist_follow_done.connect(self._refresh_artists_ui)
+        self.link_metadata_loaded.connect(self._on_link_metadata_loaded)
         self.sync_received.connect(self._on_sync_received)
         self.auto_update_found.connect(self._on_auto_update_found)
         self.auto_update_progress.connect(self._on_auto_update_progress)
@@ -1180,6 +1235,26 @@ class YtmDesktopApp(QMainWindow):
         q = self.search_input.text().strip()
         if not q:
             return
+        link_vid = extract_youtube_video_id(q)
+        if link_vid:
+            placeholder = Track(
+                video_id=link_vid,
+                title=f"YouTube ({link_vid})",
+                artist="bilgi alınıyor...",
+                source_type="LINK",
+            )
+            self.lbl_discover_status.setText(f"YouTube bağlantısı oynatılıyor: {link_vid}")
+            self.lbl_discover_status.show()
+            self._play_track(placeholder, from_list=[placeholder])
+
+            def meta_worker() -> None:
+                info = self.backend.get_track_info(link_vid)
+                if info is not None:
+                    self.link_metadata_loaded.emit(info)
+
+            threading.Thread(target=meta_worker, daemon=True).start()
+            return
+
         self.showing_search = True
         self.search_results = []
         self.lbl_feed_title.setText(f'ARAMA: "{q}" (aranıyor...)')
@@ -1192,6 +1267,23 @@ class YtmDesktopApp(QMainWindow):
             self.search_done.emit(res, arts, q)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _on_link_metadata_loaded(self, info: Track) -> None:
+        if not isinstance(info, Track):
+            return
+        updated = False
+        for i, t in enumerate(self.queue):
+            if t.video_id == info.video_id:
+                self.queue[i] = info
+                updated = True
+        if updated:
+            cur = self.current_track
+            if cur and cur.video_id == info.video_id:
+                self.lbl_title.setText(info.title)
+                if not self._buffering:
+                    self.lbl_artist.setText(info.artist)
+                self.lbl_dur.setText(Track.format_duration(info.duration_seconds or 0))
+            self._render_queue()
 
     def _clear_search(self) -> None:
         self.search_input.clear()
@@ -1428,18 +1520,25 @@ class YtmDesktopApp(QMainWindow):
         self._play_track(shuffled[0], from_list=shuffled)
 
     def _shuffle_queue(self) -> None:
-        new_queue, count = shuffle_upcoming_queue(self.queue, self.current_index)
-        if count <= 0:
+        new_queue, count = shuffle_upcoming_queue(
+            self.queue,
+            self.current_index,
+            blocked_artists=self.store.get_blocked_artists(),
+            deduplicate=True,
+        )
+        scrubbed = len(new_queue) != len(self.queue)
+        if count <= 0 and not scrubbed:
             self._update_queue_action_buttons()
             return
         has_active = 0 <= self.current_index < len(new_queue)
         self.queue = new_queue
         self._render_queue()
-        self.lbl_queue_status.setText(
-            f"Sıradaki {count} şarkı karıştırıldı"
-            if has_active
-            else f"{count} şarkı karıştırıldı"
-        )
+        if count > 0:
+            self.lbl_queue_status.setText(
+                f"Sıradaki {count} şarkı karıştırıldı"
+                if has_active
+                else f"{count} şarkı karıştırıldı"
+            )
         if has_active:
             self._prefetch_next_track()
 
@@ -1655,7 +1754,7 @@ class YtmDesktopApp(QMainWindow):
 
         def worker() -> None:
             profile = self.backend.get_artist_profile(aid, artist_name=name)
-            self.artist_detail_loaded.emit(profile)
+            self.artist_detail_loaded.emit(aid, profile)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1689,7 +1788,9 @@ class YtmDesktopApp(QMainWindow):
             self._populate_track_list(self.art_detail_list, tracks)
             self._update_artist_action_buttons()
 
-    def _on_artist_detail_loaded(self, profile: dict) -> None:
+    def _on_artist_detail_loaded(self, artist_id: str, profile: dict) -> None:
+        if not self.selected_artist or self.selected_artist[0] != artist_id:
+            return
         self.selected_artist_profile = profile
         self._switch_artist_profile_tab(self.artist_profile_tab, reload_list=True)
 
@@ -1935,11 +2036,17 @@ class YtmDesktopApp(QMainWindow):
 
     def _on_pl_track_clicked(self, item: QListWidgetItem) -> None:
         track: Track = item.data(Qt.UserRole)
-        playable = [
-            t
-            for t in self.playlist_tracks
-            if not self.store.is_track_blocked(t) or t.video_id == track.video_id
-        ]
+        playable: list[Track] = []
+        seen: set[str] = set()
+        for t in self.playlist_tracks:
+            if not isinstance(t, Track):
+                continue
+            vid = (t.video_id or "").strip()
+            if not vid or vid in seen:
+                continue
+            if not self.store.is_track_blocked(t) or vid == track.video_id:
+                seen.add(vid)
+                playable.append(t)
         self._play_track(track, from_list=playable)
 
     def _on_queue_clicked(self, item: QListWidgetItem) -> None:
@@ -1988,6 +2095,7 @@ class YtmDesktopApp(QMainWindow):
         self._render_queue()
 
         low_data = self.low_data
+        loudness_enabled = self.loudness_normalization
         self._active_low_data = low_data
 
         def worker() -> None:
@@ -1995,7 +2103,11 @@ class YtmDesktopApp(QMainWindow):
                 url = self.backend.resolve_audio_url(track.video_id, low_data=low_data)
                 if gen != self._play_generation:
                     return
-                self.player.play_url(url)
+                loudness_db = self.backend.get_audio_loudness_db(track.video_id)
+                vol_filter = loudness_db_to_volume_filter(
+                    loudness_db, enabled=loudness_enabled
+                )
+                self.player.play_url(url, volume_filter=vol_filter)
                 if gen != self._play_generation:
                     return
                 self.store.record_history(track)
@@ -2091,9 +2203,30 @@ class YtmDesktopApp(QMainWindow):
         self.btn_play.setText("||" if playing else "▶")
         self._sync_progress_timer()
 
+    def _on_track_finished(self) -> None:
+        if self._sleep_end_of_track:
+            self._trigger_sleep_stop("Uyku zamanlayıcısı: şarkı sonunda durduruldu")
+            return
+        if self.repeat_mode == "one" and self.current_track is not None:
+            self._start_current()
+            return
+        if self.current_index + 1 < len(self.queue):
+            self.current_index += 1
+            self._start_current()
+            return
+        if self.repeat_mode == "all" and self.queue:
+            self.current_index = 0
+            self._start_current()
+            return
+        self.btn_play.setText("▶")
+        self._sync_progress_timer()
+
     def _next_track(self) -> None:
         if self.current_index + 1 < len(self.queue):
             self.current_index += 1
+            self._start_current()
+        elif self.repeat_mode == "all" and self.queue:
+            self.current_index = 0
             self._start_current()
 
     def _prev_track(self) -> None:
@@ -2156,6 +2289,140 @@ class YtmDesktopApp(QMainWindow):
         self.btn_quality.setProperty("active", "true" if self.low_data else "false")
         self.btn_quality.style().unpolish(self.btn_quality)
         self.btn_quality.style().polish(self.btn_quality)
+
+    def _update_loudness_button(self) -> None:
+        self.btn_loudness.setText(
+            "DENGE: ON" if self.loudness_normalization else "DENGE: OFF"
+        )
+        self.btn_loudness.setProperty(
+            "active", "true" if self.loudness_normalization else "false"
+        )
+        self.btn_loudness.style().unpolish(self.btn_loudness)
+        self.btn_loudness.style().polish(self.btn_loudness)
+
+    def _toggle_loudness_normalization(self) -> None:
+        self.loudness_normalization = not self.loudness_normalization
+        self.store.set_bool_pref(
+            PREF_LOUDNESS_NORMALIZATION_ENABLED, self.loudness_normalization
+        )
+        self._update_loudness_button()
+        cur = self.current_track
+        if cur is not None:
+            loudness_db = self.backend.get_audio_loudness_db(cur.video_id)
+            vol_filter = loudness_db_to_volume_filter(
+                loudness_db, enabled=self.loudness_normalization
+            )
+            self.player.set_volume_filter(vol_filter)
+
+    def _update_repeat_button(self) -> None:
+        mode = self.repeat_mode
+        if mode == "one":
+            self.btn_dock_repeat.setText("↻1")
+            self.btn_dock_repeat.setProperty("active", "true")
+            self.btn_dock_repeat.setToolTip("Tekrar: Tek (bu şarkı döner)")
+        elif mode == "all":
+            self.btn_dock_repeat.setText("↻")
+            self.btn_dock_repeat.setProperty("active", "true")
+            self.btn_dock_repeat.setToolTip("Tekrar: Liste (tüm sıra döner)")
+        else:
+            self.btn_dock_repeat.setText("↻")
+            self.btn_dock_repeat.setProperty("active", "false")
+            self.btn_dock_repeat.setToolTip("Tekrar: Kapalı (tıkla: Liste → Tek)")
+        self.btn_dock_repeat.style().unpolish(self.btn_dock_repeat)
+        self.btn_dock_repeat.style().polish(self.btn_dock_repeat)
+
+    def _cycle_repeat_mode(self) -> None:
+        self.repeat_mode = next_repeat_mode(self.repeat_mode)
+        self.store.set_pref(PREF_REPEAT_MODE, self.repeat_mode)
+        self._update_repeat_button()
+
+    def _update_sleep_button(self) -> None:
+        if self._sleep_end_of_track:
+            label = "⏱ Son"
+            active = "true"
+            tip = "Uyku zamanlayıcısı: Şarkı sonunda dur"
+        elif self._sleep_deadline_mono is not None:
+            rem_secs = max(0.0, self._sleep_deadline_mono - time.monotonic())
+            rem_mins = max(1, int(math.ceil(rem_secs / 60.0)))
+            label = f"⏱ {rem_mins}d"
+            active = "true"
+            tip = f"Uyku zamanlayıcısı: {rem_mins} dk kaldı"
+        else:
+            label = "⏱"
+            active = "false"
+            tip = "Uyku zamanlayıcısı"
+        if label != self._sleep_last_label or self.btn_dock_sleep.property("active") != active:
+            self._sleep_last_label = label
+            self.btn_dock_sleep.setText(label)
+            self.btn_dock_sleep.setProperty("active", active)
+            self.btn_dock_sleep.setToolTip(tip)
+            self.btn_dock_sleep.style().unpolish(self.btn_dock_sleep)
+            self.btn_dock_sleep.style().polish(self.btn_dock_sleep)
+
+    def _show_sleep_menu(self) -> None:
+        menu = QMenu(self)
+        minute_actions = {}
+        for mins in (15, 30, 45, 60):
+            minute_actions[menu.addAction(f"{mins} dk")] = mins
+        act_end = menu.addAction("Şarkı Sonunda Dur")
+        menu.addSeparator()
+        act_cancel = menu.addAction("İptal")
+        act_cancel.setEnabled(
+            self._sleep_end_of_track or self._sleep_deadline_mono is not None
+        )
+        chosen = menu.exec_(
+            self.btn_dock_sleep.mapToGlobal(self.btn_dock_sleep.rect().topLeft())
+        )
+        if chosen is None:
+            return
+        if chosen in minute_actions:
+            self._set_sleep_minutes(minute_actions[chosen])
+        elif chosen == act_end:
+            self._set_sleep_end_of_track()
+        elif chosen == act_cancel:
+            self._cancel_sleep_timer()
+
+    def _set_sleep_minutes(self, minutes: int) -> None:
+        self._sleep_end_of_track = False
+        self._sleep_deadline_mono = time.monotonic() + (max(1, minutes) * 60.0)
+        if not self._sleep_timer.isActive():
+            self._sleep_timer.start(1000)
+        self._update_sleep_button()
+
+    def _set_sleep_end_of_track(self) -> None:
+        self._sleep_deadline_mono = None
+        if self._sleep_timer.isActive():
+            self._sleep_timer.stop()
+        self._sleep_end_of_track = True
+        self._update_sleep_button()
+
+    def _cancel_sleep_timer(self, update_ui: bool = True) -> None:
+        self._sleep_deadline_mono = None
+        self._sleep_end_of_track = False
+        if self._sleep_timer.isActive():
+            self._sleep_timer.stop()
+        if update_ui:
+            self._update_sleep_button()
+
+    def _on_sleep_tick(self) -> None:
+        if self._sleep_deadline_mono is None:
+            if self._sleep_timer.isActive():
+                self._sleep_timer.stop()
+            return
+        if time.monotonic() >= self._sleep_deadline_mono:
+            self._trigger_sleep_stop("Uyku zamanlayıcısı: durduruldu")
+            return
+        self._update_sleep_button()
+
+    def _trigger_sleep_stop(self, message: str) -> None:
+        self._cancel_sleep_timer(update_ui=True)
+        self._play_generation += 1
+        self._buffering = False
+        self.player.stop()
+        self.lbl_audio_quality.hide()
+        self.lbl_artist.setText(message)
+        self.btn_play.setText("▶")
+        self._sync_progress_timer()
 
     def _check_local_backup_restore(self) -> None:
         if self.store.is_library_empty() and self.store.has_local_backup():
@@ -2981,6 +3248,7 @@ class YtmDesktopApp(QMainWindow):
         dlg.exec_()
 
     def closeEvent(self, event) -> None:
+        self._cancel_sleep_timer(update_ui=False)
         self._timer.stop()
         self._cleanup_staged_update()
         self.sync_server.stop()

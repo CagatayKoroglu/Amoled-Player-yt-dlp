@@ -37,11 +37,14 @@ from ytm_backend import (
     PREF_AUTO_UPDATE_DOWNLOAD,
     PREF_AUTO_UPDATE_ENABLED,
     PREF_GITHUB_UPDATE_REPO,
+    PREF_LOUDNESS_NORMALIZATION_ENABLED,
+    PREF_REPEAT_MODE,
     AudioPlayerProcess,
     LanSyncServer,
     LocalStore,
     Track,
     YtmBackend,
+    _LOUDNESS_FILTER_RE,
     _STREAM_CACHE_MAX_ENTRIES,
     _STREAM_CACHE_TTL_SECONDS,
     _get_with_github_redirects,
@@ -56,12 +59,16 @@ from ytm_backend import (
     compare_versions,
     download_and_apply_windows_update,
     download_and_verify_windows_update,
+    extract_youtube_video_id,
     get_effective_update_repo,
     get_github_token,
     has_github_token,
     is_allowed_stream_url,
     is_newer_version,
     is_valid_video_id,
+    loudness_db_to_volume_filter,
+    next_repeat_mode,
+    normalize_repeat_mode,
     record_update_check,
     sanitize_error_message,
     should_auto_check_update,
@@ -168,7 +175,7 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(snap["playlists"][0]["name"], "Gece")
 
     def test_version_comparison_and_repo_normalization(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.5")
+        self.assertEqual(APP_VERSION, "1.4.0")
         self.assertEqual(DEFAULT_GITHUB_REPO, "CagatayKoroglu/Amoled-Player-yt-dlp")
         self.assertEqual(compare_versions("1.0.0", "1.0.0"), 0)
         self.assertEqual(compare_versions("v1.0.1", "1.0.0"), 1)
@@ -1623,6 +1630,224 @@ class PerformanceAndAutoUpdateTests(unittest.TestCase):
                     )
             finally:
                 _sh.rmtree(stage_dir, ignore_errors=True)
+
+
+class PackageATests(unittest.TestCase):
+    def test_loudness_db_filter_clamping_cache_and_ffplay_guard(self) -> None:
+        # Filter conversion & clamping
+        f_loud = loudness_db_to_volume_filter(4.25)
+        self.assertEqual(f_loud, "volume=-4.25dB")
+        self.assertIsNotNone(_LOUDNESS_FILTER_RE.fullmatch(f_loud))
+
+        f_extreme = loudness_db_to_volume_filter(25.7)
+        self.assertEqual(f_extreme, "volume=-12.00dB")
+        self.assertIsNotNone(_LOUDNESS_FILTER_RE.fullmatch(f_extreme))
+
+        for no_op in (
+            None,
+            0.0,
+            -0.0,
+            -4.5,
+            0.001,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            "not-a-number",
+        ):
+            self.assertIsNone(loudness_db_to_volume_filter(no_op))
+        self.assertIsNone(loudness_db_to_volume_filter(6.0, enabled=False))
+
+        # InnerTube parsing + bounded LRU cache + TTL
+        backend = YtmBackend()
+        self.assertEqual(
+            YtmBackend._extract_loudness_db({"playerConfig": {"audioConfig": {"loudnessDb": 3.5}}}),
+            3.5,
+        )
+        self.assertEqual(
+            YtmBackend._extract_loudness_db(
+                {"playerConfig": {"audioConfig": {"perceptualLoudnessDb": -2.25}}}
+            ),
+            -2.25,
+        )
+        self.assertIsNone(
+            YtmBackend._extract_loudness_db(
+                {"playerConfig": {"audioConfig": {"loudnessDb": float("nan")}}}
+            )
+        )
+        self.assertIsNone(
+            YtmBackend._extract_loudness_db(
+                {"playerConfig": {"audioConfig": {"loudnessDb": True}}}
+            )
+        )
+
+        # Populated during _resolve_via_innertube
+        fake_resp = mock.Mock(status_code=200)
+        fake_resp.json.return_value = {
+            "playabilityStatus": {"status": "OK"},
+            "playerConfig": {"audioConfig": {"loudnessDb": 5.125}},
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "mimeType": 'audio/webm; codecs="opus"',
+                        "bitrate": 160000,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?c=VISIONOS&itag=251",
+                    }
+                ]
+            },
+        }
+        with mock.patch.object(backend._http, "post", return_value=fake_resp):
+            url = backend.resolve_audio_url("loudVid_01", low_data=False)
+            self.assertIn("itag=251", url)
+        self.assertAlmostEqual(backend.get_audio_loudness_db("loudVid_01"), 5.125)
+
+        # TTL expiry
+        with backend._cache_lock:
+            backend._loudness_cache["loudVid_01"] = (5.125, 0.0)
+        self.assertIsNone(backend.get_audio_loudness_db("loudVid_01"))
+
+        # LRU 50 cap
+        for i in range(_STREAM_CACHE_MAX_ENTRIES + 12):
+            backend._put_cached_loudness_db(f"lvid_{i:04d}", float(i))
+        self.assertEqual(len(backend._loudness_cache), _STREAM_CACHE_MAX_ENTRIES)
+        self.assertIsNone(backend.get_audio_loudness_db("lvid_0000"))
+        self.assertEqual(
+            backend.get_audio_loudness_db(f"lvid_{_STREAM_CACHE_MAX_ENTRIES + 11:04d}"),
+            float(_STREAM_CACHE_MAX_ENTRIES + 11),
+        )
+
+        # ffplay safe -af + injection rejection
+        player = AudioPlayerProcess()
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+        fake_proc.wait.return_value = 0
+        good_url = "https://rr1---sn.googlevideo.com/videoplayback?c=VISIONOS"
+        with mock.patch("ytm_backend.find_ffplay", return_value="ffplay.exe"), \
+             mock.patch("ytm_backend.subprocess.Popen", return_value=fake_proc) as m_popen:
+            player.play_url(good_url, volume_filter="volume=-4.25dB")
+            cmd = m_popen.call_args.args[0]
+            af_idx = cmd.index("-af")
+            self.assertEqual(cmd[af_idx + 1], "volume=-4.25dB")
+            player.stop()
+
+            player.play_url(good_url, volume_filter=None)
+            self.assertNotIn("-af", m_popen.call_args.args[0])
+            player.stop()
+
+        for bad_af in (
+            "volume=-4.25dB,anull",
+            "volume=-4dB",
+            "volume=4.25dB;calc",
+            "-i evil",
+            "volume=-4.25dB\r\n",
+            "volume=-123.45dB",
+        ):
+            with self.assertRaises(ValueError):
+                player.play_url(good_url, volume_filter=bad_af)
+
+        # Preference persistence
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(db_path=Path(tmp) / "loud.db")
+            self.assertTrue(store.get_bool_pref(PREF_LOUDNESS_NORMALIZATION_ENABLED, default=True))
+            store.set_bool_pref(PREF_LOUDNESS_NORMALIZATION_ENABLED, False)
+            self.assertFalse(store.get_bool_pref(PREF_LOUDNESS_NORMALIZATION_ENABLED, default=True))
+
+    def test_extract_youtube_video_id_strict_allowlist(self) -> None:
+        valid_cases = [
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "dQw4w9WgXcQ"),
+            ("https://youtube.com/watch?v=dQw4w9WgXcQ&list=PL12345", "dQw4w9WgXcQ"),
+            ("https://music.youtube.com/watch?v=aqz-KE-bpKQ&si=xyz", "aqz-KE-bpKQ"),
+            ("https://m.youtube.com/watch?v=abc_DEF-12", "abc_DEF-12"),
+            ("https://youtu.be/dQw4w9WgXcQ?t=42", "dQw4w9WgXcQ"),
+            ("https://www.youtube.com/shorts/dQw4w9WgXcQ", "dQw4w9WgXcQ"),
+            ("https://www.youtube.com/live/dQw4w9WgXcQ?feature=share", "dQw4w9WgXcQ"),
+            ("  https://music.youtube.com/watch?v=dQw4w9WgXcQ  ", "dQw4w9WgXcQ"),
+        ]
+        for raw, expected in valid_cases:
+            self.assertEqual(extract_youtube_video_id(raw), expected, msg=raw)
+
+        invalid_cases = [
+            None,
+            "",
+            "Mor ve Ötesi - Bir Derdim Var",
+            "http://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "ftp://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "javascript:alert(1)",
+            "https://user:pass@www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://evil.example.com/watch?v=dQw4w9WgXcQ",
+            "https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com:8443/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=short",
+            "https://www.youtube.com/watch?v=bad&extra=1",
+            "https://www.youtube.com/watch?v=bad!chars",
+            "https://youtu.be/ab",
+            "https://youtu.be/dQw4w9WgXcQ\r\nInjected",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ extra",
+            "https://www.youtube.com/playlist?list=PL12345",
+        ]
+        for bad in invalid_cases:
+            self.assertIsNone(extract_youtube_video_id(bad), msg=repr(bad))
+
+    def test_repeat_mode_helpers_and_pref(self) -> None:
+        self.assertEqual(normalize_repeat_mode(None), "off")
+        self.assertEqual(normalize_repeat_mode("invalid"), "off")
+        self.assertEqual(normalize_repeat_mode(" ALL "), "all")
+        self.assertEqual(next_repeat_mode("off"), "all")
+        self.assertEqual(next_repeat_mode("all"), "one")
+        self.assertEqual(next_repeat_mode("one"), "off")
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(db_path=Path(tmp) / "rep.db")
+            store.set_pref(PREF_REPEAT_MODE, "one")
+            self.assertEqual(normalize_repeat_mode(store.get_pref(PREF_REPEAT_MODE)), "one")
+
+    def test_shuffle_upcoming_queue_dedup_and_blocked_filter(self) -> None:
+        import random as _random
+
+        t0 = Track("vid_000", "Current", "Good", 180, artist_id="UCgood")
+        t1 = Track("vid_001", "Next 1", "Good", 180, artist_id="UCgood")
+        t2 = Track("vid_002", "Next 2", "Other", 180, artist_id="UCother")
+        t_dup_prefix = Track("vid_000", "Dup Current", "Good", 180, artist_id="UCgood")
+        t_dup_up = Track("vid_001", "Dup Next 1", "Good", 180, artist_id="UCgood")
+        t_empty = Track("   ", "Blank ID", "Good", 180, artist_id="UCgood")
+        t_blk = Track("vid_999", "Blocked Collab", "Good & Bad Artist", 180, artist_id="UCgood")
+
+        queue = [t0, t_dup_prefix, t1, t_dup_up, t_empty, t_blk, t2]
+        orig_ids = [t.video_id for t in queue]
+        blocked_gen = (x for x in [("key1", "UCbad", "Bad Artist")])
+
+        new_q, count = shuffle_upcoming_queue(
+            queue,
+            0,
+            rng=_random.Random(9),
+            blocked_artists=blocked_gen,
+            deduplicate=True,
+        )
+        self.assertEqual(count, 2)
+        self.assertEqual(new_q[0].video_id, "vid_000")
+        self.assertEqual({t.video_id for t in new_q[1:]}, {"vid_001", "vid_002"})
+        self.assertEqual([t.video_id for t in queue], orig_ids)
+
+        # Even when <= 1 upcoming track remains after scrubbing, dup/blocked are removed
+        short_q = [t0, t_dup_prefix, t_blk, t1]
+        cleaned_short, cnt_short = shuffle_upcoming_queue(
+            short_q,
+            0,
+            blocked_artists=[("UCbad", "Bad Artist")],
+            deduplicate=True,
+        )
+        self.assertEqual(cnt_short, 0)
+        self.assertEqual([t.video_id for t in cleaned_short], ["vid_000", "vid_001"])
+
+        # Idle queue scrubs duplicates & blocked tracks before shuffling
+        idle_q, cnt_idle = shuffle_upcoming_queue(
+            queue,
+            -1,
+            rng=_random.Random(5),
+            blocked_artists=["Bad Artist"],
+            deduplicate=True,
+        )
+        self.assertEqual(cnt_idle, 3)
+        self.assertEqual({t.video_id for t in idle_q}, {"vid_000", "vid_001", "vid_002"})
 
 
 if __name__ == "__main__":

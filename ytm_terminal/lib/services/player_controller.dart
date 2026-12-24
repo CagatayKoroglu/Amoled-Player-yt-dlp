@@ -107,8 +107,26 @@ class _GithubHttpException implements Exception {
   String toString() => message;
 }
 
+/// Queue repeat behavior on natural track completion.
+enum RepeatMode {
+  off,
+  all,
+  one,
+}
+
 /// Central state & playback controller for the AMOLED terminal player.
 class PlayerController extends ChangeNotifier {
+  static const String prefRepeatMode = 'repeat_mode';
+  static const String prefLoudnessNormalization =
+      'loudness_normalization_enabled';
+  static final RegExp youtubeVideoIdRegex = RegExp(r'^[A-Za-z0-9_-]{6,32}$');
+  static const Set<String> _allowedYoutubeHosts = {
+    'youtube.com',
+    'www.youtube.com',
+    'm.youtube.com',
+    'music.youtube.com',
+    'youtu.be',
+  };
   static final RegExp _gistIdRegex = RegExp(r'^[a-fA-F0-9]{1,64}$');
   static final RegExp _lanPinRegex = RegExp(r'^\d{4,8}$');
   static final RegExp _tokenWhitespaceRegex = RegExp(r'[\s\x00-\x1f\x7f]');
@@ -183,6 +201,15 @@ class PlayerController extends ChangeNotifier {
   bool _isLoadingArtists = false;
   bool _autoRadio = true;
   bool _lowDataMode = false;
+  RepeatMode _repeatMode = RepeatMode.off;
+  bool _loudnessNormalizationEnabled = true;
+  double? _currentLoudnessDb;
+  double _appliedVolume = 1.0;
+  Timer? _sleepTimer;
+  DateTime? _sleepTimerDeadline;
+  bool _sleepTimerEndOfTrack = false;
+  final ValueNotifier<Duration?> _sleepTimerRemainingNotifier =
+      ValueNotifier<Duration?>(null);
   String? _statusMessage;
   String? _currentAudioQualityLabel;
 
@@ -274,6 +301,14 @@ class PlayerController extends ChangeNotifier {
   bool get isLoadingArtists => _isLoadingArtists;
   bool get autoRadio => _autoRadio;
   bool get lowDataMode => _lowDataMode;
+  RepeatMode get repeatMode => _repeatMode;
+  bool get loudnessNormalizationEnabled => _loudnessNormalizationEnabled;
+  double? get currentLoudnessDb => _currentLoudnessDb;
+  bool get sleepTimerEndOfTrack => _sleepTimerEndOfTrack;
+  ValueListenable<Duration?> get sleepTimerRemaining =>
+      _sleepTimerRemainingNotifier;
+  bool get hasSleepTimer =>
+      _sleepTimerEndOfTrack || _sleepTimerRemainingNotifier.value != null;
   String? get statusMessage => _statusMessage;
   String? get currentAudioQualityLabel => _currentAudioQualityLabel;
   UpdateInfo? get availableUpdate => _availableUpdate;
@@ -344,7 +379,7 @@ class PlayerController extends ChangeNotifier {
         _isBuffering = nextBuffering;
         if (shouldComplete) {
           _completedGeneration = _playGeneration;
-          unawaited(next());
+          unawaited(_handleTrackCompleted());
         }
         if (changed) {
           notifyListeners();
@@ -361,6 +396,7 @@ class PlayerController extends ChangeNotifier {
 
     // Pre-warm guest visitorData, TLS connection, and local proxy immediately.
     unawaited(streamService.warmUp());
+    await _loadPlaybackPrefs();
     await refreshLibrary();
     await _checkPendingDeviceBackup();
     await _migrateLegacyGithubToken();
@@ -416,6 +452,92 @@ class PlayerController extends ChangeNotifier {
     }
   }
 
+  Future<void> _loadPlaybackPrefs() async {
+    try {
+      final rawRepeat = (await localStore.getPref(prefRepeatMode))?.trim();
+      _repeatMode = parseRepeatMode(rawRepeat);
+      final rawNorm =
+          (await localStore.getPref(prefLoudnessNormalization))?.trim();
+      if (rawNorm != null && rawNorm.isNotEmpty) {
+        _loudnessNormalizationEnabled = UpdateService.parseBoolPref(
+          rawNorm,
+          defaultValue: true,
+        );
+      }
+    } catch (_) {
+      // Non-fatal: keep defaults if prefs read fails.
+    }
+  }
+
+  static RepeatMode parseRepeatMode(String? raw) {
+    switch (raw?.trim().toLowerCase()) {
+      case 'all':
+        return RepeatMode.all;
+      case 'one':
+        return RepeatMode.one;
+      case 'off':
+      default:
+        return RepeatMode.off;
+    }
+  }
+
+  /// Extracts a strictly validated YouTube / YouTube Music video ID from an
+  /// HTTPS URL on the allowlisted hosts only (rejects http://, userInfo,
+  /// non-allowlisted hosts, control chars, and invalid IDs).
+  static String? extractYoutubeVideoId(String input) {
+    if (RegExp(r'[\x00-\x1f\x7f\\]').hasMatch(input)) {
+      return null;
+    }
+    final trimmed = input.trim();
+    if (trimmed.isEmpty || RegExp(r'\s').hasMatch(trimmed)) {
+      return null;
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme) return null;
+    if (uri.scheme.toLowerCase() != 'https') return null;
+    if (uri.userInfo.isNotEmpty) return null;
+
+    final host = uri.host.toLowerCase();
+    if (!_allowedYoutubeHosts.contains(host)) return null;
+
+    String? candidate;
+    final segments =
+        uri.pathSegments.where((s) => s.isNotEmpty).toList(growable: false);
+    if (host == 'youtu.be') {
+      if (segments.length != 1) return null;
+      candidate = segments.first;
+    } else {
+      final path = uri.path.toLowerCase();
+      if (path == '/watch' || path == '/watch/') {
+        candidate = uri.queryParameters['v'];
+      } else if (segments.length >= 2 &&
+          (segments.first.toLowerCase() == 'shorts' ||
+              segments.first.toLowerCase() == 'live' ||
+              segments.first.toLowerCase() == 'embed')) {
+        candidate = segments[1];
+      }
+    }
+
+    if (candidate == null || !youtubeVideoIdRegex.hasMatch(candidate)) {
+      return null;
+    }
+    return candidate;
+  }
+
+  /// Validates [videoId], adds a minimal placeholder [Track], and starts
+  /// playback immediately. Returns `false` if [videoId] fails validation.
+  Future<bool> playVideoId(String videoId) async {
+    final clean = videoId.trim();
+    if (!youtubeVideoIdRegex.hasMatch(clean)) return false;
+    final track = Track(
+      videoId: clean,
+      title: 'YouTube Parçası',
+      artist: 'Bağlantıdan Oynatılıyor',
+    );
+    await playTrack(track);
+    return true;
+  }
+
   /// Reads the non-sensitive device backup JSON, merges it into local SQLite,
   /// reloads library collections into memory, and returns the count of newly
   /// restored items (favorites + followed/blocked artists + playlists + tracks).
@@ -424,6 +546,20 @@ class PlayerController extends ChangeNotifier {
     if (rawJson == null || rawJson.trim().isEmpty) {
       return 0;
     }
+    return _importBackupJsonAndCount(rawJson);
+  }
+
+  /// Opens the Android SAF file picker to restore a non-sensitive library
+  /// backup JSON file (works across uninstall/reinstall on Android 10+).
+  Future<int> restoreLibraryViaFilePicker() async {
+    final rawJson = await DeviceBackupService.pickAndReadLibraryBackup();
+    if (rawJson == null || rawJson.trim().isEmpty) {
+      return 0;
+    }
+    return _importBackupJsonAndCount(rawJson);
+  }
+
+  Future<int> _importBackupJsonAndCount(String rawJson) async {
     int totalItems() =>
         _favorites.length +
         _followedArtists.length +
@@ -1469,6 +1605,7 @@ class PlayerController extends ChangeNotifier {
       _positionNotifier.value = Duration.zero;
     }
     _currentAudioQualityLabel = null;
+    _currentLoudnessDb = null;
     _duration = track.durationSeconds != null
         ? Duration(seconds: track.durationSeconds!)
         : Duration.zero;
@@ -1490,6 +1627,8 @@ class PlayerController extends ChangeNotifier {
           track.videoId,
           lowDataMode: _lowDataMode,
         );
+        _currentLoudnessDb = streamService.getCachedLoudnessDb(track.videoId);
+        await _applyCurrentVolume();
         await _player.setAudioSource(AudioSource.uri(proxyUri));
         loaded = true;
       } catch (err) {
@@ -1610,6 +1749,9 @@ class PlayerController extends ChangeNotifier {
           ),
         );
         _currentAudioQualityLabel = source.qualityLabel;
+        _currentLoudnessDb =
+            source.loudnessDb ?? streamService.getCachedLoudnessDb(track.videoId);
+        await _applyCurrentVolume();
         return;
       } catch (err) {
         lastErr = err;
@@ -1696,7 +1838,36 @@ class PlayerController extends ChangeNotifier {
     }
   }
 
-  Future<void> next() async {
+  Future<void> _handleTrackCompleted() async {
+    if (_disposed) return;
+    if (_sleepTimerEndOfTrack) {
+      cancelSleepTimer();
+      await _player.pause();
+      _statusMessage = 'Uyku zamanlayıcısı: şarkı sonunda durduruldu';
+      notifyListeners();
+      return;
+    }
+    if (_repeatMode == RepeatMode.one && currentTrack != null) {
+      _playGeneration++;
+      _position = Duration.zero;
+      _lastNotifiedPosition = Duration.zero;
+      _lastNotifiedPositionSec = -1;
+      if (!_disposed) {
+        _positionNotifier.value = Duration.zero;
+      }
+      await _player.seek(Duration.zero);
+      if (_disposed) return;
+      unawaited(_player.play());
+      notifyListeners();
+      return;
+    }
+    await next(fromNaturalCompletion: true);
+  }
+
+  @visibleForTesting
+  Future<void> debugHandleTrackCompleted() => _handleTrackCompleted();
+
+  Future<void> next({bool fromNaturalCompletion = false}) async {
     if (_queue.isEmpty) return;
     if (_currentIndex + 1 < _queue.length) {
       _currentIndex++;
@@ -1705,12 +1876,148 @@ class PlayerController extends ChangeNotifier {
         final track = currentTrack;
         if (track != null) unawaited(_appendSimilarTracks(track.videoId));
       }
+    } else if (_repeatMode == RepeatMode.all) {
+      _currentIndex = 0;
+      await _playCurrentIndex();
     } else if (_autoRadio && currentTrack != null) {
       await _appendSimilarTracks(currentTrack!.videoId);
       if (_currentIndex + 1 < _queue.length) {
         _currentIndex++;
         await _playCurrentIndex();
       }
+    } else if (fromNaturalCompletion) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> setRepeatMode(RepeatMode mode) async {
+    _repeatMode = mode;
+    final label = switch (mode) {
+      RepeatMode.off => 'Kapalı',
+      RepeatMode.all => 'Liste Tekrarı',
+      RepeatMode.one => 'Tek Şarkı',
+    };
+    _statusMessage = 'tekrar modu: $label';
+    notifyListeners();
+    try {
+      await localStore.setPref(prefRepeatMode, mode.name);
+    } catch (_) {
+      // Non-fatal persistence failure.
+    }
+  }
+
+  Future<void> cycleRepeatMode() {
+    final nextMode = switch (_repeatMode) {
+      RepeatMode.off => RepeatMode.all,
+      RepeatMode.all => RepeatMode.one,
+      RepeatMode.one => RepeatMode.off,
+    };
+    return setRepeatMode(nextMode);
+  }
+
+  void setSleepTimerMinutes(int minutes) {
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    _sleepTimerEndOfTrack = false;
+    if (minutes <= 0) {
+      _sleepTimerDeadline = null;
+      _sleepTimerRemainingNotifier.value = null;
+      notifyListeners();
+      return;
+    }
+    final duration = Duration(minutes: minutes);
+    _sleepTimerDeadline = DateTime.now().add(duration);
+    _sleepTimerRemainingNotifier.value = duration;
+    _sleepTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _tickSleepTimer(),
+    );
+    _statusMessage = 'uyku zamanlayıcısı: $minutes dk';
+    notifyListeners();
+  }
+
+  void _tickSleepTimer() {
+    if (_disposed) {
+      _sleepTimer?.cancel();
+      _sleepTimer = null;
+      return;
+    }
+    final deadline = _sleepTimerDeadline;
+    if (deadline == null) {
+      _sleepTimer?.cancel();
+      _sleepTimer = null;
+      _sleepTimerRemainingNotifier.value = null;
+      notifyListeners();
+      return;
+    }
+    final remaining = deadline.difference(DateTime.now());
+    if (remaining <= Duration.zero) {
+      _sleepTimer?.cancel();
+      _sleepTimer = null;
+      _sleepTimerDeadline = null;
+      _sleepTimerRemainingNotifier.value = null;
+      unawaited(_player.pause());
+      _statusMessage = 'Uyku zamanlayıcısı süresi doldu — oynatma duraklatıldı';
+      notifyListeners();
+      return;
+    }
+    _sleepTimerRemainingNotifier.value = remaining;
+  }
+
+  void setSleepTimerEndOfTrack() {
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    _sleepTimerDeadline = null;
+    _sleepTimerEndOfTrack = true;
+    _sleepTimerRemainingNotifier.value = null;
+    _statusMessage = 'uyku zamanlayıcısı: şarkı sonunda durdurulacak';
+    notifyListeners();
+  }
+
+  void cancelSleepTimer() {
+    final hadTimer = hasSleepTimer;
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    _sleepTimerDeadline = null;
+    _sleepTimerEndOfTrack = false;
+    _sleepTimerRemainingNotifier.value = null;
+    if (hadTimer) {
+      _statusMessage = 'uyku zamanlayıcısı iptal edildi';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setLoudnessNormalizationEnabled(bool enabled) async {
+    _loudnessNormalizationEnabled = enabled;
+    _statusMessage =
+        'ses dengeleme: ${enabled ? "AÇIK" : "KAPALI"}';
+    await _applyCurrentVolume();
+    notifyListeners();
+    try {
+      await localStore.setPref(prefLoudnessNormalization, enabled.toString());
+    } catch (_) {
+      // Non-fatal persistence failure.
+    }
+  }
+
+  Future<void> toggleLoudnessNormalization() =>
+      setLoudnessNormalizationEnabled(!_loudnessNormalizationEnabled);
+
+  Future<void> _applyCurrentVolume() async {
+    final double targetGain;
+    if (!_loudnessNormalizationEnabled) {
+      targetGain = 1.0;
+    } else if (_currentLoudnessDb == null) {
+      if (_appliedVolume == 1.0) return;
+      targetGain = 1.0;
+    } else {
+      targetGain = StreamService.loudnessDbToLinearGain(_currentLoudnessDb);
+    }
+    try {
+      await _player.setVolume(targetGain);
+      _appliedVolume = targetGain;
+    } catch (_) {
+      // Non-fatal: player backend may not support setVolume in tests.
     }
   }
 
@@ -1758,6 +2065,9 @@ class PlayerController extends ChangeNotifier {
     _disposed = true;
     _backupDebounceTimer?.cancel();
     _backupDebounceTimer = null;
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    _sleepTimerDeadline = null;
     _posSub?.cancel();
     _durSub?.cancel();
     _stateSub?.cancel();
@@ -1765,6 +2075,7 @@ class PlayerController extends ChangeNotifier {
     _audioHandler?.dispose();
     _player.dispose();
     _positionNotifier.dispose();
+    _sleepTimerRemainingNotifier.dispose();
     ytmClient.dispose();
     streamService.dispose();
     localStore.close();

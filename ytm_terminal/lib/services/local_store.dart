@@ -836,4 +836,23 @@ class DeviceBackupService {
       return false;
     }
   }
+
+  static Future<String?> pickAndReadLibraryBackup() async {
+    if (!isSupported) return null;
+    try {
+      final raw = await _channel.invokeMethod<String>('pickLibraryBackup');
+      if (raw == null || raw.isEmpty) return null;
+      if (raw.length > maxBackupBytes ||
+          utf8.encode(raw).length > maxBackupBytes) {
+        return null;
+      }
+      return raw;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
 }

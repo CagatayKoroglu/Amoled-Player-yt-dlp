@@ -1513,6 +1513,139 @@ void main() {
       }
     });
   });
+
+  group('InnerTube loudnessDb parsing and gain clamping', () {
+    test('parseLoudnessDb extracts loudnessDb with fallback and rejects invalid values', () {
+      expect(
+        InnerTubePlayerExtractor.parseLoudnessDb(<String, dynamic>{
+          'playerConfig': <String, dynamic>{
+            'audioConfig': <String, dynamic>{
+              'loudnessDb': 3.5,
+              'perceptualLoudnessDb': -10.0,
+            },
+          },
+        }),
+        3.5,
+      );
+      expect(
+        InnerTubePlayerExtractor.parseLoudnessDb(<String, dynamic>{
+          'playerConfig': <String, dynamic>{
+            'audioConfig': <String, dynamic>{
+              'loudnessDb': 4,
+            },
+          },
+        }),
+        4.0,
+      );
+      expect(
+        InnerTubePlayerExtractor.parseLoudnessDb(<String, dynamic>{
+          'playerConfig': <String, dynamic>{
+            'audioConfig': <String, dynamic>{
+              'loudnessDb': double.nan,
+              'perceptualLoudnessDb': -2.25,
+            },
+          },
+        }),
+        -2.25,
+      );
+      expect(
+        InnerTubePlayerExtractor.parseLoudnessDb(<String, dynamic>{
+          'playerConfig': <String, dynamic>{
+            'audioConfig': <String, dynamic>{
+              'loudnessDb': double.infinity,
+              'perceptualLoudnessDb': double.negativeInfinity,
+            },
+          },
+        }),
+        isNull,
+      );
+      expect(
+        InnerTubePlayerExtractor.parseLoudnessDb(<String, dynamic>{
+          'playerConfig': <String, dynamic>{
+            'audioConfig': <String, dynamic>{
+              'loudnessDb': '3.5',
+            },
+          },
+        }),
+        isNull,
+      );
+      expect(
+        InnerTubePlayerExtractor.parseLoudnessDb(<String, dynamic>{}),
+        isNull,
+      );
+    });
+
+    test('loudnessDbToLinearGain clamps delta to [-12.0, 0.0] dB and handles NaN/Inf/null', () {
+      expect(StreamService.loudnessDbToLinearGain(null), 1.0);
+      expect(StreamService.loudnessDbToLinearGain(double.nan), 1.0);
+      expect(StreamService.loudnessDbToLinearGain(double.infinity), 1.0);
+      expect(StreamService.loudnessDbToLinearGain(double.negativeInfinity), 1.0);
+      expect(StreamService.loudnessDbToLinearGain(0.0), 1.0);
+      expect(StreamService.loudnessDbToLinearGain(-3.5), 1.0);
+      expect(StreamService.loudnessDbToLinearGain(-24.0), 1.0);
+
+      final gainPlus6 = StreamService.loudnessDbToLinearGain(6.0);
+      expect(gainPlus6, closeTo(pow(10.0, -6.0 / 20.0).toDouble(), 1e-6));
+      expect(gainPlus6, inInclusiveRange(0.25, 1.0));
+
+      final gainPlus12 = StreamService.loudnessDbToLinearGain(12.0);
+      final gainPlus25 = StreamService.loudnessDbToLinearGain(25.0);
+      expect(gainPlus12, closeTo(pow(10.0, -12.0 / 20.0).toDouble(), 1e-6));
+      expect(gainPlus25, gainPlus12);
+      expect(gainPlus25, inInclusiveRange(0.25, 1.0));
+    });
+
+    test('extractStreams attaches loudnessDb and StreamService caches it', () async {
+      final mockClient = MockClient((request) async {
+        final urlStr = request.url.toString();
+        if (urlStr.contains('sw.js_data')) {
+          return http.Response(
+            ")]}'\n[[null,null,[\"Cgs2bld3amF3eE11OCj4xO_YBjIKCgJUUhIEGgAg\"]]]",
+            200,
+          );
+        }
+        if (urlStr.contains('/youtubei/v1/player')) {
+          return http.Response(
+            jsonEncode(<String, Object>{
+              'playabilityStatus': <String, Object>{'status': 'OK'},
+              'playerConfig': <String, Object>{
+                'audioConfig': <String, Object>{
+                  'loudnessDb': 4.25,
+                },
+              },
+              'streamingData': <String, Object>{
+                'adaptiveFormats': <Map<String, Object>>[
+                  <String, Object>{
+                    'itag': 251,
+                    'mimeType': 'audio/webm; codecs="opus"',
+                    'bitrate': 160000,
+                    'contentLength': '4000000',
+                    'url': 'https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS',
+                  },
+                ],
+              },
+            }),
+            200,
+          );
+        }
+        if (urlStr.contains('googlevideo.com/videoplayback')) {
+          return http.Response('ftypdash01234567', 206);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final extractor = InnerTubePlayerExtractor(httpClient: mockClient);
+      final service = StreamService(innerTube: extractor);
+      try {
+        expect(service.getCachedLoudnessDb('loud12345'), isNull);
+        final sources = await service.resolveAudioSources('loud12345');
+        expect(sources.first.loudnessDb, 4.25);
+        expect(service.getCachedLoudnessDb('loud12345'), 4.25);
+      } finally {
+        service.dispose();
+      }
+    });
+  });
 }
 
 class _FakeShuffleLocalStore extends LocalStore {

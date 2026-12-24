@@ -1,5 +1,6 @@
 package com.ytmterminal.ytm_terminal
 
+import android.app.Activity
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -9,6 +10,7 @@ import android.content.pm.PackageManager
 import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.Settings
@@ -28,6 +30,7 @@ import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -37,6 +40,7 @@ class MainActivity : AudioServiceActivity() {
     private val updaterChannel = "com.ytmterminal/updater"
     private val securityChannel = "com.ytmterminal/security"
     private val backupChannel = "com.ytmterminal/backup"
+    private val intentsChannelName = "com.ytmterminal/intents"
 
     private val keystoreProvider = "AndroidKeyStore"
     private val keyAlias = "ytm_terminal_google_sync_key"
@@ -45,9 +49,127 @@ class MainActivity : AudioServiceActivity() {
     private val maxBackupBytes = 5 * 1024 * 1024
     private val backupFileName = "ytm_library_backup.json"
     private val backupSubDir = "YTM_Terminal"
+    private val pickBackupRequestCode = 0x5954
+
+    private val allowedYoutubeHosts = setOf(
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be"
+    )
+    private val videoIdRegex = Regex("^[A-Za-z0-9_-]{6,32}$")
+    private val httpsUrlRegex = Regex("https://[^\\s<>\"'\\)\\]]+", RegexOption.IGNORE_CASE)
+    private val controlCharsRegex = Regex("[\\x00-\\x1f\\x7f]")
+
+    private var intentsChannel: MethodChannel? = null
+    private var pendingVideoId: String? = null
+    private var pendingBackupPickResult: MethodChannel.Result? = null
+    private var activeBackupPickReplied: AtomicBoolean? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            extractYoutubeVideoIdFromIntent(intent)?.let { videoId ->
+                pendingVideoId = videoId
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val videoId = extractYoutubeVideoIdFromIntent(intent) ?: return
+        val channel = intentsChannel
+        if (channel != null) {
+            try {
+                channel.invokeMethod("onVideoId", videoId)
+            } catch (_: Exception) {
+                pendingVideoId = videoId
+            }
+        } else {
+            pendingVideoId = videoId
+        }
+    }
+
+    override fun onDestroy() {
+        val callback = pendingBackupPickResult
+        val replied = activeBackupPickReplied
+        pendingBackupPickResult = null
+        activeBackupPickReplied = null
+        if (callback != null && (replied == null || replied.compareAndSet(false, true))) {
+            callback.error(
+                "ACTIVITY_DESTROYED",
+                "Activity destroyed before backup selection completed",
+                null
+            )
+        }
+        intentsChannel = null
+        super.onDestroy()
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode != pickBackupRequestCode) {
+            super.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        val callback = pendingBackupPickResult ?: return
+        val replied = activeBackupPickReplied ?: AtomicBoolean(false)
+        pendingBackupPickResult = null
+        activeBackupPickReplied = null
+        if (resultCode != Activity.RESULT_OK) {
+            if (replied.compareAndSet(false, true)) {
+                callback.success(null)
+            }
+            return
+        }
+        val uri = data?.data
+        if (uri == null) {
+            if (replied.compareAndSet(false, true)) {
+                callback.success(null)
+            }
+            return
+        }
+        Thread {
+            try {
+                val stream = contentResolver.openInputStream(uri)
+                val jsonText = if (stream == null) {
+                    null
+                } else {
+                    stream.use { readBoundedUtf8(it) }
+                }
+                runOnUiThread {
+                    if (replied.compareAndSet(false, true)) {
+                        callback.success(jsonText)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (replied.compareAndSet(false, true)) {
+                        callback.error("BACKUP_PICK_READ_ERROR", e.message, null)
+                    }
+                }
+            }
+        }.start()
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        intentsChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, intentsChannelName)
+            .also { channel ->
+                channel.setMethodCallHandler { call, result ->
+                    when (call.method) {
+                        "getInitialVideoId" -> {
+                            val id = pendingVideoId
+                            pendingVideoId = null
+                            result.success(id)
+                        }
+
+                        else -> result.notImplemented()
+                    }
+                }
+            }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, updaterChannel)
             .setMethodCallHandler { call, result ->
@@ -119,6 +241,37 @@ class MainActivity : AudioServiceActivity() {
                             result.success(hasLibraryBackup())
                         } catch (_: Exception) {
                             result.success(false)
+                        }
+                    }
+
+                    "pickLibraryBackup" -> {
+                        if (pendingBackupPickResult != null) {
+                            result.error(
+                                "PICK_IN_PROGRESS",
+                                "A backup file picker request is already active",
+                                null
+                            )
+                            return@setMethodCallHandler
+                        }
+                        val pickIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            putExtra(
+                                Intent.EXTRA_MIME_TYPES,
+                                arrayOf("application/json", "text/plain")
+                            )
+                        }
+                        pendingBackupPickResult = result
+                        activeBackupPickReplied = AtomicBoolean(false)
+                        try {
+                            startActivityForResult(pickIntent, pickBackupRequestCode)
+                        } catch (e: Exception) {
+                            val replied = activeBackupPickReplied
+                            pendingBackupPickResult = null
+                            activeBackupPickReplied = null
+                            if (replied == null || replied.compareAndSet(false, true)) {
+                                result.error("PICK_LAUNCH_ERROR", e.message, null)
+                            }
                         }
                     }
 
@@ -276,6 +429,77 @@ class MainActivity : AudioServiceActivity() {
             if (keyStore.containsAlias(keyAlias)) {
                 keyStore.deleteEntry(keyAlias)
             }
+        }
+    }
+
+    private fun extractYoutubeVideoIdFromIntent(intent: Intent?): String? {
+        if (intent == null) return null
+        return when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data?.let { extractYoutubeVideoIdFromUri(it) }
+            Intent.ACTION_SEND -> {
+                val mime = intent.type?.lowercase(Locale.ROOT)?.trim()
+                if (mime != null && !mime.startsWith("text/plain")) {
+                    return null
+                }
+                val rawText = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
+                val bounded = if (rawText.length > 4096) rawText.substring(0, 4096) else rawText
+                for (match in httpsUrlRegex.findAll(bounded)) {
+                    val videoId = extractYoutubeVideoIdFromString(match.value)
+                    if (videoId != null) {
+                        return videoId
+                    }
+                }
+                null
+            }
+
+            else -> null
+        }
+    }
+
+    private fun extractYoutubeVideoIdFromString(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || controlCharsRegex.containsMatchIn(trimmed)) {
+            return null
+        }
+        if (!trimmed.lowercase(Locale.ROOT).startsWith("https://")) {
+            return null
+        }
+        return try {
+            extractYoutubeVideoIdFromUri(Uri.parse(trimmed))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractYoutubeVideoIdFromUri(uri: Uri): String? {
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+        if (scheme != "https") return null
+        if (!uri.userInfo.isNullOrEmpty()) return null
+        val authority = uri.encodedAuthority ?: return null
+        if (authority.contains("@")) return null
+        if (uri.port != -1 && uri.port != 443) return null
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return null
+        if (host !in allowedYoutubeHosts) return null
+
+        val candidate: String? = if (host == "youtu.be") {
+            val segments = uri.pathSegments.filter { it.isNotEmpty() }
+            if (segments.size == 1) segments[0].trim() else null
+        } else {
+            val path = uri.path ?: ""
+            when {
+                path == "/watch" -> uri.getQueryParameter("v")?.trim()
+                path.startsWith("/shorts/") || path.startsWith("/live/") -> {
+                    val segments = uri.pathSegments.filter { it.isNotEmpty() }
+                    if (segments.size >= 2) segments[1].trim() else null
+                }
+
+                else -> null
+            }
+        }
+        return if (candidate != null && videoIdRegex.matches(candidate)) {
+            candidate
+        } else {
+            null
         }
     }
 

@@ -10,10 +10,10 @@ import 'package:ytm_terminal/services/update_service.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   group('Version comparison', () {
-    test('exposes v1.3.5+10 and default live GitHub repository', () {
-      expect(UpdateService.appVersion, equals('1.3.5'));
-      expect(UpdateService.appBuildNumber, equals(10));
-      expect(UpdateService.appVersionFull, equals('1.3.5+10'));
+    test('exposes v1.4.0+11 and default live GitHub repository', () {
+      expect(UpdateService.appVersion, equals('1.4.0'));
+      expect(UpdateService.appBuildNumber, equals(11));
+      expect(UpdateService.appVersionFull, equals('1.4.0+11'));
       expect(
         UpdateService.defaultGithubRepo,
         equals('CagatayKoroglu/Amoled-Player-yt-dlp'),
