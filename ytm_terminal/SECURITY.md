@@ -4,8 +4,8 @@
 
 | Sürüm | Durum |
 | --- | --- |
-| `v1.3.1+6` | Destekleniyor (güncel) / Supported |
-| `< v1.3.1` | Desteklenmiyor — lütfen güncelleyin / Unsupported |
+| `v1.5.0+12` | Destekleniyor (güncel) / Supported |
+| `< v1.5.0` | Desteklenmiyor — lütfen güncelleyin / Unsupported |
 
 ---
 
@@ -16,7 +16,7 @@ Bir güvenlik açığı tespit ettiğinizde **lütfen herkese açık GitHub Issu
 1. Depoda **Security → Advisories → Report a vulnerability** (GitHub Private Vulnerability Reporting) üzerinden özel olarak bildirin.
 2. Özel bildirim kanalı aktif değilse, depo sahibiyle GitHub profili üzerinden doğrudan iletişime geçerek şifreli/özel bir kanal talep edin.
 3. Raporunuzda şunları eklemeye çalışın:
-   - Etkilenen platform (Android Flutter / Windows `YTM_Terminal.exe` / CI iş akışı) ve sürüm (`v1.3.1+6`)
+   - Etkilenen platform (Android Flutter / Windows `YTM_Terminal.exe` / CI iş akışı) ve sürüm (`v1.5.0+12`)
    - Yeniden üretim adımları veya minimal PoC
    - Beklenen risk / etki
 
@@ -44,8 +44,10 @@ Bir güvenlik açığı tespit ettiğinizde **lütfen herkese açık GitHub Issu
 - **Ağ, Depolama ve Girdi Sertleştirme:**
   - Tüm SQLite sorguları parametrelidir (SQL enjeksiyonuna karşı korumalı).
   - Tüm harici API çağrılarında TLS sertifika doğrulaması etkindir.
-  - `LocalStreamProxy` yalnızca `127.0.0.1` loopback arayüzüne bağlanır.
-  - GitHub Actions iş akışı en az yetki (`contents: read` varsayılan, ayrı yayınlama işi için `contents: write`), `persist-credentials: false`, `timeout-minutes` ve tag doğrulaması içerir; tüm üçüncü parti action'lar commit SHA ile sabitlenmiştir.
+  - `LocalStreamProxy` yalnızca `127.0.0.1` loopback arayüzüne bağlanır (oturum token'ı, `Host` kontrolü, `nosniff`, HTTPS-only upstream allowlist).
+  - SponsorBlock sorgularında **k-anonymity** uygulanır (yalnızca SHA-256'nın ilk 4 hex karakteri gönderilir, `64 KB` sınır); çevrimdışı ses önbelleği `^[A-Za-z0-9_-]{6,32}$` ve symlink/dizin kısıtlamasıyla korunur (`60 MiB`/dosya); LRCLIB şarkı sözleri istek üzerine ve `512 KB` sınırıyla alınır.
+  - Android `ACTION_VIEW`/`ACTION_SEND` linkleri ve arama çubuğu URL yapıştırma sıkı `https://` YouTube host allowlist + `videoId` doğrulamasından geçer; SAF yedek seçici `5 MiB` ile sınırlıdır; `ffplay` `-af volume=...dB` parametresi sıkı regex doğrulamasından geçer.
+  - GitHub Actions iş akışı en az yetki (`contents: read` varsayılan, ayrı yayınlama işi için `contents: write`), `persist-credentials: false`, `timeout-minutes`, sabitlenmiş `windows_tui/requirements.txt`, release tag fail-closed imza kapısı ve `apksigner` doğrulaması içerir; tüm üçüncü parti action'lar commit SHA ile sabitlenmiştir.
 
 ---
 
@@ -66,7 +68,7 @@ Bir güvenlik açığı tespit ettiğinizde **lütfen herkese açık GitHub Issu
 
 ## English Summary
 
-- **Supported Version:** `v1.3.1+6` (older releases are unsupported).
+- **Supported Version:** `v1.5.0+12` (older releases are unsupported).
 - **Reporting:** Do not open public issues for security vulnerabilities. Please report privately via GitHub **Security Advisories (Report a vulnerability)**.
 - **Implemented Controls:** Least-privilege Google OAuth (`drive.appdata` only) with RFC 7636 PKCE (`S256`), constant-time CSRF `state`, revocation on disconnect; Android Keystore `AES-256-GCM` (`allowBackup="false"`) and Windows DPAPI storage; optional cross-platform E2E encryption (`PBKDF2-HMAC-SHA256` + `HMAC-SHA256-CTR` + Encrypt-then-MAC with downgrade protection); fail-closed SHA-256 update verification and confined `FileProvider`; parameterized SQLite queries, strict TLS verification, and least-privilege SHA-pinned CI workflow.
 - **Known Limitations:** LAN sync and `python -m http.server` use plaintext HTTP (trusted LAN only, stop immediately after use); production Android signing requires configuring `ANDROID_KEYSTORE_*` CI secrets; portable Windows `.exe` builds are not yet Authenticode-signed (verify via `SHA256SUMS.txt`); omitting the optional E2E passphrase stores JSON in `drive.appdata` without client-side encryption.
